@@ -15,7 +15,7 @@ pub enum IrError {
     TooManyFrameSlots,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inst {
     Param {
         dst: VReg,
@@ -106,7 +106,7 @@ pub enum Inst {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrFunction {
     pub num_vregs: u16,
     pub num_labels: u16,

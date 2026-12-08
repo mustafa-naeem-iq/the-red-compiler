@@ -7,6 +7,7 @@ use crate::codegen;
 use crate::dispatch::{default_interpreter_trampoline, DispatchTable, SlotFn, VmContext};
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::IrFunction;
+use crate::opt;
 use crate::slab::{CoatQuality, RawSlabFile, SlabRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct CodeKvEngine {
     dispatch: DispatchTable,
     rt_helpers: Vec<usize>,
     rev_deps: BTreeMap<SlotId, BTreeSet<SlotId>>,
+    ir_templates: BTreeMap<SlotId, IrFunction>,
 }
 
 impl CodeKvEngine {
@@ -59,6 +61,7 @@ impl CodeKvEngine {
             dispatch,
             rt_helpers: Vec::new(),
             rev_deps,
+            ir_templates: BTreeMap::new(),
         })
     }
 
@@ -148,7 +151,49 @@ impl CodeKvEngine {
     ) -> io::Result<PaintOutcome> {
         let code = codegen::compile_host(func)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
-        self.paint(slot_id, key, quality, inlined_deps, &code)
+        let out = self.paint(slot_id, key, quality, inlined_deps, &code)?;
+        self.ir_templates.insert(slot_id, func.clone());
+        Ok(out)
+    }
+
+    pub fn paint_tiered(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        func: &IrFunction,
+    ) -> io::Result<PaintOutcome> {
+        if (slot_id as usize) >= self.dispatch.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slot_id {slot_id} out of range"),
+            ));
+        }
+        if quality == CoatQuality::Dry {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot paint with CoatQuality::Dry; use invalidate()",
+            ));
+        }
+
+        if let Some(existing) = self.slab.active_records().get(&slot_id) {
+            if existing.key == key {
+                if existing.quality == CoatQuality::Sealed {
+                    return Ok(PaintOutcome::SkippedAlreadySealed);
+                }
+                if quality <= existing.quality {
+                    return Ok(PaintOutcome::SkippedNotHigherQuality);
+                }
+            }
+        }
+
+        let opt_res = opt::optimize_for_coat(slot_id, func, quality, &self.ir_templates)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
+        let code = codegen::compile_host(&opt_res.func)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
+        let out = self.paint(slot_id, key, quality, &opt_res.inlined_deps, &code)?;
+        self.ir_templates.insert(slot_id, func.clone());
+        Ok(out)
     }
 
     /// Invalidates `slot_id` and transitively invalidates all caller slots that inlined it.
@@ -179,6 +224,7 @@ impl CodeKvEngine {
         for &id in &invalidated {
             self.dispatch.reset_to_interpreter(id);
             self.detach_deps(id);
+            self.ir_templates.remove(&id);
             if self.slab.active_records().contains_key(&id) {
                 self.slab.append_invalidate(id)?;
             }
