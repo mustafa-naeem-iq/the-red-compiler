@@ -1,4 +1,4 @@
-use crate::ir::{Inst, IrError, IrFunction, LabelId, VReg};
+use crate::ir::{Inst, IrError, IrFunction, LabelId, SelectCond, VReg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VRegLoc {
@@ -81,6 +81,20 @@ pub fn allocate_registers(func: &IrFunction, phys_pool: &[u8]) -> RegAllocPlan {
                 bump(lhs);
                 bump(rhs);
             }
+            Inst::Select {
+                dst,
+                lhs,
+                rhs,
+                if_true,
+                if_false,
+                ..
+            } => {
+                bump(dst);
+                bump(lhs);
+                bump(rhs);
+                bump(if_true);
+                bump(if_false);
+            }
             Inst::CallHelper {
                 dst, arg0, arg1, ..
             }
@@ -149,6 +163,12 @@ mod aarch64 {
         BDeopt {
             pos: usize,
             cond: u8,
+        },
+        TbDeopt {
+            pos: usize,
+            reg: u8,
+            bit: u8,
+            is_tbnz: bool,
         },
     }
 
@@ -355,13 +375,26 @@ mod aarch64 {
                 } => {
                     has_guards = true;
                     let s = ensure_reg(&mut out, loc(src), 9);
-                    mov_imm64(&mut out, 10, mask);
-                    emit_u32(&mut out, 0x8A0A_0009 | ((s as u32) << 5)); // and x9, s, x10
-                    mov_imm64(&mut out, 10, expected);
-                    emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
-                    let pos = out.len();
-                    emit_u32(&mut out, 0);
-                    fixups.push(Fixup::BDeopt { pos, cond: COND_NE });
+                    if mask.count_ones() == 1 && (expected == 0 || expected == mask) {
+                        let bit = mask.trailing_zeros() as u8;
+                        let is_tbnz = expected == 0;
+                        let pos = out.len();
+                        emit_u32(&mut out, 0);
+                        fixups.push(Fixup::TbDeopt {
+                            pos,
+                            reg: s,
+                            bit,
+                            is_tbnz,
+                        });
+                    } else {
+                        mov_imm64(&mut out, 10, mask);
+                        emit_u32(&mut out, 0x8A0A_0009 | ((s as u32) << 5)); // and x9, s, x10
+                        mov_imm64(&mut out, 10, expected);
+                        emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
+                        let pos = out.len();
+                        emit_u32(&mut out, 0);
+                        fixups.push(Fixup::BDeopt { pos, cond: COND_NE });
+                    }
                 }
                 Inst::GuardEq { lhs, rhs } => {
                     has_guards = true;
@@ -426,6 +459,39 @@ mod aarch64 {
                         pos: pos_false,
                         target: if_false,
                     });
+                }
+                Inst::Select {
+                    dst,
+                    cond,
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
+                    let t_reg = ensure_reg(&mut out, loc(if_true), 9);
+                    let f_reg = ensure_reg(&mut out, loc(if_false), 10);
+                    let d_reg = match loc(dst) {
+                        VRegLoc::Reg(r) => r,
+                        VRegLoc::StackOffset(_) => 9,
+                    };
+                    let cc: u32 = match cond {
+                        SelectCond::Eq => 0x0,
+                        SelectCond::Ne => 0x1,
+                        SelectCond::Lt => 0xB,
+                        SelectCond::Ult => 0x3,
+                    };
+                    emit_u32(
+                        &mut out,
+                        0x9A80_0000
+                            | ((f_reg as u32) << 16)
+                            | (cc << 12)
+                            | ((t_reg as u32) << 5)
+                            | (d_reg as u32),
+                    );
+                    if let VRegLoc::StackOffset(off) = loc(dst) {
+                        str_sp(&mut out, 9, off);
+                    }
                 }
                 Inst::CallHelper {
                     dst,
@@ -515,6 +581,28 @@ mod aarch64 {
                         &mut out,
                         pos,
                         0x5400_0000 | (((delta as i32 as u32) & 0x7_FFFF) << 5) | (cond as u32),
+                    );
+                }
+                Fixup::TbDeopt {
+                    pos,
+                    reg,
+                    bit,
+                    is_tbnz,
+                } => {
+                    let delta = (deopt_off as isize - pos as isize) / 4;
+                    let b5 = ((bit as u32) >> 5) & 1;
+                    let b40 = (bit as u32) & 0x1F;
+                    let op = if is_tbnz { 1u32 } else { 0u32 };
+                    let imm14 = (delta as i32 as u32) & 0x3FFF;
+                    patch_u32(
+                        &mut out,
+                        pos,
+                        0x3600_0000
+                            | (b5 << 31)
+                            | (op << 24)
+                            | (b40 << 19)
+                            | (imm14 << 5)
+                            | (reg as u32),
                     );
                 }
             }
@@ -792,6 +880,26 @@ mod x86_64 {
                         pos: pos_false,
                         target: if_false,
                     });
+                }
+                Inst::Select {
+                    dst,
+                    cond,
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
+                    move_loc_to_reg(&mut out, loc(if_false), 0); // rax = if_false (mov preserves EFLAGS)
+                    let tr = load_to_reg(&mut out, loc(if_true), 1);
+                    let opc: u8 = match cond {
+                        SelectCond::Eq => 0x44,
+                        SelectCond::Ne => 0x45,
+                        SelectCond::Lt => 0x4C,
+                        SelectCond::Ult => 0x42,
+                    };
+                    out.extend_from_slice(&[rex(0, 0, tr), 0x0F, opc, modrm_reg(0, tr)]);
+                    store_reg_to_loc(&mut out, 0, loc(dst));
                 }
                 Inst::CallHelper {
                     dst,

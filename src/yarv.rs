@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{IrBuilder, IrError, IrFunction, LabelId, VReg};
+use crate::runtime_lifter::{LifterError, RuntimeCatalog};
 
 pub const RUBY_QFALSE: i64 = 0x00;
 pub const RUBY_QNIL: i64 = 0x04;
@@ -24,7 +25,14 @@ pub enum YarvError {
     StackOverflow,
     InvalidLocalIndex(u16),
     UnsupportedArity(u8),
+    Lifter(LifterError),
     Ir(IrError),
+}
+
+impl From<LifterError> for YarvError {
+    fn from(e: LifterError) -> Self {
+        Self::Lifter(e)
+    }
 }
 
 impl From<IrError> for YarvError {
@@ -205,6 +213,20 @@ fn emit_cmp_branch(
 }
 
 pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
+    compile_yarv_core(iseq, None)
+}
+
+pub fn compile_yarv_with_runtime(
+    iseq: &YarvIseq,
+    catalog: &RuntimeCatalog,
+) -> Result<IrFunction, YarvError> {
+    compile_yarv_core(iseq, Some(catalog))
+}
+
+fn compile_yarv_core(
+    iseq: &YarvIseq,
+    catalog: Option<&RuntimeCatalog>,
+) -> Result<IrFunction, YarvError> {
     if iseq.lead_num > 2 {
         return Err(YarvError::UnsupportedArity(iseq.lead_num));
     }
@@ -219,6 +241,8 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
     for i in 0..iseq.local_size {
         if i < iseq.lead_num as u16 {
             locals.push(b.param(i as u8));
+        } else if let Some(cat) = catalog {
+            locals.push(cat.splice_handler(&mut b, "const_null", &[])?);
         } else {
             locals.push(b.const_i64(RUBY_QNIL));
         }
@@ -322,62 +346,78 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
             continue;
         }
 
-        if let Some(kind) = cmp_kind(&op) {
-            let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-            let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-            b.guard_tag_eq(lhs, 1, 1);
-            b.guard_tag_eq(rhs, 1, 1);
+        if catalog.is_none() {
+            if let Some(kind) = cmp_kind(&op) {
+                let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                b.guard_tag_eq(lhs, 1, 1);
+                b.guard_tag_eq(rhs, 1, 1);
 
-            match iseq.ops.get(idx + 1) {
-                Some(YarvOp::BranchIf(target)) | Some(YarvOp::BranchUnless(target)) => {
-                    let is_unless = matches!(iseq.ops[idx + 1], YarvOp::BranchUnless(_));
-                    let target_id = *target;
-                    let target_lbl = *label_map.get(&target_id).ok_or_else(|| {
-                        YarvError::MalformedProgram(format!("unknown label {target_id}"))
-                    })?;
-                    prepare_jump_stack(&mut b, &mut label_stacks, target_id, &stack)?;
-                    let fallthrough = b.new_label();
-                    let (t_lbl, f_lbl) = if is_unless {
-                        (fallthrough, target_lbl)
-                    } else {
-                        (target_lbl, fallthrough)
-                    };
-                    emit_cmp_branch(&mut b, kind, lhs, rhs, t_lbl, f_lbl);
-                    b.bind_label(fallthrough);
-                    idx += 2;
-                    continue;
-                }
-                _ => {
-                    let res = b.new_vreg();
-                    let l_true = b.new_label();
-                    let l_false = b.new_label();
-                    let l_done = b.new_label();
-                    emit_cmp_branch(&mut b, kind, lhs, rhs, l_true, l_false);
-                    b.bind_label(l_true);
-                    let qtrue = b.const_i64(RUBY_QTRUE);
-                    b.mov(res, qtrue);
-                    b.jump(l_done);
-                    b.bind_label(l_false);
-                    let qfalse = b.const_i64(RUBY_QFALSE);
-                    b.mov(res, qfalse);
-                    b.jump(l_done);
-                    b.bind_label(l_done);
-                    stack.push(res);
-                    idx += 1;
-                    continue;
+                match iseq.ops.get(idx + 1) {
+                    Some(YarvOp::BranchIf(target)) | Some(YarvOp::BranchUnless(target)) => {
+                        let is_unless = matches!(iseq.ops[idx + 1], YarvOp::BranchUnless(_));
+                        let target_id = *target;
+                        let target_lbl = *label_map.get(&target_id).ok_or_else(|| {
+                            YarvError::MalformedProgram(format!("unknown label {target_id}"))
+                        })?;
+                        prepare_jump_stack(&mut b, &mut label_stacks, target_id, &stack)?;
+                        let fallthrough = b.new_label();
+                        let (t_lbl, f_lbl) = if is_unless {
+                            (fallthrough, target_lbl)
+                        } else {
+                            (target_lbl, fallthrough)
+                        };
+                        emit_cmp_branch(&mut b, kind, lhs, rhs, t_lbl, f_lbl);
+                        b.bind_label(fallthrough);
+                        idx += 2;
+                        continue;
+                    }
+                    _ => {
+                        let res = b.new_vreg();
+                        let l_true = b.new_label();
+                        let l_false = b.new_label();
+                        let l_done = b.new_label();
+                        emit_cmp_branch(&mut b, kind, lhs, rhs, l_true, l_false);
+                        b.bind_label(l_true);
+                        let qtrue = b.const_i64(RUBY_QTRUE);
+                        b.mov(res, qtrue);
+                        b.jump(l_done);
+                        b.bind_label(l_false);
+                        let qfalse = b.const_i64(RUBY_QFALSE);
+                        b.mov(res, qfalse);
+                        b.jump(l_done);
+                        b.bind_label(l_done);
+                        stack.push(res);
+                        idx += 1;
+                        continue;
+                    }
                 }
             }
         }
 
         match op {
             YarvOp::PutSelf | YarvOp::PutNil => {
-                stack.push(b.const_i64(RUBY_QNIL));
+                if let Some(cat) = catalog {
+                    stack.push(cat.splice_handler(&mut b, "const_null", &[])?);
+                } else {
+                    stack.push(b.const_i64(RUBY_QNIL));
+                }
             }
             YarvOp::PutBool(v) => {
-                stack.push(b.const_i64(if v { RUBY_QTRUE } else { RUBY_QFALSE }));
+                if let Some(cat) = catalog {
+                    let raw = b.const_i64(if v { 1 } else { 0 });
+                    stack.push(cat.splice_handler(&mut b, "const_bool", &[raw])?);
+                } else {
+                    stack.push(b.const_i64(if v { RUBY_QTRUE } else { RUBY_QFALSE }));
+                }
             }
             YarvOp::PutFix(n) => {
-                stack.push(b.const_i64(int2fix(n)));
+                if let Some(cat) = catalog {
+                    let raw = b.const_i64(n);
+                    stack.push(cat.splice_handler(&mut b, "const_int", &[raw])?);
+                } else {
+                    stack.push(b.const_i64(int2fix(n)));
+                }
             }
             YarvOp::Pop => {
                 stack.pop().ok_or(YarvError::StackUnderflow)?;
@@ -398,39 +438,72 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
             YarvOp::OptPlus | YarvOp::OptMinus => {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                b.guard_tag_eq(lhs, 1, 1);
-                b.guard_tag_eq(rhs, 1, 1);
-                let ua = b.sar_imm(lhs, 1);
-                let ub = b.sar_imm(rhs, 1);
-                let u = if matches!(op, YarvOp::OptPlus) {
-                    b.add(ua, ub)
+                if let Some(cat) = catalog {
+                    let op_name = if matches!(op, YarvOp::OptPlus) {
+                        "add"
+                    } else {
+                        "sub"
+                    };
+                    stack.push(cat.splice_handler(&mut b, op_name, &[lhs, rhs])?);
                 } else {
-                    b.sub(ua, ub)
-                };
-                let shl = b.shl_imm(u, 1);
-                let rt = b.sar_imm(shl, 1);
-                b.guard_eq(rt, u);
-                let one = b.const_i64(1);
-                stack.push(b.bit_or(shl, one));
+                    b.guard_tag_eq(lhs, 1, 1);
+                    b.guard_tag_eq(rhs, 1, 1);
+                    let ua = b.sar_imm(lhs, 1);
+                    let ub = b.sar_imm(rhs, 1);
+                    let u = if matches!(op, YarvOp::OptPlus) {
+                        b.add(ua, ub)
+                    } else {
+                        b.sub(ua, ub)
+                    };
+                    let shl = b.shl_imm(u, 1);
+                    let rt = b.sar_imm(shl, 1);
+                    b.guard_eq(rt, u);
+                    let one = b.const_i64(1);
+                    stack.push(b.bit_or(shl, one));
+                }
             }
             YarvOp::OptMult => {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                b.guard_tag_eq(lhs, 1, 1);
-                b.guard_tag_eq(rhs, 1, 1);
-                let ua = b.sar_imm(lhs, 1);
-                let ub = b.sar_imm(rhs, 1);
-                // Guard 31-bit signed operand range so product fits 63-bit Fixnum without overflow.
-                let a_shl = b.shl_imm(ua, 33);
-                let a_chk = b.sar_imm(a_shl, 33);
-                b.guard_eq(a_chk, ua);
-                let b_shl = b.shl_imm(ub, 33);
-                let b_chk = b.sar_imm(b_shl, 33);
-                b.guard_eq(b_chk, ub);
-                let u = b.mul(ua, ub);
-                let shl = b.shl_imm(u, 1);
-                let one = b.const_i64(1);
-                stack.push(b.bit_or(shl, one));
+                if let Some(cat) = catalog {
+                    stack.push(cat.splice_handler(&mut b, "mul", &[lhs, rhs])?);
+                } else {
+                    b.guard_tag_eq(lhs, 1, 1);
+                    b.guard_tag_eq(rhs, 1, 1);
+                    let ua = b.sar_imm(lhs, 1);
+                    let ub = b.sar_imm(rhs, 1);
+                    // Guard 31-bit signed operand range so product fits 63-bit Fixnum without overflow.
+                    let a_shl = b.shl_imm(ua, 33);
+                    let a_chk = b.sar_imm(a_shl, 33);
+                    b.guard_eq(a_chk, ua);
+                    let b_shl = b.shl_imm(ub, 33);
+                    let b_chk = b.sar_imm(b_shl, 33);
+                    b.guard_eq(b_chk, ub);
+                    let u = b.mul(ua, ub);
+                    let shl = b.shl_imm(u, 1);
+                    let one = b.const_i64(1);
+                    stack.push(b.bit_or(shl, one));
+                }
+            }
+            YarvOp::OptEq
+            | YarvOp::OptNeq
+            | YarvOp::OptLt
+            | YarvOp::OptLe
+            | YarvOp::OptGt
+            | YarvOp::OptGe => {
+                let cat = catalog.expect("legacy path handles comparisons above");
+                let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let name = match op {
+                    YarvOp::OptEq => "eq",
+                    YarvOp::OptNeq => "neq",
+                    YarvOp::OptLt => "lt",
+                    YarvOp::OptLe => "le",
+                    YarvOp::OptGt => "gt",
+                    YarvOp::OptGe => "ge",
+                    _ => unreachable!(),
+                };
+                stack.push(cat.splice_handler(&mut b, name, &[lhs, rhs])?);
             }
             YarvOp::Jump(target) => {
                 let target_lbl = *label_map.get(&target).ok_or_else(|| {
@@ -448,14 +521,17 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
                 })?;
                 prepare_jump_stack(&mut b, &mut label_stacks, target, &stack)?;
                 let fallthrough = b.new_label();
-                let mask = b.const_i64(!RUBY_QNIL);
-                let masked = b.bit_and(cond, mask);
                 let zero = b.const_i64(0);
-                // masked == 0 iff cond is Qfalse (0x00) or Qnil (0x04)
-                if is_unless {
-                    b.branch_eq(masked, zero, target_lbl, fallthrough);
+                let truthy = if let Some(cat) = catalog {
+                    cat.splice_handler(&mut b, "is_truthy", &[cond])?
                 } else {
-                    b.branch_eq(masked, zero, fallthrough, target_lbl);
+                    let mask = b.const_i64(!RUBY_QNIL);
+                    b.bit_and(cond, mask)
+                };
+                if is_unless {
+                    b.branch_eq(truthy, zero, target_lbl, fallthrough);
+                } else {
+                    b.branch_eq(truthy, zero, fallthrough, target_lbl);
                 }
                 b.bind_label(fallthrough);
             }
@@ -463,19 +539,30 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
                 if argc > 2 {
                     return Err(YarvError::UnsupportedArity(argc));
                 }
+                let mut null_sentinel = || -> Result<VReg, YarvError> {
+                    if let Some(cat) = catalog {
+                        Ok(cat.splice_handler(&mut b, "const_null", &[])?)
+                    } else {
+                        Ok(b.const_i64(RUBY_QNIL))
+                    }
+                };
                 let arg1 = if argc == 2 {
                     stack.pop().ok_or(YarvError::StackUnderflow)?
                 } else {
-                    b.const_i64(RUBY_QNIL)
+                    null_sentinel()?
                 };
                 let arg0 = if argc >= 1 {
                     stack.pop().ok_or(YarvError::StackUnderflow)?
                 } else {
-                    b.const_i64(RUBY_QNIL)
+                    null_sentinel()?
                 };
                 let _recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let res = b.call_slot(slot_id, arg0, arg1);
-                let qundef = b.const_i64(RUBY_QUNDEF);
+                let qundef = if let Some(cat) = catalog {
+                    cat.splice_handler(&mut b, "const_undef", &[])?
+                } else {
+                    b.const_i64(RUBY_QUNDEF)
+                };
                 b.guard_ne(res, qundef);
                 stack.push(res);
             }
@@ -484,13 +571,7 @@ pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
                 b.ret(ret);
                 reachable = false;
             }
-            YarvOp::Label(_)
-            | YarvOp::OptEq
-            | YarvOp::OptNeq
-            | YarvOp::OptLt
-            | YarvOp::OptLe
-            | YarvOp::OptGt
-            | YarvOp::OptGe => unreachable!(),
+            YarvOp::Label(_) => unreachable!(),
         }
 
         if stack.len() > 32 {

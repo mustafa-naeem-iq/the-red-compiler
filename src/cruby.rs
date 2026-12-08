@@ -4,10 +4,11 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
+use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
 use crate::yarv::{
-    compile_yarv_to_ir, fix2int, int2fix, parse_yarv_text, YarvError, RUBY_QFALSE, RUBY_QNIL,
-    RUBY_QTRUE, RUBY_QUNDEF,
+    compile_yarv_with_runtime, fix2int, int2fix, parse_yarv_text, YarvError, RUBY_QFALSE,
+    RUBY_QNIL, RUBY_QTRUE, RUBY_QUNDEF,
 };
 
 pub type VALUE = usize;
@@ -43,9 +44,14 @@ impl Registry {
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+static MRI_RUNTIME: OnceLock<RuntimeCatalog> = OnceLock::new();
 
 fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::new()))
+}
+
+fn mri_runtime() -> &'static RuntimeCatalog {
+    MRI_RUNTIME.get_or_init(|| RuntimeCatalog::mri_builtin().expect("failed to lift mri_runtime.c"))
 }
 
 unsafe fn ruby_str(mut v: VALUE) -> String {
@@ -154,7 +160,7 @@ unsafe extern "C" fn cruby_paint_yarv(
         }
         Err(_) => return int2fix(-1) as VALUE,
     };
-    let ir = match compile_yarv_to_ir(&iseq) {
+    let ir = match compile_yarv_with_runtime(&iseq, mri_runtime()) {
         Ok(ir) => ir,
         Err(YarvError::UnsupportedArity(_)) => return int2fix(0) as VALUE,
         Err(_) => return int2fix(-1) as VALUE,

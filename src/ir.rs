@@ -16,6 +16,14 @@ pub enum IrError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectCond {
+    Eq,
+    Ne,
+    Lt,
+    Ult,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inst {
     Param {
         dst: VReg,
@@ -92,6 +100,14 @@ pub enum Inst {
         rhs: VReg,
         if_true: LabelId,
         if_false: LabelId,
+    },
+    Select {
+        dst: VReg,
+        cond: SelectCond,
+        lhs: VReg,
+        rhs: VReg,
+        if_true: VReg,
+        if_false: VReg,
     },
     CallHelper {
         dst: VReg,
@@ -213,6 +229,20 @@ impl IrFunction {
                     check_vreg(rhs)?;
                     check_label(if_true)?;
                     check_label(if_false)?;
+                }
+                Inst::Select {
+                    dst,
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                    ..
+                } => {
+                    check_vreg(dst)?;
+                    check_vreg(lhs)?;
+                    check_vreg(rhs)?;
+                    check_vreg(if_true)?;
+                    check_vreg(if_false)?;
                 }
                 Inst::CallHelper {
                     dst, arg0, arg1, ..
@@ -356,6 +386,26 @@ impl IrBuilder {
         });
     }
 
+    pub fn select(
+        &mut self,
+        cond: SelectCond,
+        lhs: VReg,
+        rhs: VReg,
+        if_true: VReg,
+        if_false: VReg,
+    ) -> VReg {
+        let dst = self.new_vreg();
+        self.insts.push(Inst::Select {
+            dst,
+            cond,
+            lhs,
+            rhs,
+            if_true,
+            if_false,
+        });
+        dst
+    }
+
     pub fn call_helper(&mut self, helper_idx: u16, arg0: VReg, arg1: VReg) -> VReg {
         let dst = self.new_vreg();
         self.insts.push(Inst::CallHelper {
@@ -380,6 +430,10 @@ impl IrBuilder {
 
     pub fn ret(&mut self, src: VReg) {
         self.insts.push(Inst::Ret { src });
+    }
+
+    pub fn emit(&mut self, inst: Inst) {
+        self.insts.push(inst);
     }
 
     pub fn build(self) -> Result<IrFunction, IrError> {
