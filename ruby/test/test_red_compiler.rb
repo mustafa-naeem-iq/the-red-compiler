@@ -170,6 +170,79 @@ Dir.mktmpdir("red_cruby_test") do |dir|
   assert_eq(34, app.tiered_fn(10, 10), "tiered_fn after compact")
   assert_eq(3000, app.loop_sum(1000, 3), "loop_sum still alive after compact")
 
+  # 8. Sound self passthrough, Rails object-model opcodes, visibility, non-deopt side effects, and warm rehydration.
+  eval <<~RUBY, binding, __FILE__, __LINE__ + 1
+    class RailsObjDemo
+      GREETING = "hello"
+      def initialize(x)
+        @x = x
+      end
+      def ret_self
+        self
+      end
+      def bump_and_add(a, b)
+        @calls = (@calls || 0) + 1
+        out = a + b
+        [GREETING, @x, @calls, out, { k: "ok", n: out }, secret_tag(1)]
+      end
+      private
+      def secret_tag(v)
+        v + 9
+      end
+    end
+  RUBY
+
+  assert_eq(true, engine.compile(Symbol, :to_sym, quality: :sealed), "compile Symbol#to_sym")
+  assert_eq(:run, :run.to_sym, "Symbol#to_sym preserves self")
+  assert_eq(true, engine.compile(Integer, :to_i, quality: :sealed), "compile Integer#to_i")
+  assert_eq(42, 42.to_i, "Integer#to_i preserves self")
+
+  obj = RailsObjDemo.new(100)
+  assert_eq(true, engine.compile(RailsObjDemo, :ret_self, quality: :sealed), "compile ret_self")
+  assert_eq(obj.object_id, obj.ret_self.object_id, "ret_self returns exact self")
+  assert_eq(true, engine.compile(RailsObjDemo, :secret_tag, quality: :sealed), "compile private method")
+  assert_eq(true, RailsObjDemo.private_method_defined?(:secret_tag, false), "private visibility preserved")
+  assert_eq(true, engine.compile(RailsObjDemo, :bump_and_add, quality: :sealed), "compile bump_and_add")
+
+  assert_eq(["hello", 100, 1, 7, { k: "ok", n: 7 }, 10], obj.bump_and_add(3, 4), "bump_and_add Fixnum")
+  # Polymorphic non-Fixnum inputs mutate @calls ONCE without re-executing via deopt!
+  assert_eq(["hello", 100, 2, "ab", { k: "ok", n: "ab" }, 10], obj.bump_and_add("a", "b"), "bump_and_add String non-deopt")
+
+  warm_obj_slab = File.join(dir, "warm_obj.red.dust")
+  warm_obj_script = <<~RUBY
+    require #{lib_path.inspect}
+    class WarmObjDemo
+      TAG = :v1
+      def initialize(base)
+        @base = base
+      end
+      def compute(a, b)
+        @hits = (@hits || 0) + 1
+        { tag: TAG, base: @base, hits: @hits, sum: a + b, s: "m".dup }
+      end
+    end
+    eng = RedCompiler::Engine.new(#{warm_obj_slab.inspect})
+    mode = eng.watch(WarmObjDemo, :compute, primer_at: 1, polished_at: 2, sealed_at: 3)
+    d = WarmObjDemo.new(10)
+    r1 = d.compute(2, 3)
+    raise "bad r1 \#{r1.inspect}" unless r1 == { tag: :v1, base: 10, hits: 1, sum: 5, s: "m" }
+    if ARGV[0] == "warm_up"
+      d.compute(2, 3)
+      d.compute(2, 3)
+      d.compute(2, 3)
+    end
+    puts "\#{mode}:\#{eng.quality(WarmObjDemo, :compute)}:\#{r1[:s].frozen?}"
+    eng.close
+  RUBY
+
+  o1, s1 = Open3.capture2("ruby", "-e", warm_obj_script, "warm_up")
+  raise "warm obj child 1 failed: #{o1}" unless s1.success?
+  assert_eq("cold:sealed:false", o1.strip, "warm obj child 1 seals slab")
+
+  o2, s2 = Open3.capture2("ruby", "-e", warm_obj_script, "verify_warm")
+  raise "warm obj child 2 failed: #{o2}" unless s2.success?
+  assert_eq("warm:sealed:false", o2.strip, "warm obj child 2 rehydrates ivars/consts/sends/literals directly")
+
   engine.close
 end
 

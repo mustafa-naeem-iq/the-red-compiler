@@ -11,6 +11,8 @@ pub struct VmContext {
     pub interp_hits: u64,
     pub fallback_value: i64,
     pub deopt_trampoline: usize,
+    pub self_val: i64,
+    pub runtime_data: *mut core::ffi::c_void,
 }
 
 /// Default cold/invalidated fallback trampoline incrementing `interp_hits`.

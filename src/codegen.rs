@@ -286,12 +286,23 @@ mod aarch64 {
         for inst in &func.insts {
             match *inst {
                 Inst::Param { dst, index } => {
-                    let src_off = if index == 0 { 8 } else { 16 };
-                    match loc(dst) {
-                        VRegLoc::Reg(r) => ldr_sp(&mut out, r, src_off),
-                        VRegLoc::StackOffset(off) => {
-                            ldr_sp(&mut out, 9, src_off);
-                            str_sp(&mut out, 9, off);
+                    if index == 2 {
+                        ldr_sp(&mut out, 9, 0); // ctx
+                        match loc(dst) {
+                            VRegLoc::Reg(r) => ldr_base(&mut out, r, 9, 40),
+                            VRegLoc::StackOffset(off) => {
+                                ldr_base(&mut out, 9, 9, 40);
+                                str_sp(&mut out, 9, off);
+                            }
+                        }
+                    } else {
+                        let src_off = if index == 0 { 8 } else { 16 };
+                        match loc(dst) {
+                            VRegLoc::Reg(r) => ldr_sp(&mut out, r, src_off),
+                            VRegLoc::StackOffset(off) => {
+                                ldr_sp(&mut out, 9, src_off);
+                                str_sp(&mut out, 9, off);
+                            }
                         }
                     }
                 }
@@ -728,12 +739,18 @@ mod x86_64 {
         for inst in &func.insts {
             match *inst {
                 Inst::Param { dst, index } => {
-                    let src_off = if index == 0 { 8 } else { 16 };
-                    match loc(dst) {
-                        VRegLoc::Reg(r) => load_sp(&mut out, r, src_off),
-                        VRegLoc::StackOffset(off) => {
-                            load_sp(&mut out, 0, src_off);
-                            store_sp(&mut out, 0, off);
+                    if index == 2 {
+                        load_sp(&mut out, 0, 0); // rax = ctx
+                        out.extend_from_slice(&[0x48, 0x8B, 0x40, 40]); // mov rax, [rax + 40]
+                        store_reg_to_loc(&mut out, 0, loc(dst));
+                    } else {
+                        let src_off = if index == 0 { 8 } else { 16 };
+                        match loc(dst) {
+                            VRegLoc::Reg(r) => load_sp(&mut out, r, src_off),
+                            VRegLoc::StackOffset(off) => {
+                                load_sp(&mut out, 0, src_off);
+                                store_sp(&mut out, 0, off);
+                            }
                         }
                     }
                 }

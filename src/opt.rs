@@ -1405,10 +1405,19 @@ pub fn inline_callees(
 
                     for cinst in &callee.insts {
                         match *cinst {
-                            Inst::Param { dst: cdst, index } => out.push(Inst::Mov {
-                                dst: rv(cdst),
-                                src: if index == 0 { arg0 } else { arg1 },
-                            }),
+                            Inst::Param { dst: cdst, index } => {
+                                if index == 2 {
+                                    out.push(Inst::Param {
+                                        dst: rv(cdst),
+                                        index: 2,
+                                    });
+                                } else {
+                                    out.push(Inst::Mov {
+                                        dst: rv(cdst),
+                                        src: if index == 0 { arg0 } else { arg1 },
+                                    });
+                                }
+                            }
                             Inst::ConstI64 { dst: cdst, imm } => {
                                 out.push(Inst::ConstI64 { dst: rv(cdst), imm })
                             }

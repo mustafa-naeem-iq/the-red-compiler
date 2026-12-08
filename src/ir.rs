@@ -181,7 +181,7 @@ impl IrFunction {
             match *inst {
                 Inst::Param { dst, index } => {
                     check_vreg(dst)?;
-                    if index > 1 {
+                    if index > 2 {
                         return Err(IrError::InvalidParamIndex(index));
                     }
                 }

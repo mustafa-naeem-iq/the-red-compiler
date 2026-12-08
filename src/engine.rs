@@ -258,7 +258,36 @@ impl CodeKvEngine {
         Ok(invalidated)
     }
 
-    pub fn call(&self, slot_id: SlotId, a: i64, b: i64, fallback_value: i64) -> (i64, u64) {
+    pub fn dispatch_slot_ptr(&self, slot_id: SlotId) -> *const AtomicUsize {
+        assert!(
+            (slot_id as usize) < self.dispatch.len(),
+            "slot_id {slot_id} exceeds max_slots {}",
+            self.dispatch.len()
+        );
+        unsafe { self.dispatch.base_ptr().add(slot_id as usize) }
+    }
+
+    pub fn dispatch_base_ptr(&self) -> *const AtomicUsize {
+        self.dispatch.base_ptr()
+    }
+
+    pub fn rt_helpers_ptr(&self) -> *const usize {
+        self.rt_helpers.as_ptr()
+    }
+
+    pub fn active_calls_ptr(&self) -> *const AtomicUsize {
+        &self.active_calls as *const AtomicUsize
+    }
+
+    pub fn call_with_context(
+        &self,
+        slot_id: SlotId,
+        self_val: i64,
+        runtime_data: *mut core::ffi::c_void,
+        a: i64,
+        b: i64,
+        fallback_value: i64,
+    ) -> (i64, u64) {
         self.active_calls.fetch_add(1, Ordering::AcqRel);
         let _guard = CallGuard(&self.active_calls);
 
@@ -268,10 +297,16 @@ impl CodeKvEngine {
             interp_hits: 0,
             fallback_value,
             deopt_trampoline: default_interpreter_trampoline as *const () as usize,
+            self_val,
+            runtime_data,
         };
         let fn_ptr = self.dispatch.get(slot_id);
         let res = unsafe { fn_ptr(&mut ctx as *mut VmContext, a, b) };
         (res, ctx.interp_hits)
+    }
+
+    pub fn call(&self, slot_id: SlotId, a: i64, b: i64, fallback_value: i64) -> (i64, u64) {
+        self.call_with_context(slot_id, 0, core::ptr::null_mut(), a, b, fallback_value)
     }
 
     pub fn arena_used(&self) -> usize {

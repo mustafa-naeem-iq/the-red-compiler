@@ -9,6 +9,27 @@ pub const RUBY_QTRUE: i64 = 0x14;
 pub const RUBY_QUNDEF: i64 = 0x24;
 pub const RUBY_FIXNUM_FLAG: i64 = 0x01;
 
+pub const RT_HELPER_IVAR_GET: u16 = 0;
+pub const RT_HELPER_IVAR_SET: u16 = 1;
+pub const RT_HELPER_CONST_GET: u16 = 2;
+pub const RT_HELPER_LITERAL: u16 = 3;
+pub const RT_HELPER_PUTSTRING: u16 = 4;
+pub const RT_HELPER_SEND0: u16 = 5;
+pub const RT_HELPER_PUSH_ARG: u16 = 6;
+pub const RT_HELPER_SEND_N: u16 = 7;
+pub const RT_HELPER_NEWARRAY: u16 = 8;
+pub const RT_HELPER_NEWHASH: u16 = 9;
+pub const RT_HELPER_OPT_PLUS: u16 = 10;
+pub const RT_HELPER_OPT_MINUS: u16 = 11;
+pub const RT_HELPER_OPT_MULT: u16 = 12;
+pub const RT_HELPER_OPT_EQ: u16 = 13;
+pub const RT_HELPER_OPT_NEQ: u16 = 14;
+pub const RT_HELPER_OPT_LT: u16 = 15;
+pub const RT_HELPER_OPT_LE: u16 = 16;
+pub const RT_HELPER_OPT_GT: u16 = 17;
+pub const RT_HELPER_OPT_GE: u16 = 18;
+pub const RT_HELPER_COUNT: usize = 19;
+
 pub const fn int2fix(n: i64) -> i64 {
     (n << 1) | 1
 }
@@ -47,10 +68,26 @@ pub enum YarvOp {
     PutNil,
     PutBool(bool),
     PutFix(i64),
+    PutSym(Vec<u8>),
+    PutStrFrozen(Vec<u8>),
+    PutStrMut(Vec<u8>),
     Pop,
     Dup,
+    Nop,
+    Swap,
+    TopN(usize),
+    SetN(usize),
+    AdjustStack(usize),
     GetLocal(u16),
     SetLocal(u16),
+    GetIvar(Vec<u8>),
+    SetIvar(Vec<u8>),
+    GetConstPath {
+        is_absolute: bool,
+        segments: Vec<Vec<u8>>,
+    },
+    NewArray(u16),
+    NewHash(u16),
     OptPlus,
     OptMinus,
     OptMult,
@@ -64,7 +101,15 @@ pub enum YarvOp {
     Jump(u16),
     BranchIf(u16),
     BranchUnless(u16),
-    SendSelfSlot { slot_id: u32, argc: u8 },
+    SendSelfSlot {
+        slot_id: u32,
+        argc: u8,
+    },
+    SendRt {
+        argc: u8,
+        is_fcall: bool,
+        mid: Vec<u8>,
+    },
     Leave,
 }
 
@@ -73,6 +118,33 @@ pub struct YarvIseq {
     pub local_size: u16,
     pub lead_num: u8,
     pub ops: Vec<YarvOp>,
+}
+
+fn decode_hex_payload(s: &str) -> Result<Vec<u8>, YarvError> {
+    if s == "-" {
+        return Ok(Vec::new());
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(YarvError::MalformedProgram(
+            "odd hex payload length".to_string(),
+        ));
+    }
+    let hex_nibble = |b: u8| -> Result<u8, YarvError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(YarvError::MalformedProgram("invalid hex char".to_string())),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
@@ -122,6 +194,22 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
                 .parse::<u8>()
                 .map_err(|_| YarvError::MalformedProgram(format!("line {}: bad u8", line_no + 1)))
         };
+        let parse_usize = |idx: usize| -> Result<usize, YarvError> {
+            parts
+                .get(idx)
+                .ok_or_else(|| {
+                    YarvError::MalformedProgram(format!("line {}: missing arg", line_no + 1))
+                })?
+                .parse::<usize>()
+                .map_err(|_| {
+                    YarvError::MalformedProgram(format!("line {}: bad usize", line_no + 1))
+                })
+        };
+        let get_str = |idx: usize| -> Result<&str, YarvError> {
+            parts.get(idx).copied().ok_or_else(|| {
+                YarvError::MalformedProgram(format!("line {}: missing arg", line_no + 1))
+            })
+        };
 
         match op {
             "HEADER" => {
@@ -136,10 +224,39 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
                 ops.push(YarvOp::PutBool(v != 0));
             }
             "PUTFIX" => ops.push(YarvOp::PutFix(parse_i64(1)?)),
+            "PUTSYM_HEX" => ops.push(YarvOp::PutSym(decode_hex_payload(get_str(1)?)?)),
+            "PUTSTR_FROZEN_HEX" => ops.push(YarvOp::PutStrFrozen(decode_hex_payload(get_str(1)?)?)),
+            "PUTSTR_MUT_HEX" => ops.push(YarvOp::PutStrMut(decode_hex_payload(get_str(1)?)?)),
             "POP" => ops.push(YarvOp::Pop),
             "DUP" => ops.push(YarvOp::Dup),
+            "NOP" => ops.push(YarvOp::Nop),
+            "SWAP" => ops.push(YarvOp::Swap),
+            "TOPN" => ops.push(YarvOp::TopN(parse_usize(1)?)),
+            "SETN" => ops.push(YarvOp::SetN(parse_usize(1)?)),
+            "ADJUSTSTACK" => ops.push(YarvOp::AdjustStack(parse_usize(1)?)),
             "GETLOCAL" => ops.push(YarvOp::GetLocal(parse_u16(1)?)),
             "SETLOCAL" => ops.push(YarvOp::SetLocal(parse_u16(1)?)),
+            "GETIVAR_HEX" => ops.push(YarvOp::GetIvar(decode_hex_payload(get_str(1)?)?)),
+            "SETIVAR_HEX" => ops.push(YarvOp::SetIvar(decode_hex_payload(get_str(1)?)?)),
+            "GETCONST" => {
+                let is_absolute = parse_u8(1)? != 0;
+                if parts.len() < 3 {
+                    return Err(YarvError::MalformedProgram(format!(
+                        "line {}: GETCONST requires >= 1 segment",
+                        line_no + 1
+                    )));
+                }
+                let mut segments = Vec::with_capacity(parts.len() - 2);
+                for &seg in &parts[2..] {
+                    segments.push(decode_hex_payload(seg)?);
+                }
+                ops.push(YarvOp::GetConstPath {
+                    is_absolute,
+                    segments,
+                });
+            }
+            "NEWARRAY" => ops.push(YarvOp::NewArray(parse_u16(1)?)),
+            "NEWHASH" => ops.push(YarvOp::NewHash(parse_u16(1)?)),
             "OPT_PLUS" => ops.push(YarvOp::OptPlus),
             "OPT_MINUS" => ops.push(YarvOp::OptMinus),
             "OPT_MULT" => ops.push(YarvOp::OptMult),
@@ -156,6 +273,11 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
             "SEND_SELF_SLOT" => ops.push(YarvOp::SendSelfSlot {
                 slot_id: parse_u32(1)?,
                 argc: parse_u8(2)?,
+            }),
+            "SEND_RT" => ops.push(YarvOp::SendRt {
+                argc: parse_u8(1)?,
+                is_fcall: parse_u8(2)? != 0,
+                mid: decode_hex_payload(get_str(3)?)?,
             }),
             "LEAVE" => ops.push(YarvOp::Leave),
             other => return Err(YarvError::UnsupportedOpcode(other.to_string())),
@@ -213,19 +335,32 @@ fn emit_cmp_branch(
 }
 
 pub fn compile_yarv_to_ir(iseq: &YarvIseq) -> Result<IrFunction, YarvError> {
-    compile_yarv_core(iseq, None)
+    compile_yarv_core(iseq, None, 0)
 }
 
 pub fn compile_yarv_with_runtime(
     iseq: &YarvIseq,
     catalog: &RuntimeCatalog,
 ) -> Result<IrFunction, YarvError> {
-    compile_yarv_core(iseq, Some(catalog))
+    compile_yarv_core(iseq, Some(catalog), 0)
+}
+
+pub fn compile_yarv_for_slot(
+    iseq: &YarvIseq,
+    catalog: Option<&RuntimeCatalog>,
+    slot_id: u32,
+) -> Result<IrFunction, YarvError> {
+    compile_yarv_core(iseq, catalog, slot_id)
+}
+
+fn pack_slot_key(slot_id: u32, local_idx: u16) -> i64 {
+    (((slot_id as u64) << 16) | (local_idx as u64)) as i64
 }
 
 fn compile_yarv_core(
     iseq: &YarvIseq,
     catalog: Option<&RuntimeCatalog>,
+    slot_id: u32,
 ) -> Result<IrFunction, YarvError> {
     if iseq.lead_num > 2 {
         return Err(YarvError::UnsupportedArity(iseq.lead_num));
@@ -234,6 +369,56 @@ fn compile_yarv_core(
         return Err(YarvError::MalformedProgram(
             "invalid local_size relative to lead_num".to_string(),
         ));
+    }
+
+    let has_side_effects = iseq.ops.iter().any(|op| {
+        matches!(
+            op,
+            YarvOp::SetIvar(_)
+                | YarvOp::GetConstPath { .. }
+                | YarvOp::SendRt { .. }
+                | YarvOp::NewArray(_)
+                | YarvOp::NewHash(_)
+                | YarvOp::PutStrMut(_)
+        )
+    });
+
+    // Assign per-slot table indices in exact `iseq.ops` order before CFG skipping
+    // so runtime table population (`cruby.rs`) always matches 1-to-1.
+    let mut op_table_idx = vec![0u16; iseq.ops.len()];
+    let mut ivar_cnt = 0u16;
+    let mut lit_cnt = 0u16;
+    let mut const_cnt = 0u16;
+    let mut send_cnt = 0u16;
+    for (i, op) in iseq.ops.iter().enumerate() {
+        let slot = &mut op_table_idx[i];
+        match op {
+            YarvOp::GetIvar(_) | YarvOp::SetIvar(_) => {
+                *slot = ivar_cnt;
+                ivar_cnt = ivar_cnt
+                    .checked_add(1)
+                    .ok_or_else(|| YarvError::MalformedProgram("too many ivars".to_string()))?;
+            }
+            YarvOp::PutSym(_) | YarvOp::PutStrFrozen(_) | YarvOp::PutStrMut(_) => {
+                *slot = lit_cnt;
+                lit_cnt = lit_cnt
+                    .checked_add(1)
+                    .ok_or_else(|| YarvError::MalformedProgram("too many literals".to_string()))?;
+            }
+            YarvOp::GetConstPath { .. } => {
+                *slot = const_cnt;
+                const_cnt = const_cnt
+                    .checked_add(1)
+                    .ok_or_else(|| YarvError::MalformedProgram("too many consts".to_string()))?;
+            }
+            YarvOp::SendRt { .. } => {
+                *slot = send_cnt;
+                send_cnt = send_cnt
+                    .checked_add(1)
+                    .ok_or_else(|| YarvError::MalformedProgram("too many sends".to_string()))?;
+            }
+            _ => {}
+        }
     }
 
     let mut b = IrBuilder::new();
@@ -279,7 +464,7 @@ fn compile_yarv_core(
                               target: u16,
                               cur_stack: &[VReg]|
      -> Result<(), YarvError> {
-        if cur_stack.len() > 32 {
+        if cur_stack.len() > 64 {
             return Err(YarvError::StackOverflow);
         }
         if let Some(target_slots) = label_stacks.get(&target) {
@@ -346,7 +531,7 @@ fn compile_yarv_core(
             continue;
         }
 
-        if catalog.is_none() {
+        if catalog.is_none() && !has_side_effects {
             if let Some(kind) = cmp_kind(&op) {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
@@ -395,8 +580,12 @@ fn compile_yarv_core(
             }
         }
 
+        let local_tbl_idx = op_table_idx[idx];
         match op {
-            YarvOp::PutSelf | YarvOp::PutNil => {
+            YarvOp::PutSelf => {
+                stack.push(b.param(2));
+            }
+            YarvOp::PutNil => {
                 if let Some(cat) = catalog {
                     stack.push(cat.splice_handler(&mut b, "const_null", &[])?);
                 } else {
@@ -419,12 +608,51 @@ fn compile_yarv_core(
                     stack.push(b.const_i64(int2fix(n)));
                 }
             }
+            YarvOp::PutSym(_) | YarvOp::PutStrFrozen(_) => {
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                let zero = b.const_i64(0);
+                stack.push(b.call_helper(RT_HELPER_LITERAL, key, zero));
+            }
+            YarvOp::PutStrMut(_) => {
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                let zero = b.const_i64(0);
+                stack.push(b.call_helper(RT_HELPER_PUTSTRING, key, zero));
+            }
             YarvOp::Pop => {
                 stack.pop().ok_or(YarvError::StackUnderflow)?;
             }
             YarvOp::Dup => {
                 let top = *stack.last().ok_or(YarvError::StackUnderflow)?;
                 stack.push(top);
+            }
+            YarvOp::Nop => {}
+            YarvOp::Swap => {
+                let len = stack.len();
+                if len < 2 {
+                    return Err(YarvError::StackUnderflow);
+                }
+                stack.swap(len - 1, len - 2);
+            }
+            YarvOp::TopN(n) => {
+                if stack.len() <= n {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let val = stack[stack.len() - 1 - n];
+                stack.push(val);
+            }
+            YarvOp::SetN(n) => {
+                let len = stack.len();
+                if len <= n {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let top = stack[len - 1];
+                stack[len - 1 - n] = top;
+            }
+            YarvOp::AdjustStack(n) => {
+                if stack.len() < n {
+                    return Err(YarvError::StackUnderflow);
+                }
+                stack.truncate(stack.len() - n);
             }
             YarvOp::GetLocal(ep_idx) => {
                 let li = resolve_local(ep_idx)?;
@@ -435,10 +663,66 @@ fn compile_yarv_core(
                 let val = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 b.mov(locals[li], val);
             }
+            YarvOp::GetIvar(_) => {
+                let recv = b.param(2);
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                stack.push(b.call_helper(RT_HELPER_IVAR_GET, recv, key));
+            }
+            YarvOp::SetIvar(_) => {
+                let val = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                let _ = b.call_helper(RT_HELPER_IVAR_SET, val, key);
+            }
+            YarvOp::GetConstPath { .. } => {
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                let zero = b.const_i64(0);
+                stack.push(b.call_helper(RT_HELPER_CONST_GET, key, zero));
+            }
+            YarvOp::NewArray(n) => {
+                let count = n as usize;
+                if count > 16 {
+                    return Err(YarvError::UnsupportedOpcode("NEWARRAY_LARGE".to_string()));
+                }
+                if stack.len() < count {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let start = stack.len() - count;
+                let items: Vec<VReg> = stack.drain(start..).collect();
+                let zero = b.const_i64(0);
+                for item in items {
+                    let _ = b.call_helper(RT_HELPER_PUSH_ARG, item, zero);
+                }
+                let cnt_v = b.const_i64(count as i64);
+                stack.push(b.call_helper(RT_HELPER_NEWARRAY, cnt_v, zero));
+            }
+            YarvOp::NewHash(n) => {
+                let count = n as usize;
+                if count > 16 || count % 2 != 0 {
+                    return Err(YarvError::UnsupportedOpcode("NEWHASH_LARGE".to_string()));
+                }
+                if stack.len() < count {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let start = stack.len() - count;
+                let items: Vec<VReg> = stack.drain(start..).collect();
+                let zero = b.const_i64(0);
+                for item in items {
+                    let _ = b.call_helper(RT_HELPER_PUSH_ARG, item, zero);
+                }
+                let cnt_v = b.const_i64(count as i64);
+                stack.push(b.call_helper(RT_HELPER_NEWHASH, cnt_v, zero));
+            }
             YarvOp::OptPlus | YarvOp::OptMinus => {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                if let Some(cat) = catalog {
+                if has_side_effects {
+                    let helper_idx = if matches!(op, YarvOp::OptPlus) {
+                        RT_HELPER_OPT_PLUS
+                    } else {
+                        RT_HELPER_OPT_MINUS
+                    };
+                    stack.push(b.call_helper(helper_idx, lhs, rhs));
+                } else if let Some(cat) = catalog {
                     let op_name = if matches!(op, YarvOp::OptPlus) {
                         "add"
                     } else {
@@ -465,7 +749,9 @@ fn compile_yarv_core(
             YarvOp::OptMult => {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                if let Some(cat) = catalog {
+                if has_side_effects {
+                    stack.push(b.call_helper(RT_HELPER_OPT_MULT, lhs, rhs));
+                } else if let Some(cat) = catalog {
                     stack.push(cat.splice_handler(&mut b, "mul", &[lhs, rhs])?);
                 } else {
                     b.guard_tag_eq(lhs, 1, 1);
@@ -491,19 +777,32 @@ fn compile_yarv_core(
             | YarvOp::OptLe
             | YarvOp::OptGt
             | YarvOp::OptGe => {
-                let cat = catalog.expect("legacy path handles comparisons above");
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
                 let lhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                let name = match op {
-                    YarvOp::OptEq => "eq",
-                    YarvOp::OptNeq => "neq",
-                    YarvOp::OptLt => "lt",
-                    YarvOp::OptLe => "le",
-                    YarvOp::OptGt => "gt",
-                    YarvOp::OptGe => "ge",
-                    _ => unreachable!(),
-                };
-                stack.push(cat.splice_handler(&mut b, name, &[lhs, rhs])?);
+                if has_side_effects {
+                    let helper_idx = match op {
+                        YarvOp::OptEq => RT_HELPER_OPT_EQ,
+                        YarvOp::OptNeq => RT_HELPER_OPT_NEQ,
+                        YarvOp::OptLt => RT_HELPER_OPT_LT,
+                        YarvOp::OptLe => RT_HELPER_OPT_LE,
+                        YarvOp::OptGt => RT_HELPER_OPT_GT,
+                        YarvOp::OptGe => RT_HELPER_OPT_GE,
+                        _ => unreachable!(),
+                    };
+                    stack.push(b.call_helper(helper_idx, lhs, rhs));
+                } else {
+                    let cat = catalog.expect("legacy path handles comparisons above");
+                    let name = match op {
+                        YarvOp::OptEq => "eq",
+                        YarvOp::OptNeq => "neq",
+                        YarvOp::OptLt => "lt",
+                        YarvOp::OptLe => "le",
+                        YarvOp::OptGt => "gt",
+                        YarvOp::OptGe => "ge",
+                        _ => unreachable!(),
+                    };
+                    stack.push(cat.splice_handler(&mut b, name, &[lhs, rhs])?);
+                }
             }
             YarvOp::Jump(target) => {
                 let target_lbl = *label_map.get(&target).ok_or_else(|| {
@@ -535,7 +834,15 @@ fn compile_yarv_core(
                 }
                 b.bind_label(fallthrough);
             }
-            YarvOp::SendSelfSlot { slot_id, argc } => {
+            YarvOp::SendSelfSlot {
+                slot_id: callee_slot,
+                argc,
+            } => {
+                if has_side_effects {
+                    return Err(YarvError::UnsupportedOpcode(
+                        "SEND_SELF_SLOT_IN_SIDE_EFFECT_FN".to_string(),
+                    ));
+                }
                 if argc > 2 {
                     return Err(YarvError::UnsupportedArity(argc));
                 }
@@ -557,7 +864,7 @@ fn compile_yarv_core(
                     null_sentinel()?
                 };
                 let _recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
-                let res = b.call_slot(slot_id, arg0, arg1);
+                let res = b.call_slot(callee_slot, arg0, arg1);
                 let qundef = if let Some(cat) = catalog {
                     cat.splice_handler(&mut b, "const_undef", &[])?
                 } else {
@@ -565,6 +872,28 @@ fn compile_yarv_core(
                 };
                 b.guard_ne(res, qundef);
                 stack.push(res);
+            }
+            YarvOp::SendRt { argc, .. } => {
+                let count = argc as usize;
+                if count > 16 {
+                    return Err(YarvError::UnsupportedArity(argc));
+                }
+                if stack.len() < count + 1 {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let args_start = stack.len() - count;
+                let args: Vec<VReg> = stack.drain(args_start..).collect();
+                let recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                if count == 0 {
+                    stack.push(b.call_helper(RT_HELPER_SEND0, recv, key));
+                } else {
+                    let zero = b.const_i64(0);
+                    for arg in args {
+                        let _ = b.call_helper(RT_HELPER_PUSH_ARG, arg, zero);
+                    }
+                    stack.push(b.call_helper(RT_HELPER_SEND_N, recv, key));
+                }
             }
             YarvOp::Leave => {
                 let ret = stack.pop().ok_or(YarvError::StackUnderflow)?;
@@ -574,7 +903,7 @@ fn compile_yarv_core(
             YarvOp::Label(_) => unreachable!(),
         }
 
-        if stack.len() > 32 {
+        if stack.len() > 64 {
             return Err(YarvError::StackOverflow);
         }
         idx += 1;

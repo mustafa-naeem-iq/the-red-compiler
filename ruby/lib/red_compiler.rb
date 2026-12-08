@@ -59,8 +59,9 @@ module RedCompiler
       ns = method_namespace(klass, method_sym)
       epoch = @class_epochs[klass]
       q_code = QUALITY_CODES.fetch(quality)
+      chain = const_lookup_chain(klass)
 
-      outcome = RedCompilerNative.paint_yarv(@handle, slot_id, ns, yarv_text, epoch, q_code)
+      outcome = RedCompilerNative.paint_yarv(@handle, slot_id, ns, yarv_text, epoch, q_code, chain)
       return false unless outcome > 0
 
       install_wrapper(klass, method_sym, unbound.arity, slot_id)
@@ -77,8 +78,9 @@ module RedCompiler
       yarv_text = lower_unbound_method(klass, unbound)
       ns = method_namespace(klass, method_sym)
       epoch = @class_epochs[klass]
+      chain = const_lookup_chain(klass)
 
-      if RedCompilerNative.matches_active_key(@handle, slot_id, ns, yarv_text, epoch)
+      if RedCompilerNative.matches_active_key(@handle, slot_id, ns, yarv_text, epoch, chain)
         install_wrapper(klass, method_sym, arity, slot_id)
         return :warm
       end
@@ -95,11 +97,11 @@ module RedCompiler
         klass.define_method(method_sym) do |*args|
           calls += 1
           if calls == primer_at
-            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 1)
+            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 1, chain)
           elsif calls == polished_at
-            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 2)
+            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 2, chain)
           elsif calls >= sealed_at
-            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 3)
+            RedCompilerNative.paint_yarv(handle, slot_id, ns, yarv_text, epoch_map[klass], 3, chain)
             engine.send(:install_wrapper, klass, method_sym, arity, slot_id)
           end
           __send__(orig_sym, *args)
@@ -156,30 +158,65 @@ module RedCompiler
       "ruby:#{RUBY_VERSION}:#{klass.name || klass.object_id}##{method_sym}"
     end
 
+    def const_lookup_chain(klass)
+      chain = [klass]
+      name = klass.name
+      if name && !name.empty?
+        parts = name.split("::")
+        while parts.length > 1
+          parts.pop
+          mod = begin
+            Object.const_get(parts.join("::"))
+          rescue NameError
+            nil
+          end
+          chain << mod if mod.is_a?(Module) && !chain.include?(mod)
+        end
+      end
+      chain << Object unless chain.include?(Object)
+      chain
+    end
+
+    def hex_payload(str)
+      b = str.b
+      b.empty? ? "-" : b.unpack1("H*")
+    end
+
     def install_wrapper(klass, method_sym, arity, slot_id)
       return if arity < 0 || arity > 2
 
+      vis = if klass.private_method_defined?(method_sym, false)
+              :private
+            elsif klass.protected_method_defined?(method_sym, false)
+              :protected
+            else
+              :public
+            end
+
       orig_sym = :"__red_orig_#{method_sym}_#{slot_id}"
-      orig_mid_idx = RedCompilerNative.intern_id(orig_sym.to_s)
-      packed = ((@handle & 0x0FFF_FFFF) << 36) | ((slot_id & 0xFFFF_FFFF) << 4) | (arity & 0xF)
 
       @installing_wrapper[[klass, method_sym]] = true
       begin
-        klass.alias_method(orig_sym, method_sym) unless klass.method_defined?(orig_sym, false) || klass.private_method_defined?(orig_sym, false)
-        case arity
-        when 0
-          klass.define_method(method_sym) do
-            RedCompilerNative.invoke(packed, self, orig_mid_idx, 0x04, 0x04)
-          end
-        when 1
-          klass.define_method(method_sym) do |a|
-            RedCompilerNative.invoke(packed, self, orig_mid_idx, a, 0x04)
-          end
-        when 2
-          klass.define_method(method_sym) do |a, b|
-            RedCompilerNative.invoke(packed, self, orig_mid_idx, a, b)
+        klass.alias_method(orig_sym, method_sym) unless klass.method_defined?(orig_sym, false) || klass.private_method_defined?(orig_sym, false) || klass.protected_method_defined?(orig_sym, false)
+        unless RedCompilerNative.install_direct(@handle, slot_id, klass, method_sym.to_s, orig_sym.to_s, arity)
+          orig_mid_idx = RedCompilerNative.intern_id(orig_sym.to_s)
+          packed = ((@handle & 0x0FFF_FFFF) << 36) | ((slot_id & 0xFFFF_FFFF) << 4) | (arity & 0xF)
+          case arity
+          when 0
+            klass.define_method(method_sym) do
+              RedCompilerNative.invoke(packed, self, orig_mid_idx, 0x04, 0x04)
+            end
+          when 1
+            klass.define_method(method_sym) do |a|
+              RedCompilerNative.invoke(packed, self, orig_mid_idx, a, 0x04)
+            end
+          when 2
+            klass.define_method(method_sym) do |a, b|
+              RedCompilerNative.invoke(packed, self, orig_mid_idx, a, b)
+            end
           end
         end
+        klass.send(vis, method_sym) unless vis == :public
       ensure
         @installing_wrapper.delete([klass, method_sym])
       end
@@ -215,19 +252,46 @@ module RedCompiler
 
       arr = iseq.to_a
       meta = arr[4]
-      params = arr[11]
+      params = arr[11] || {}
       insns = arr[13]
 
       local_size = meta.fetch(:local_size)
       lead_num = params.fetch(:lead_num, 0)
       lines = ["HEADER #{local_size} #{lead_num}"]
 
+      extra_param_keys = params.keys - [:lead_num]
+      unless extra_param_keys.empty?
+        lines << "UNSUPPORTED_PARAMS"
+        return lines.join("\n") + "\n"
+      end
+
+      has_side_effects = insns.any? do |item|
+        next false unless item.is_a?(Array)
+
+        op = item[0]
+        case op
+        when :setinstancevariable, :opt_getconstant_path, :newarray, :newhash, :putstring,
+             :putchilledstring, :opt_new, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
+             :opt_empty_p, :opt_length, :opt_size, :opt_succ
+          true
+        when :opt_send_without_block
+          ci = item[1]
+          flag = ci.fetch(:flag, 0)
+          mid = ci.fetch(:mid)
+          argc = ci.fetch(:orig_argc)
+          !((flag & 0x04) != 0 && @slot_by_method[[klass, mid]] && argc <= 2)
+        else
+          false
+        end
+      end
+
       insns.each do |item|
         case item
-        when Integer, :RUBY_EVENT_LINE, :RUBY_EVENT_CALL, :RUBY_EVENT_RETURN
+        when Integer
           next
         when Symbol
           s = item.to_s
+          next if s.start_with?("RUBY_EVENT_")
           raise "unexpected bare symbol #{item}" unless s.start_with?("label_")
 
           lines << "LABEL #{s.delete_prefix("label_")}"
@@ -252,17 +316,76 @@ module RedCompiler
               lines << "PUTBOOL 0"
             elsif obj.nil?
               lines << "PUTNIL"
+            elsif obj.is_a?(Symbol)
+              lines << "PUTSYM_HEX #{hex_payload(obj.name)}"
+            elsif obj.is_a?(String)
+              lines << "PUTSTR_FROZEN_HEX #{hex_payload(obj)}"
             else
               lines << "UNSUPPORTED_PUTOBJECT"
+            end
+          when :putstring, :putchilledstring
+            lines << "PUTSTR_MUT_HEX #{hex_payload(item[1])}"
+          when :opt_str_freeze
+            if item[1].is_a?(String)
+              lines << "PUTSTR_FROZEN_HEX #{hex_payload(item[1])}"
+            else
+              lines << "UNSUPPORTED_opt_str_freeze"
             end
           when :pop
             lines << "POP"
           when :dup
             lines << "DUP"
+          when :nop
+            lines << "NOP"
+          when :swap
+            lines << "SWAP"
+          when :topn
+            lines << "TOPN #{item[1]}"
+          when :setn
+            lines << "SETN #{item[1]}"
+          when :adjuststack
+            lines << "ADJUSTSTACK #{item[1]}"
           when :getlocal_WC_0
             lines << "GETLOCAL #{item[1]}"
           when :setlocal_WC_0
             lines << "SETLOCAL #{item[1]}"
+          when :getinstancevariable
+            lines << "GETIVAR_HEX #{hex_payload(item[1].name)}"
+          when :setinstancevariable
+            lines << "SETIVAR_HEX #{hex_payload(item[1].name)}"
+          when :opt_getconstant_path
+            path = item[1]
+            if path.is_a?(Array) && !path.empty?
+              is_abs = path[0] == :"" ? 1 : 0
+              segs = is_abs == 1 ? path[1..] : path
+              if segs.nil? || segs.empty?
+                lines << "UNSUPPORTED_GETCONST"
+              else
+                encoded = segs.map { |seg| hex_payload(seg.name) }.join(" ")
+                lines << "GETCONST #{is_abs} #{encoded}"
+              end
+            else
+              lines << "UNSUPPORTED_GETCONST"
+            end
+          when :newarray
+            if item[1] <= 16
+              lines << "NEWARRAY #{item[1]}"
+            else
+              lines << "UNSUPPORTED_newarray"
+            end
+          when :newhash
+            if item[1] <= 16 && item[1].even?
+              lines << "NEWHASH #{item[1]}"
+            else
+              lines << "UNSUPPORTED_newhash"
+            end
+          when :opt_new
+            lbl = item[2]
+            if lbl.is_a?(Symbol) && lbl.to_s.start_with?("label_")
+              lines << "JUMP #{lbl.to_s.delete_prefix("label_")}"
+            else
+              lines << "UNSUPPORTED_opt_new"
+            end
           when :opt_plus
             lines << "OPT_PLUS"
           when :opt_minus
@@ -277,15 +400,23 @@ module RedCompiler
             lines << "BRANCHIF #{item[1].to_s.delete_prefix("label_")}"
           when :branchunless
             lines << "BRANCHUNLESS #{item[1].to_s.delete_prefix("label_")}"
-          when :opt_send_without_block
+          when :opt_send_without_block, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
+               :opt_empty_p, :opt_length, :opt_size, :opt_succ
             callinfo = item[1]
             mid = callinfo.fetch(:mid)
             argc = callinfo.fetch(:orig_argc)
-            callee_slot = @slot_by_method[[klass, mid]]
-            if callee_slot && argc <= 2
-              lines << "SEND_SELF_SLOT #{callee_slot} #{argc}"
+            flag = callinfo.fetch(:flag, 0)
+            simple = (flag & 0x10) != 0 && (flag & ~(0x10 | 0x04 | 0x08)) == 0
+            if !simple || argc > 16
+              lines << "UNSUPPORTED_SEND_FLAG_#{mid}"
             else
-              lines << "UNSUPPORTED_SEND_#{mid}"
+              callee_slot = @slot_by_method[[klass, mid]]
+              if op == :opt_send_without_block && !has_side_effects && (flag & 0x04) != 0 && callee_slot && argc <= 2
+                lines << "SEND_SELF_SLOT #{callee_slot} #{argc}"
+              else
+                is_fcall = (flag & 0x04) != 0 ? 1 : 0
+                lines << "SEND_RT #{argc} #{is_fcall} #{hex_payload(mid.name)}"
+              end
             end
           when :leave
             lines << "LEAVE"

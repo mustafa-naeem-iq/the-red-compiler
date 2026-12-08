@@ -21,7 +21,8 @@ pub use opt::OptResult;
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::CoatQuality;
 pub use yarv::{
-    compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text, YarvError, YarvIseq, YarvOp,
+    compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,
+    YarvError, YarvIseq, YarvOp,
 };
 pub use zend::{
     compile_zend_with_runtime, parse_zend_text, zend_as_long, zend_bool, zend_long,

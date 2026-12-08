@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use red_compiler::yarv::{int2fix, RUBY_QUNDEF};
 use red_compiler::{
-    compile_yarv_to_ir, parse_yarv_text, CoatQuality, CodeKvEngine, Inst, SlotKey, YarvError,
+    compile_yarv_for_slot, compile_yarv_to_ir, parse_yarv_text, CoatQuality, CodeKvEngine, Inst,
+    SlotKey, YarvError,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -262,5 +263,84 @@ fn yarv_parser_rejects_unsupported_opcode_cleanly() {
     assert_eq!(
         err,
         YarvError::UnsupportedOpcode("UNSUPPORTED_DEFINECLASS".to_string())
+    );
+}
+
+#[test]
+fn yarv_putself_uses_param_two_and_survives_inlining() {
+    let callee_yarv = "\
+HEADER 0 0
+PUTSELF
+LEAVE
+";
+    let caller_yarv = "\
+HEADER 0 0
+PUTSELF
+SEND_SELF_SLOT 1 0
+LEAVE
+";
+    let callee_ir = compile_yarv_to_ir(&parse_yarv_text(callee_yarv).unwrap()).unwrap();
+    let caller_ir = compile_yarv_to_ir(&parse_yarv_text(caller_yarv).unwrap()).unwrap();
+
+    let tmp = TempSlab::new("putself_param2");
+    let mut engine = CodeKvEngine::open(&tmp.0, 32, 64 * 1024).expect("open");
+    let k1 = SlotKey::from_parts("ruby:4.0:M#ret_self", callee_yarv.as_bytes(), 1);
+    let k2 = SlotKey::from_parts("ruby:4.0:M#call_ret_self", caller_yarv.as_bytes(), 1);
+    engine
+        .paint_tiered(1, k1, CoatQuality::Sealed, &callee_ir)
+        .unwrap();
+    engine
+        .paint_tiered(2, k2, CoatQuality::Sealed, &caller_ir)
+        .unwrap();
+
+    let sym_val = 0x1234_560c_i64;
+    assert_eq!(
+        engine.call_with_context(1, sym_val, core::ptr::null_mut(), 0, 0, RUBY_QUNDEF),
+        (sym_val, 0)
+    );
+    assert_eq!(
+        engine.call_with_context(2, sym_val, core::ptr::null_mut(), 0, 0, RUBY_QUNDEF),
+        (sym_val, 0)
+    );
+}
+
+#[test]
+fn yarv_side_effect_method_has_no_guards_and_parses_rails_ops() {
+    let yarv = "\
+HEADER 1 1
+PUTSELF
+GETLOCAL 3
+GETIVAR_HEX 4061
+SETIVAR_HEX 4062
+PUTSYM_HEX 6f6b
+PUTSTR_FROZEN_HEX 6869
+PUTSTR_MUT_HEX 2d
+GETCONST 0 466f6f 426172
+SWAP
+TOPN 1
+SETN 1
+ADJUSTSTACK 2
+NEWARRAY 2
+NEWHASH 2
+NOP
+OPT_PLUS
+OPT_EQ
+BRANCHUNLESS 99
+PUTSELF
+GETLOCAL 3
+SEND_RT 1 0 666f6f
+LEAVE
+LABEL 99
+PUTNIL
+LEAVE
+";
+    let iseq = parse_yarv_text(yarv).expect("parse rails ops");
+    let ir = compile_yarv_for_slot(&iseq, None, 7).expect("compile rails ops");
+    assert!(
+        !ir.insts.iter().any(|i| matches!(
+            i,
+            Inst::GuardTagEq { .. } | Inst::GuardEq { .. } | Inst::GuardNotEq { .. }
+        )),
+        "side-effect methods must never emit speculative deopt guards"
     );
 }
