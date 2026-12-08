@@ -16,7 +16,7 @@ impl TempSlab {
     fn new(name: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "red_opt_{}_{}_{}.redslab",
+            "red_opt_{}_{}_{}.red.dust",
             name,
             std::process::id(),
             id

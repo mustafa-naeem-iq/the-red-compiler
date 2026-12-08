@@ -11,7 +11,10 @@ fn temp_slab_path(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("red_{name}_{nanos}_{}.redslab", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "red_{name}_{nanos}_{}.red.dust",
+        std::process::id()
+    ))
 }
 
 fn build_hot_loop_fn() -> IrFunction {
@@ -247,7 +250,7 @@ fn test_compaction_reclaims_superseded_and_invalidated_buckets_across_restart() 
         assert_eq!(engine.live_buckets(), 3);
     }
 
-    // Reopen from compacted .redslab and verify all 3 live slots survive intact.
+    // Reopen from compacted red.dust and verify all 3 live slots survive intact.
     let engine = CodeKvEngine::open(&slab, 32, 128 * 1024).unwrap();
     assert_eq!(engine.live_buckets(), 3);
     assert_eq!(engine.quality(0), CoatQuality::Sealed);

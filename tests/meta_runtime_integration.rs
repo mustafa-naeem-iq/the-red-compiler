@@ -14,7 +14,10 @@ fn temp_slab_path(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("red_{name}_{nanos}_{}.redslab", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "red_{name}_{nanos}_{}.red.dust",
+        std::process::id()
+    ))
 }
 
 #[test]
@@ -291,7 +294,7 @@ fn test_divergent_overflow_physics_63bit_mri_vs_60bit_zend() {
 }
 
 #[test]
-fn test_sealed_hot_loops_for_both_lifted_runtimes_hoist_guards_and_persist_in_redslab() {
+fn test_sealed_hot_loops_for_both_lifted_runtimes_hoist_guards_and_persist_in_red_dust() {
     let mri = RuntimeCatalog::mri_builtin().unwrap();
     let zend = RuntimeCatalog::zend_builtin().unwrap();
 
@@ -385,7 +388,7 @@ fn test_sealed_hot_loops_for_both_lifted_runtimes_hoist_guards_and_persist_in_re
         );
     }
 
-    // Reopen from shared .redslab and execute both Ruby MRI (Slot 0) and PHP Zend (Slot 1).
+    // Reopen from shared red.dust and execute both Ruby MRI (Slot 0) and PHP Zend (Slot 1).
     let engine = CodeKvEngine::open(&slab, 16, 128 * 1024).unwrap();
     assert_eq!(engine.quality(0), CoatQuality::Sealed);
     assert_eq!(engine.quality(1), CoatQuality::Sealed);

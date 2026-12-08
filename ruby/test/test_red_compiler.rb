@@ -59,7 +59,7 @@ class FallbackDemo
 end
 
 Dir.mktmpdir("red_cruby_test") do |dir|
-  slab_path = File.join(dir, "app.redslab")
+  slab_path = File.join(dir, "red.dust")
   engine = RedCompiler::Engine.new(slab_path)
 
   # 1. Arithmetic, loops, and branches compiled straight from Ruby 4.0.6 ISEQ.
@@ -123,8 +123,8 @@ Dir.mktmpdir("red_cruby_test") do |dir|
   t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   puts format("ruby_test: native loop_sum x1000*1000 = %.2f ms", (t1 - t0) * 1000.0)
 
-  # 6. Warm .redslab persistence across a fresh Ruby child process (zero recompilation).
-  warm_slab = File.join(dir, "warm.redslab")
+  # 6. Warm red.dust persistence across a fresh Ruby child process (zero recompilation).
+  warm_slab = File.join(dir, "warm.red.dust")
   lib_path = File.expand_path("../lib/red_compiler.rb", __dir__)
   child_script = <<~RUBY
     require #{lib_path.inspect}
@@ -152,13 +152,13 @@ Dir.mktmpdir("red_cruby_test") do |dir|
 
   out1, st1 = Open3.capture2("ruby", "-e", child_script, "warm_up")
   raise "child 1 failed: #{out1}" unless st1.success?
-  assert_eq("cold:sealed", out1.strip, "child 1 seals warm.redslab")
+  assert_eq("cold:sealed", out1.strip, "child 1 seals warm.red.dust")
 
   out2, st2 = Open3.capture2("ruby", "-e", child_script, "verify_warm")
   raise "child 2 failed: #{out2}" unless st2.success?
-  assert_eq("warm:sealed", out2.strip, "child 2 boots directly warm:sealed from .redslab")
+  assert_eq("warm:sealed", out2.strip, "child 2 boots directly warm:sealed from red.dust")
 
-  # 7. Atomic hot-swap bucket compaction shrinks superseded .redslab & ExecArena.
+  # 7. Atomic hot-swap bucket compaction shrinks superseded red.dust & ExecArena.
   5.times do |i|
     CalcApp.class_eval("def tiered_fn(a, b); a + b + #{i + 10}; end")
     assert_eq(true, engine.compile(CalcApp, :tiered_fn, quality: :sealed), "recompile tiered_fn #{i}")

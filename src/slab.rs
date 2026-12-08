@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::hash::{crc32_ieee, SlotId, SlotKey};
 
-const FILE_MAGIC: &[u8; 8] = b"REDSLAB1";
+const FILE_MAGIC: &[u8; 8] = b"REDDUST1";
 const FILE_VERSION: u32 = 1;
 const FILE_HEADER_LEN: usize = 16;
 
@@ -45,7 +45,7 @@ pub struct SlabRecord {
     pub code: Vec<u8>,
 }
 
-/// Append-only, crash-safe binary slab file (`REDSLAB1`).
+/// Append-only, crash-safe binary machine-code store (`REDDUST1` / `red.dust`).
 pub struct RawSlabFile {
     path: PathBuf,
     file: File,
@@ -116,14 +116,14 @@ impl RawSlabFile {
         if buf.len() < FILE_HEADER_LEN || &buf[0..8] != FILE_MAGIC {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "invalid .redslab file magic",
+                "invalid red.dust file magic",
             ));
         }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
         if version != FILE_VERSION {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                format!("unsupported .redslab version {version}"),
+                format!("unsupported red.dust version {version}"),
             ));
         }
 
@@ -298,7 +298,9 @@ impl RawSlabFile {
     }
 
     pub fn compact(&mut self) -> io::Result<u64> {
-        let tmp_path = self.path.with_extension("redslab.compact.tmp");
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(".compact.tmp");
+        let tmp_path = PathBuf::from(tmp_os);
         {
             let mut tmp = OpenOptions::new()
                 .write(true)

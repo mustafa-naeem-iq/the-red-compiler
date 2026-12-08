@@ -15,7 +15,7 @@ impl TempSlab {
     fn new(name: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "red_ir_{}_{}_{}.redslab",
+            "red_ir_{}_{}_{}.red.dust",
             name,
             std::process::id(),
             id
@@ -80,7 +80,7 @@ fn ir_ruby_tagged_fixnum_fast_path_and_deopt_on_non_fixnum() {
 }
 
 #[test]
-fn ir_native_loop_sum_persists_across_redslab_restart() {
+fn ir_native_loop_sum_persists_across_red_dust_restart() {
     let tmp = TempSlab::new("loop_sum");
     let key = SlotKey::from_parts("ruby:4.0:Loop#sum", b"loop_v1", 1);
 

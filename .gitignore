@@ -1,6 +1,7 @@
 /target
 .DS_Store
-*.redslab
+red.dust
+*.red.dust
 *.tmp
 ruby/lib/*.bundle
 ruby/lib/*.so

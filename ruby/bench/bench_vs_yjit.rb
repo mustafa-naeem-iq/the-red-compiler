@@ -52,7 +52,7 @@ cruby_script = <<~RUBY
 RUBY
 
 Dir.mktmpdir("red_bench") do |dir|
-  slab_path = File.join(dir, "bench.redslab")
+  slab_path = File.join(dir, "red.dust")
 
   red_script = <<~RUBY
     require #{LIB_PATH.inspect}
@@ -84,7 +84,7 @@ Dir.mktmpdir("red_bench") do |dir|
     ["CRuby (--disable-yjit)", cruby],
     ["YJIT (--yjit)", yjit],
     ["RedCompiler (Cold)", red_cold],
-    ["RedCompiler (Warm .redslab)", red_warm]
+    ["RedCompiler (Warm red.dust)", red_warm]
   ].each do |label, r|
     speedup = cruby[:steady_ms] / r[:steady_ms]
     puts format("  %-26s | %10.2f | %10.2f | %6.2fx", label, r[:total_ms], r[:steady_ms], speedup)
