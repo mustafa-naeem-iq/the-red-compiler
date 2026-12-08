@@ -73,6 +73,10 @@ pub enum Inst {
         lhs: VReg,
         rhs: VReg,
     },
+    GuardNotEq {
+        lhs: VReg,
+        rhs: VReg,
+    },
     Label(LabelId),
     Jump {
         target: LabelId,
@@ -187,7 +191,7 @@ impl IrFunction {
                     }
                 }
                 Inst::GuardTagEq { src, .. } => check_vreg(src)?,
-                Inst::GuardEq { lhs, rhs } => {
+                Inst::GuardEq { lhs, rhs } | Inst::GuardNotEq { lhs, rhs } => {
                     check_vreg(lhs)?;
                     check_vreg(rhs)?;
                 }
@@ -320,6 +324,10 @@ impl IrBuilder {
 
     pub fn guard_eq(&mut self, lhs: VReg, rhs: VReg) {
         self.insts.push(Inst::GuardEq { lhs, rhs });
+    }
+
+    pub fn guard_ne(&mut self, lhs: VReg, rhs: VReg) {
+        self.insts.push(Inst::GuardNotEq { lhs, rhs });
     }
 
     pub fn bind_label(&mut self, label: LabelId) {

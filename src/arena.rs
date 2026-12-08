@@ -16,6 +16,8 @@ pub struct ExecArena {
     cursor: usize,
 }
 
+unsafe impl Send for ExecArena {}
+
 impl ExecArena {
     pub fn new(capacity: usize) -> io::Result<Self> {
         let cap = align_up(capacity.max(PAGE_ALIGN), PAGE_ALIGN);

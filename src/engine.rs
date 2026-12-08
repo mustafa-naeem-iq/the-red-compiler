@@ -80,6 +80,10 @@ impl CodeKvEngine {
             .unwrap_or(CoatQuality::Dry)
     }
 
+    pub fn active_key(&self, slot_id: SlotId) -> Option<SlotKey> {
+        self.slab.active_records().get(&slot_id).map(|r| r.key)
+    }
+
     fn detach_deps(&mut self, caller: SlotId) {
         if let Some(prev) = self.slab.active_records().get(&caller) {
             for &callee in &prev.deps {

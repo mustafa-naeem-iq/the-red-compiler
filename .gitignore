@@ -2,3 +2,5 @@
 .DS_Store
 *.redslab
 *.tmp
+ruby/lib/*.bundle
+ruby/lib/*.so

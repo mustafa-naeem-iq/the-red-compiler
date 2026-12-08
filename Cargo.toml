@@ -8,5 +8,10 @@ description = "Cross-language JIT/AOT hybrid raw machine-code slab cache and pro
 [lib]
 name = "red_compiler"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+cruby-ext = []
 
 [dependencies]

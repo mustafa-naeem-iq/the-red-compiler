@@ -207,6 +207,16 @@ pub fn fold_constants_and_identities(func: &IrFunction) -> IrFunction {
                 }
                 out.push(*inst);
             }
+            Inst::GuardNotEq { lhs, rhs } => {
+                if is_ssa(&def_counts, lhs) && is_ssa(&def_counts, rhs) {
+                    if let (Some(a), Some(b)) = (get_const(&consts, lhs), get_const(&consts, rhs)) {
+                        if a != b {
+                            continue;
+                        }
+                    }
+                }
+                out.push(*inst);
+            }
             Inst::BranchLt {
                 lhs,
                 rhs,
@@ -264,6 +274,8 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
     let mut block_tag_guards: BTreeSet<(u16, u64, u64)> = BTreeSet::new();
     let mut entry_eq_guards: BTreeSet<(u16, u16)> = BTreeSet::new();
     let mut block_eq_guards: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut entry_ne_guards: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut block_ne_guards: BTreeSet<(u16, u16)> = BTreeSet::new();
     let mut in_entry = true;
     let mut out = Vec::with_capacity(func.insts.len());
 
@@ -359,10 +371,30 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
                     rhs: r_rhs,
                 });
             }
+            Inst::GuardNotEq { lhs, rhs } => {
+                let r_lhs = resolve_alias(&alias, lhs);
+                let r_rhs = resolve_alias(&alias, rhs);
+                if is_ssa(&def_counts, r_lhs) && is_ssa(&def_counts, r_rhs) {
+                    let key = (r_lhs.0.min(r_rhs.0), r_lhs.0.max(r_rhs.0));
+                    if entry_ne_guards.contains(&key) || block_ne_guards.contains(&key) {
+                        continue;
+                    }
+                    if in_entry {
+                        entry_ne_guards.insert(key);
+                    } else {
+                        block_ne_guards.insert(key);
+                    }
+                }
+                out.push(Inst::GuardNotEq {
+                    lhs: r_lhs,
+                    rhs: r_rhs,
+                });
+            }
             Inst::Label(_) | Inst::Jump { .. } => {
                 in_entry = false;
                 block_tag_guards.clear();
                 block_eq_guards.clear();
+                block_ne_guards.clear();
                 out.push(*inst);
             }
             Inst::BranchLt {
@@ -374,6 +406,7 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
                 in_entry = false;
                 block_tag_guards.clear();
                 block_eq_guards.clear();
+                block_ne_guards.clear();
                 out.push(Inst::BranchLt {
                     lhs: resolve_alias(&alias, lhs),
                     rhs: resolve_alias(&alias, rhs),
@@ -390,6 +423,7 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
                 in_entry = false;
                 block_tag_guards.clear();
                 block_eq_guards.clear();
+                block_ne_guards.clear();
                 out.push(Inst::BranchEq {
                     lhs: resolve_alias(&alias, lhs),
                     rhs: resolve_alias(&alias, rhs),
@@ -488,7 +522,20 @@ pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
     let mut available: BTreeSet<u16> = BTreeSet::new();
 
     for (lpos, bpos) in selected {
-        while cursor < lpos {
+        let preheader_jump = lpos > cursor
+            && lpos > 0
+            && matches!(
+                func.insts[lpos - 1],
+                Inst::Jump { target }
+                    if label_positions
+                        .get(target.0 as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|tpos| tpos >= lpos && tpos <= bpos)
+            );
+        let emit_before = if preheader_jump { lpos - 1 } else { lpos };
+
+        while cursor < emit_before {
             let inst = func.insts[cursor];
             if let Some(dst) = inst_dst(&inst) {
                 if is_ssa(&def_counts, dst) {
@@ -543,7 +590,7 @@ pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
                 {
                     hoisted.push(inst);
                 }
-                Inst::GuardEq { lhs, rhs }
+                Inst::GuardEq { lhs, rhs } | Inst::GuardNotEq { lhs, rhs }
                     if !seen_call_in_loop
                         && available.contains(&lhs.0)
                         && available.contains(&rhs.0) =>
@@ -555,6 +602,9 @@ pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
         }
 
         out.extend(hoisted);
+        if preheader_jump {
+            out.push(func.insts[lpos - 1]);
+        }
         out.extend(body);
         cursor = bpos + 1;
     }
@@ -612,7 +662,8 @@ pub fn eliminate_dead_code(func: &IrFunction) -> IrFunction {
                 | Inst::Mul { lhs, rhs, .. }
                 | Inst::BitAnd { lhs, rhs, .. }
                 | Inst::BitOr { lhs, rhs, .. }
-                | Inst::GuardEq { lhs, rhs } => {
+                | Inst::GuardEq { lhs, rhs }
+                | Inst::GuardNotEq { lhs, rhs } => {
                     mark_use(lhs);
                     mark_use(rhs);
                 }
@@ -674,10 +725,12 @@ pub fn eliminate_dead_code(func: &IrFunction) -> IrFunction {
 }
 
 fn callee_has_guards(callee: &IrFunction) -> bool {
-    callee
-        .insts
-        .iter()
-        .any(|i| matches!(i, Inst::GuardTagEq { .. } | Inst::GuardEq { .. }))
+    callee.insts.iter().any(|i| {
+        matches!(
+            i,
+            Inst::GuardTagEq { .. } | Inst::GuardEq { .. } | Inst::GuardNotEq { .. }
+        )
+    })
 }
 
 fn callee_has_calls(callee: &IrFunction) -> bool {
@@ -825,6 +878,10 @@ pub fn inline_callees(
                                 expected,
                             }),
                             Inst::GuardEq { lhs, rhs } => out.push(Inst::GuardEq {
+                                lhs: rv(lhs),
+                                rhs: rv(rhs),
+                            }),
+                            Inst::GuardNotEq { lhs, rhs } => out.push(Inst::GuardNotEq {
                                 lhs: rv(lhs),
                                 rhs: rv(rhs),
                             }),

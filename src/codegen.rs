@@ -23,6 +23,7 @@ mod aarch64 {
         },
         BDeopt {
             pos: usize,
+            cond: u8,
         },
     }
 
@@ -158,7 +159,7 @@ mod aarch64 {
                     emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
                     let pos = out.len();
                     emit_u32(&mut out, 0);
-                    fixups.push(Fixup::BDeopt { pos });
+                    fixups.push(Fixup::BDeopt { pos, cond: COND_NE });
                 }
                 Inst::GuardEq { lhs, rhs } => {
                     has_guards = true;
@@ -167,7 +168,16 @@ mod aarch64 {
                     emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
                     let pos = out.len();
                     emit_u32(&mut out, 0);
-                    fixups.push(Fixup::BDeopt { pos });
+                    fixups.push(Fixup::BDeopt { pos, cond: COND_NE });
+                }
+                Inst::GuardNotEq { lhs, rhs } => {
+                    has_guards = true;
+                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
+                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
+                    emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
+                    let pos = out.len();
+                    emit_u32(&mut out, 0);
+                    fixups.push(Fixup::BDeopt { pos, cond: COND_EQ });
                 }
                 Inst::Label(l) => {
                     labels[l.0 as usize] = out.len();
@@ -290,12 +300,12 @@ mod aarch64 {
                         0x1400_0000 | ((delta as i32 as u32) & 0x03FF_FFFF),
                     );
                 }
-                Fixup::BDeopt { pos } => {
+                Fixup::BDeopt { pos, cond } => {
                     let delta = (deopt_off as isize - pos as isize) / 4;
                     patch_u32(
                         &mut out,
                         pos,
-                        0x5400_0000 | (((delta as i32 as u32) & 0x7_FFFF) << 5) | (COND_NE as u32),
+                        0x5400_0000 | (((delta as i32 as u32) & 0x7_FFFF) << 5) | (cond as u32),
                     );
                 }
             }
@@ -440,6 +450,16 @@ mod x86_64 {
                     load_rcx(&mut out, vreg_sp_offset(rhs));
                     out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
                     out.extend_from_slice(&[0x0F, 0x85]); // jne rel32
+                    let pos = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    fixups.push(Fixup::JneDeopt { pos });
+                }
+                Inst::GuardNotEq { lhs, rhs } => {
+                    has_guards = true;
+                    load_rax(&mut out, vreg_sp_offset(lhs));
+                    load_rcx(&mut out, vreg_sp_offset(rhs));
+                    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                    out.extend_from_slice(&[0x0F, 0x84]); // je rel32
                     let pos = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
                     fixups.push(Fixup::JneDeopt { pos });
