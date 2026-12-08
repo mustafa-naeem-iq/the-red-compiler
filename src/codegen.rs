@@ -106,7 +106,7 @@ pub fn allocate_registers(func: &IrFunction, phys_pool: &[u8]) -> RegAllocPlan {
                 bump(arg1);
             }
             Inst::Ret { src } => bump(src),
-            Inst::Label(_) | Inst::Jump { .. } => {}
+            Inst::Label(_) | Inst::Jump { .. } | Inst::Reduce { .. } => {}
         }
     }
 
@@ -170,6 +170,10 @@ mod aarch64 {
             bit: u8,
             is_tbnz: bool,
         },
+        CbnzDeopt {
+            pos: usize,
+            reg: u8,
+        },
     }
 
     fn emit_u32(out: &mut Vec<u8>, insn: u32) {
@@ -195,6 +199,14 @@ mod aarch64 {
         emit_u32(
             out,
             0xF940_0000 | (imm12 << 10) | ((base as u32) << 5) | (dst as u32),
+        );
+    }
+
+    fn str_base(out: &mut Vec<u8>, src: u8, base: u8, offset: usize) {
+        let imm12 = (offset / 8) as u32;
+        emit_u32(
+            out,
+            0xF900_0000 | (imm12 << 10) | ((base as u32) << 5) | (src as u32),
         );
     }
 
@@ -548,6 +560,34 @@ mod aarch64 {
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
                     store_loc(&mut out, 0, loc(dst));
                 }
+                Inst::Reduce { cost } => {
+                    has_guards = true;
+                    ldr_sp(&mut out, 9, 0); // x9 = ctx
+                    ldr_base(&mut out, 10, 9, 56); // x10 = ctx->reductions
+                    emit_u32(&mut out, 0xF100_014A | (((cost as u32) & 0xFFF) << 10)); // subs x10, x10, #cost
+                    str_base(&mut out, 10, 9, 56);
+                    let skip_pos = out.len();
+                    emit_u32(&mut out, 0);
+                    // Slow path: ctx->yield_trampoline(ctx, 0, 0)
+                    mov_reg(&mut out, 0, 9);
+                    mov_imm64(&mut out, 1, 0);
+                    mov_imm64(&mut out, 2, 0);
+                    ldr_base(&mut out, 11, 9, 64);
+                    emit_u32(&mut out, 0xD63F_0160); // blr x11
+                    let abort_pos = out.len();
+                    emit_u32(&mut out, 0);
+                    fixups.push(Fixup::CbnzDeopt {
+                        pos: abort_pos,
+                        reg: 0,
+                    });
+                    let after_slow = out.len();
+                    let delta = (after_slow as isize - skip_pos as isize) / 4;
+                    patch_u32(
+                        &mut out,
+                        skip_pos,
+                        0x5400_0000 | (((delta as i32 as u32) & 0x7_FFFF) << 5) | 0xC, // b.gt
+                    );
+                }
                 Inst::Ret { src } => {
                     match loc(src) {
                         VRegLoc::Reg(r) => mov_reg(&mut out, 0, r),
@@ -614,6 +654,14 @@ mod aarch64 {
                             | (b40 << 19)
                             | (imm14 << 5)
                             | (reg as u32),
+                    );
+                }
+                Fixup::CbnzDeopt { pos, reg } => {
+                    let delta = (deopt_off as isize - pos as isize) / 4;
+                    patch_u32(
+                        &mut out,
+                        pos,
+                        0xB500_0000 | (((delta as i32 as u32) & 0x7_FFFF) << 5) | (reg as u32),
                     );
                 }
             }
@@ -947,6 +995,27 @@ mod x86_64 {
                     move_loc_to_reg(&mut out, loc(arg1), 2); // rdx = arg1
                     out.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call *r11
                     store_reg_to_loc(&mut out, 0, loc(dst));
+                }
+                Inst::Reduce { cost } => {
+                    has_guards = true;
+                    load_sp(&mut out, 0, 0); // rax = ctx
+                    out.extend_from_slice(&[0x48, 0x81, 0x68, 56]); // sub qword ptr [rax + 56], imm32
+                    out.extend_from_slice(&(cost as u32).to_le_bytes());
+                    out.push(0x7F); // jg rel8
+                    let skip_pos = out.len();
+                    out.push(0);
+                    // Slow path: ctx->yield_trampoline(ctx, 0, 0)
+                    out.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                    out.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+                    out.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+                    out.extend_from_slice(&[0x4C, 0x8B, 0x58, 64]); // mov r11, [rax + 64]
+                    out.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call *r11
+                    out.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                    out.extend_from_slice(&[0x0F, 0x85]); // jne rel32
+                    let abort_pos = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    fixups.push(Fixup::JneDeopt { pos: abort_pos });
+                    out[skip_pos] = (out.len() - (skip_pos + 1)) as u8;
                 }
                 Inst::Ret { src } => {
                     move_loc_to_reg(&mut out, loc(src), 0); // rax = src

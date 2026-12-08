@@ -2,8 +2,10 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
+use crate::actor::{ActorId, ActorSystem};
 use crate::dispatch::VmContext;
 use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
@@ -114,6 +116,7 @@ struct EngineHolder {
 struct Registry {
     next_handle: u32,
     engines: BTreeMap<u32, EngineHolder>,
+    actor_systems: BTreeMap<u32, Arc<ActorSystem>>,
     ids: Vec<ID>,
 }
 
@@ -122,6 +125,7 @@ impl Registry {
         Self {
             next_handle: 1,
             engines: BTreeMap::new(),
+            actor_systems: BTreeMap::new(),
             ids: Vec::new(),
         }
     }
@@ -189,6 +193,8 @@ unsafe extern "C" fn direct_entry<const IDX: usize>(
         deopt_trampoline: crate::dispatch::default_interpreter_trampoline as *const () as usize,
         self_val: recv as i64,
         runtime_data: entry.runtime_data.load(Ordering::Relaxed),
+        reductions: i64::MAX / 2,
+        yield_trampoline: crate::dispatch::default_yield_trampoline as *const () as usize,
     };
     let func = core::mem::transmute::<usize, crate::dispatch::SlotFn>(fn_addr);
     let res = func(&mut ctx as *mut VmContext, a as i64, b as i64);
@@ -990,6 +996,231 @@ unsafe extern "C" fn cruby_arena_bytes(_mod: VALUE, handle_val: VALUE) -> VALUE 
     int2fix(bytes as i64) as VALUE
 }
 
+unsafe extern "C" fn cruby_actor_open(
+    _mod: VALUE,
+    path_val: VALUE,
+    max_slots_val: VALUE,
+    arena_cap_val: VALUE,
+    workers_val: VALUE,
+    reductions_val: VALUE,
+) -> VALUE {
+    let path = ruby_str(path_val);
+    let max_slots = fix2int(max_slots_val as i64).max(1) as usize;
+    let arena_cap = fix2int(arena_cap_val as i64).max(16384) as usize;
+    let workers = fix2int(workers_val as i64).max(1) as usize;
+    let reductions = fix2int(reductions_val as i64).max(1) as u64;
+
+    let Ok(sys) = ActorSystem::open(path, max_slots, arena_cap, workers, reductions) else {
+        return RUBY_QNIL as VALUE;
+    };
+
+    let mut reg = registry().lock().unwrap();
+    let handle = reg.next_handle;
+    reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
+    reg.actor_systems.insert(handle, sys);
+    int2fix(handle as i64) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_close(_mod: VALUE, handle_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let removed = {
+        let mut reg = registry().lock().unwrap();
+        reg.actor_systems.remove(&handle)
+    };
+    drop(removed);
+    RUBY_QTRUE as VALUE
+}
+
+fn is_pure_actor_yarv(iseq: &YarvIseq) -> bool {
+    iseq.ops.iter().all(|op| {
+        !matches!(
+            op,
+            YarvOp::GetIvar(_)
+                | YarvOp::SetIvar(_)
+                | YarvOp::GetConstPath { .. }
+                | YarvOp::SendRt { .. }
+                | YarvOp::SendSelfSlot { .. }
+                | YarvOp::NewArray(_)
+                | YarvOp::NewHash(_)
+                | YarvOp::PutSym(_)
+                | YarvOp::PutStrFrozen(_)
+                | YarvOp::PutStrMut(_)
+        )
+    })
+}
+
+unsafe extern "C" fn cruby_actor_paint_yarv(
+    _mod: VALUE,
+    handle_val: VALUE,
+    slot_id_val: VALUE,
+    ns_val: VALUE,
+    yarv_val: VALUE,
+    epoch_val: VALUE,
+    quality_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let slot_id = fix2int(slot_id_val as i64) as SlotId;
+    let ns = ruby_str(ns_val);
+    let yarv = ruby_str(yarv_val);
+    let epoch = fix2int(epoch_val as i64) as u64;
+    let quality = decode_quality(fix2int(quality_val as i64));
+
+    let iseq = match parse_yarv_text(&yarv) {
+        Ok(i) => i,
+        Err(YarvError::UnsupportedOpcode(_)) | Err(YarvError::UnsupportedArity(_)) => {
+            return int2fix(0) as VALUE
+        }
+        Err(_) => return int2fix(-1) as VALUE,
+    };
+    if !is_pure_actor_yarv(&iseq) {
+        return int2fix(0) as VALUE;
+    }
+
+    let sys = {
+        let reg = registry().lock().unwrap();
+        let Some(s) = reg.actor_systems.get(&handle).cloned() else {
+            return int2fix(-1) as VALUE;
+        };
+        s
+    };
+
+    match sys.paint_yarv_actor(slot_id, &ns, &yarv, epoch, quality) {
+        Ok(PaintOutcome::Painted(_)) => int2fix(1) as VALUE,
+        Ok(PaintOutcome::SkippedAlreadySealed) => int2fix(2) as VALUE,
+        Ok(PaintOutcome::SkippedNotHigherQuality) => int2fix(3) as VALUE,
+        Err(_) => int2fix(-1) as VALUE,
+    }
+}
+
+unsafe extern "C" fn cruby_actor_matches_key(
+    _mod: VALUE,
+    handle_val: VALUE,
+    slot_id_val: VALUE,
+    ns_val: VALUE,
+    yarv_val: VALUE,
+    epoch_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let slot_id = fix2int(slot_id_val as i64) as SlotId;
+    let ns = ruby_str(ns_val);
+    let yarv = ruby_str(yarv_val);
+    let epoch = fix2int(epoch_val as i64) as u64;
+    let key = SlotKey::from_parts(&ns, yarv.as_bytes(), epoch);
+
+    let sys = {
+        let reg = registry().lock().unwrap();
+        reg.actor_systems.get(&handle).cloned()
+    };
+    let matched = sys.is_some_and(|s| s.matches_active_key(slot_id, key));
+    (if matched { RUBY_QTRUE } else { RUBY_QFALSE }) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_spawn(
+    _mod: VALUE,
+    handle_val: VALUE,
+    slot_id_val: VALUE,
+    init_state_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let slot_id = fix2int(slot_id_val as i64) as SlotId;
+    let sys = {
+        let reg = registry().lock().unwrap();
+        let Some(s) = reg.actor_systems.get(&handle).cloned() else {
+            return RUBY_QNIL as VALUE;
+        };
+        s
+    };
+    let pid = sys.spawn(slot_id, init_state_val as i64);
+    int2fix(pid.0 as i64) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_spawn_supervised(
+    _mod: VALUE,
+    handle_val: VALUE,
+    slot_id_val: VALUE,
+    init_state_val: VALUE,
+    max_restarts_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let slot_id = fix2int(slot_id_val as i64) as SlotId;
+    let max_restarts = fix2int(max_restarts_val as i64).max(0) as u32;
+    let sys = {
+        let reg = registry().lock().unwrap();
+        let Some(s) = reg.actor_systems.get(&handle).cloned() else {
+            return RUBY_QNIL as VALUE;
+        };
+        s
+    };
+    let pid = sys.spawn_supervised(slot_id, init_state_val as i64, max_restarts);
+    int2fix(pid.0 as i64) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_send(
+    _mod: VALUE,
+    handle_val: VALUE,
+    from_pid_val: VALUE,
+    to_pid_val: VALUE,
+    msg_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let from = ActorId(fix2int(from_pid_val as i64).max(0) as u64);
+    let to = ActorId(fix2int(to_pid_val as i64).max(0) as u64);
+    let sys = {
+        let reg = registry().lock().unwrap();
+        reg.actor_systems.get(&handle).cloned()
+    };
+    let ok = sys.is_some_and(|s| s.send(from, to, msg_val as i64));
+    (if ok { RUBY_QTRUE } else { RUBY_QFALSE }) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_state(_mod: VALUE, handle_val: VALUE, pid_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let pid = ActorId(fix2int(pid_val as i64).max(0) as u64);
+    let sys = {
+        let reg = registry().lock().unwrap();
+        reg.actor_systems.get(&handle).cloned()
+    };
+    match sys.and_then(|s| s.actor_state(pid)) {
+        Some(v) => v as VALUE,
+        None => RUBY_QNIL as VALUE,
+    }
+}
+
+unsafe extern "C" fn cruby_actor_wait_idle(
+    _mod: VALUE,
+    handle_val: VALUE,
+    timeout_ms_val: VALUE,
+) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let ms = fix2int(timeout_ms_val as i64).max(0) as u64;
+    let sys = {
+        let reg = registry().lock().unwrap();
+        reg.actor_systems.get(&handle).cloned()
+    };
+    let ok = sys.is_some_and(|s| s.wait_idle(Duration::from_millis(ms)));
+    (if ok { RUBY_QTRUE } else { RUBY_QFALSE }) as VALUE
+}
+
+unsafe extern "C" fn cruby_actor_metrics(_mod: VALUE, handle_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let sys = {
+        let reg = registry().lock().unwrap();
+        reg.actor_systems.get(&handle).cloned()
+    };
+    let Some(m) = sys.map(|s| s.metrics()) else {
+        return RUBY_QNIL as VALUE;
+    };
+    let vals = [
+        int2fix(m.spawned as i64) as VALUE,
+        int2fix(m.messages_sent as i64) as VALUE,
+        int2fix(m.messages_processed as i64) as VALUE,
+        int2fix(m.preemptions as i64) as VALUE,
+        int2fix(m.crashes as i64) as VALUE,
+        int2fix(m.supervisor_restarts as i64) as VALUE,
+    ];
+    rb_ary_new_from_values(6, vals.as_ptr())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Init_red_cruby() {
     let m = rb_define_module(c"RedCompilerNative".as_ptr());
@@ -1038,6 +1269,66 @@ pub unsafe extern "C" fn Init_red_cruby() {
         m,
         c"arena_bytes".as_ptr(),
         cruby_arena_bytes as *const c_void,
+        1,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_open".as_ptr(),
+        cruby_actor_open as *const c_void,
+        5,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_close".as_ptr(),
+        cruby_actor_close as *const c_void,
+        1,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_paint_yarv".as_ptr(),
+        cruby_actor_paint_yarv as *const c_void,
+        6,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_matches_key".as_ptr(),
+        cruby_actor_matches_key as *const c_void,
+        5,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_spawn".as_ptr(),
+        cruby_actor_spawn as *const c_void,
+        3,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_spawn_supervised".as_ptr(),
+        cruby_actor_spawn_supervised as *const c_void,
+        4,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_send".as_ptr(),
+        cruby_actor_send as *const c_void,
+        4,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_state".as_ptr(),
+        cruby_actor_state as *const c_void,
+        2,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_wait_idle".as_ptr(),
+        cruby_actor_wait_idle as *const c_void,
+        2,
+    );
+    rb_define_module_function(
+        m,
+        c"actor_metrics".as_ptr(),
+        cruby_actor_metrics as *const c_void,
         1,
     );
 }

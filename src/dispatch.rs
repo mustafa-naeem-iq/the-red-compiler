@@ -13,6 +13,13 @@ pub struct VmContext {
     pub deopt_trampoline: usize,
     pub self_val: i64,
     pub runtime_data: *mut core::ffi::c_void,
+    pub reductions: i64,
+    pub yield_trampoline: usize,
+}
+
+/// Default no-op reduction yield trampoline.
+pub unsafe extern "C" fn default_yield_trampoline(_ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    0
 }
 
 /// Default cold/invalidated fallback trampoline incrementing `interp_hits`.

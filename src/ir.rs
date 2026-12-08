@@ -9,6 +9,7 @@ pub enum IrError {
     InvalidParamIndex(u8),
     InvalidVReg(VReg),
     InvalidShift(u8),
+    InvalidReduceCost(u16),
     DuplicateLabel(LabelId),
     UnboundLabel(LabelId),
     EmptyFunction,
@@ -120,6 +121,9 @@ pub enum Inst {
         slot_id: u32,
         arg0: VReg,
         arg1: VReg,
+    },
+    Reduce {
+        cost: u16,
     },
     Ret {
         src: VReg,
@@ -253,6 +257,11 @@ impl IrFunction {
                     check_vreg(dst)?;
                     check_vreg(arg0)?;
                     check_vreg(arg1)?;
+                }
+                Inst::Reduce { cost } => {
+                    if cost == 0 || cost > 4095 {
+                        return Err(IrError::InvalidReduceCost(cost));
+                    }
                 }
                 Inst::Ret { src } => check_vreg(src)?,
             }
@@ -430,6 +439,10 @@ impl IrBuilder {
 
     pub fn ret(&mut self, src: VReg) {
         self.insts.push(Inst::Ret { src });
+    }
+
+    pub fn reduce(&mut self, cost: u16) {
+        self.insts.push(Inst::Reduce { cost });
     }
 
     pub fn emit(&mut self, inst: Inst) {

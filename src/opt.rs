@@ -1038,7 +1038,7 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
                 }
                 out.push(*inst);
             }
-            Inst::Param { .. } => out.push(*inst),
+            Inst::Param { .. } | Inst::Reduce { .. } => out.push(*inst),
         }
     }
 
@@ -1308,7 +1308,10 @@ pub fn eliminate_dead_code(func: &IrFunction) -> IrFunction {
                     mark_use(arg0);
                     mark_use(arg1);
                 }
-                Inst::Param { .. } | Inst::ConstI64 { .. } | Inst::Label(_) => {}
+                Inst::Param { .. }
+                | Inst::ConstI64 { .. }
+                | Inst::Label(_)
+                | Inst::Reduce { .. } => {}
             }
         }
 
@@ -1566,6 +1569,7 @@ pub fn inline_callees(
                                 arg0: rv(ca0),
                                 arg1: rv(ca1),
                             }),
+                            Inst::Reduce { cost } => out.push(Inst::Reduce { cost }),
                             Inst::Ret { src } => {
                                 out.push(Inst::Mov { dst, src: rv(src) });
                                 out.push(Inst::Jump { target: end_label });
@@ -1655,7 +1659,7 @@ pub fn compact_vregs(func: &IrFunction) -> IrFunction {
                 used.insert(lhs.0);
                 used.insert(rhs.0);
             }
-            Inst::Label(_) | Inst::Jump { .. } => {}
+            Inst::Label(_) | Inst::Jump { .. } | Inst::Reduce { .. } => {}
         }
     }
 
@@ -1717,7 +1721,7 @@ pub fn compact_vregs(func: &IrFunction) -> IrFunction {
                 *lhs = rv(*lhs);
                 *rhs = rv(*rhs);
             }
-            Inst::Label(_) | Inst::Jump { .. } => {}
+            Inst::Label(_) | Inst::Jump { .. } | Inst::Reduce { .. } => {}
         }
     }
 
@@ -1839,7 +1843,11 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
                 set_bit(&mut uses[i], if_true.0);
                 set_bit(&mut uses[i], if_false.0);
             }
-            Inst::Param { .. } | Inst::ConstI64 { .. } | Inst::Label(_) | Inst::Jump { .. } => {}
+            Inst::Param { .. }
+            | Inst::ConstI64 { .. }
+            | Inst::Label(_)
+            | Inst::Jump { .. }
+            | Inst::Reduce { .. } => {}
         }
     }
 
@@ -1982,7 +1990,7 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
                 *lhs = rv(*lhs);
                 *rhs = rv(*rhs);
             }
-            Inst::Label(_) | Inst::Jump { .. } => {}
+            Inst::Label(_) | Inst::Jump { .. } | Inst::Reduce { .. } => {}
         }
     }
 
@@ -1990,6 +1998,51 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
         num_vregs: num_colors,
         num_labels: func.num_labels,
         insts,
+    }
+}
+
+pub fn inject_reductions(func: &IrFunction, cost: u16) -> IrFunction {
+    let mut label_pos = vec![usize::MAX; func.num_labels as usize];
+    for (i, inst) in func.insts.iter().enumerate() {
+        if let Inst::Label(l) = *inst {
+            if let Some(slot) = label_pos.get_mut(l.0 as usize) {
+                *slot = i;
+            }
+        }
+    }
+
+    let mut back_targets = vec![false; func.num_labels as usize];
+    for (i, inst) in func.insts.iter().enumerate() {
+        for tgt in jump_targets(inst).into_iter().flatten() {
+            let lpos = label_pos[tgt.0 as usize];
+            if lpos < i {
+                back_targets[tgt.0 as usize] = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(func.insts.len() + 4);
+    let mut inserted_entry = false;
+    for inst in &func.insts {
+        if !inserted_entry && !matches!(inst, Inst::Param { .. }) {
+            out.push(Inst::Reduce { cost });
+            inserted_entry = true;
+        }
+        out.push(*inst);
+        if let Inst::Label(l) = *inst {
+            if back_targets.get(l.0 as usize).copied().unwrap_or(false) {
+                out.push(Inst::Reduce { cost });
+            }
+        }
+    }
+    if !inserted_entry {
+        out.push(Inst::Reduce { cost });
+    }
+
+    IrFunction {
+        num_vregs: func.num_vregs,
+        num_labels: func.num_labels,
+        insts: out,
     }
 }
 

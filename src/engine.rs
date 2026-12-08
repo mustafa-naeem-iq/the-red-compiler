@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arena::ExecArena;
 use crate::codegen;
-use crate::dispatch::{default_interpreter_trampoline, DispatchTable, SlotFn, VmContext};
+use crate::dispatch::{
+    default_interpreter_trampoline, default_yield_trampoline, DispatchTable, SlotFn, VmContext,
+};
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::IrFunction;
 use crate::opt;
@@ -299,6 +301,8 @@ impl CodeKvEngine {
             deopt_trampoline: default_interpreter_trampoline as *const () as usize,
             self_val,
             runtime_data,
+            reductions: i64::MAX / 2,
+            yield_trampoline: default_yield_trampoline as *const () as usize,
         };
         let fn_ptr = self.dispatch.get(slot_id);
         let res = unsafe { fn_ptr(&mut ctx as *mut VmContext, a, b) };

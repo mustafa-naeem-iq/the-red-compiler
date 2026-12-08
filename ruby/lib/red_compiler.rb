@@ -155,7 +155,7 @@ module RedCompiler
     end
 
     def method_namespace(klass, method_sym)
-      "ruby:#{RUBY_VERSION}:#{klass.name || klass.object_id}##{method_sym}"
+      RedCompiler.method_namespace(klass, method_sym)
     end
 
     def const_lookup_chain(klass)
@@ -178,8 +178,7 @@ module RedCompiler
     end
 
     def hex_payload(str)
-      b = str.b
-      b.empty? ? "-" : b.unpack1("H*")
+      RedCompiler.hex_payload(str)
     end
 
     def install_wrapper(klass, method_sym, arity, slot_id)
@@ -247,186 +246,280 @@ module RedCompiler
     end
 
     def lower_unbound_method(klass, unbound)
-      iseq = RubyVM::InstructionSequence.of(unbound)
-      raise "no ISEQ available for #{klass}##{unbound.name}" unless iseq
+      RedCompiler.lower_unbound_method(klass, unbound, @slot_by_method)
+    end
+  end
 
-      arr = iseq.to_a
-      meta = arr[4]
-      params = arr[11] || {}
-      insns = arr[13]
+  def self.method_namespace(klass, method_sym)
+    "ruby:#{RUBY_VERSION}:#{klass.name || klass.object_id}##{method_sym}"
+  end
 
-      local_size = meta.fetch(:local_size)
-      lead_num = params.fetch(:lead_num, 0)
-      lines = ["HEADER #{local_size} #{lead_num}"]
+  def self.hex_payload(str)
+    b = str.b
+    b.empty? ? "-" : b.unpack1("H*")
+  end
 
-      extra_param_keys = params.keys - [:lead_num]
-      unless extra_param_keys.empty?
-        lines << "UNSUPPORTED_PARAMS"
-        return lines.join("\n") + "\n"
+  def self.lower_unbound_method(klass, unbound, slot_by_method = {})
+    iseq = RubyVM::InstructionSequence.of(unbound)
+    raise "no ISEQ available for #{klass}##{unbound.name}" unless iseq
+
+    arr = iseq.to_a
+    meta = arr[4]
+    params = arr[11] || {}
+    insns = arr[13]
+
+    local_size = meta.fetch(:local_size)
+    lead_num = params.fetch(:lead_num, 0)
+    lines = ["HEADER #{local_size} #{lead_num}"]
+
+    extra_param_keys = params.keys - [:lead_num]
+    unless extra_param_keys.empty?
+      lines << "UNSUPPORTED_PARAMS"
+      return lines.join("\n") + "\n"
+    end
+
+    has_side_effects = insns.any? do |item|
+      next false unless item.is_a?(Array)
+
+      op = item[0]
+      case op
+      when :setinstancevariable, :opt_getconstant_path, :newarray, :newhash, :putstring,
+           :putchilledstring, :opt_new, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
+           :opt_empty_p, :opt_length, :opt_size, :opt_succ
+        true
+      when :opt_send_without_block
+        ci = item[1]
+        flag = ci.fetch(:flag, 0)
+        mid = ci.fetch(:mid)
+        argc = ci.fetch(:orig_argc)
+        !((flag & 0x04) != 0 && slot_by_method[[klass, mid]] && argc <= 2)
+      else
+        false
       end
+    end
 
-      has_side_effects = insns.any? do |item|
-        next false unless item.is_a?(Array)
+    insns.each do |item|
+      case item
+      when Integer
+        next
+      when Symbol
+        s = item.to_s
+        next if s.start_with?("RUBY_EVENT_")
+        raise "unexpected bare symbol #{item}" unless s.start_with?("label_")
 
+        lines << "LABEL #{s.delete_prefix("label_")}"
+      when Array
         op = item[0]
         case op
-        when :setinstancevariable, :opt_getconstant_path, :newarray, :newhash, :putstring,
-             :putchilledstring, :opt_new, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
-             :opt_empty_p, :opt_length, :opt_size, :opt_succ
-          true
-        when :opt_send_without_block
-          ci = item[1]
-          flag = ci.fetch(:flag, 0)
-          mid = ci.fetch(:mid)
-          argc = ci.fetch(:orig_argc)
-          !((flag & 0x04) != 0 && @slot_by_method[[klass, mid]] && argc <= 2)
-        else
-          false
-        end
-      end
-
-      insns.each do |item|
-        case item
-        when Integer
-          next
-        when Symbol
-          s = item.to_s
-          next if s.start_with?("RUBY_EVENT_")
-          raise "unexpected bare symbol #{item}" unless s.start_with?("label_")
-
-          lines << "LABEL #{s.delete_prefix("label_")}"
-        when Array
-          op = item[0]
-          case op
-          when :putself
-            lines << "PUTSELF"
-          when :putnil
+        when :putself
+          lines << "PUTSELF"
+        when :putnil
+          lines << "PUTNIL"
+        when :putobject_INT2FIX_0_
+          lines << "PUTFIX 0"
+        when :putobject_INT2FIX_1_
+          lines << "PUTFIX 1"
+        when :putobject
+          obj = item[1]
+          if obj.is_a?(Integer) && obj >= -(1 << 62) && obj < (1 << 62)
+            lines << "PUTFIX #{obj}"
+          elsif obj.equal?(true)
+            lines << "PUTBOOL 1"
+          elsif obj.equal?(false)
+            lines << "PUTBOOL 0"
+          elsif obj.nil?
             lines << "PUTNIL"
-          when :putobject_INT2FIX_0_
-            lines << "PUTFIX 0"
-          when :putobject_INT2FIX_1_
-            lines << "PUTFIX 1"
-          when :putobject
-            obj = item[1]
-            if obj.is_a?(Integer) && obj >= -(1 << 62) && obj < (1 << 62)
-              lines << "PUTFIX #{obj}"
-            elsif obj.equal?(true)
-              lines << "PUTBOOL 1"
-            elsif obj.equal?(false)
-              lines << "PUTBOOL 0"
-            elsif obj.nil?
-              lines << "PUTNIL"
-            elsif obj.is_a?(Symbol)
-              lines << "PUTSYM_HEX #{hex_payload(obj.name)}"
-            elsif obj.is_a?(String)
-              lines << "PUTSTR_FROZEN_HEX #{hex_payload(obj)}"
-            else
-              lines << "UNSUPPORTED_PUTOBJECT"
-            end
-          when :putstring, :putchilledstring
-            lines << "PUTSTR_MUT_HEX #{hex_payload(item[1])}"
-          when :opt_str_freeze
-            if item[1].is_a?(String)
-              lines << "PUTSTR_FROZEN_HEX #{hex_payload(item[1])}"
-            else
-              lines << "UNSUPPORTED_opt_str_freeze"
-            end
-          when :pop
-            lines << "POP"
-          when :dup
-            lines << "DUP"
-          when :nop
-            lines << "NOP"
-          when :swap
-            lines << "SWAP"
-          when :topn
-            lines << "TOPN #{item[1]}"
-          when :setn
-            lines << "SETN #{item[1]}"
-          when :adjuststack
-            lines << "ADJUSTSTACK #{item[1]}"
-          when :getlocal_WC_0
-            lines << "GETLOCAL #{item[1]}"
-          when :setlocal_WC_0
-            lines << "SETLOCAL #{item[1]}"
-          when :getinstancevariable
-            lines << "GETIVAR_HEX #{hex_payload(item[1].name)}"
-          when :setinstancevariable
-            lines << "SETIVAR_HEX #{hex_payload(item[1].name)}"
-          when :opt_getconstant_path
-            path = item[1]
-            if path.is_a?(Array) && !path.empty?
-              is_abs = path[0] == :"" ? 1 : 0
-              segs = is_abs == 1 ? path[1..] : path
-              if segs.nil? || segs.empty?
-                lines << "UNSUPPORTED_GETCONST"
-              else
-                encoded = segs.map { |seg| hex_payload(seg.name) }.join(" ")
-                lines << "GETCONST #{is_abs} #{encoded}"
-              end
-            else
-              lines << "UNSUPPORTED_GETCONST"
-            end
-          when :newarray
-            if item[1] <= 16
-              lines << "NEWARRAY #{item[1]}"
-            else
-              lines << "UNSUPPORTED_newarray"
-            end
-          when :newhash
-            if item[1] <= 16 && item[1].even?
-              lines << "NEWHASH #{item[1]}"
-            else
-              lines << "UNSUPPORTED_newhash"
-            end
-          when :opt_new
-            lbl = item[2]
-            if lbl.is_a?(Symbol) && lbl.to_s.start_with?("label_")
-              lines << "JUMP #{lbl.to_s.delete_prefix("label_")}"
-            else
-              lines << "UNSUPPORTED_opt_new"
-            end
-          when :opt_plus
-            lines << "OPT_PLUS"
-          when :opt_minus
-            lines << "OPT_MINUS"
-          when :opt_mult
-            lines << "OPT_MULT"
-          when :opt_eq, :opt_neq, :opt_lt, :opt_le, :opt_gt, :opt_ge
-            lines << CMP_OPS.fetch(op)
-          when :jump
-            lines << "JUMP #{item[1].to_s.delete_prefix("label_")}"
-          when :branchif
-            lines << "BRANCHIF #{item[1].to_s.delete_prefix("label_")}"
-          when :branchunless
-            lines << "BRANCHUNLESS #{item[1].to_s.delete_prefix("label_")}"
-          when :opt_send_without_block, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
-               :opt_empty_p, :opt_length, :opt_size, :opt_succ
-            callinfo = item[1]
-            mid = callinfo.fetch(:mid)
-            argc = callinfo.fetch(:orig_argc)
-            flag = callinfo.fetch(:flag, 0)
-            simple = (flag & 0x10) != 0 && (flag & ~(0x10 | 0x04 | 0x08)) == 0
-            if !simple || argc > 16
-              lines << "UNSUPPORTED_SEND_FLAG_#{mid}"
-            else
-              callee_slot = @slot_by_method[[klass, mid]]
-              if op == :opt_send_without_block && !has_side_effects && (flag & 0x04) != 0 && callee_slot && argc <= 2
-                lines << "SEND_SELF_SLOT #{callee_slot} #{argc}"
-              else
-                is_fcall = (flag & 0x04) != 0 ? 1 : 0
-                lines << "SEND_RT #{argc} #{is_fcall} #{hex_payload(mid.name)}"
-              end
-            end
-          when :leave
-            lines << "LEAVE"
+          elsif obj.is_a?(Symbol)
+            lines << "PUTSYM_HEX #{hex_payload(obj.name)}"
+          elsif obj.is_a?(String)
+            lines << "PUTSTR_FROZEN_HEX #{hex_payload(obj)}"
           else
-            lines << "UNSUPPORTED_#{op}"
+            lines << "UNSUPPORTED_PUTOBJECT"
           end
+        when :putstring, :putchilledstring
+          lines << "PUTSTR_MUT_HEX #{hex_payload(item[1])}"
+        when :opt_str_freeze
+          if item[1].is_a?(String)
+            lines << "PUTSTR_FROZEN_HEX #{hex_payload(item[1])}"
+          else
+            lines << "UNSUPPORTED_opt_str_freeze"
+          end
+        when :pop
+          lines << "POP"
+        when :dup
+          lines << "DUP"
+        when :nop
+          lines << "NOP"
+        when :swap
+          lines << "SWAP"
+        when :topn
+          lines << "TOPN #{item[1]}"
+        when :setn
+          lines << "SETN #{item[1]}"
+        when :adjuststack
+          lines << "ADJUSTSTACK #{item[1]}"
+        when :getlocal_WC_0
+          lines << "GETLOCAL #{item[1]}"
+        when :setlocal_WC_0
+          lines << "SETLOCAL #{item[1]}"
+        when :getinstancevariable
+          lines << "GETIVAR_HEX #{hex_payload(item[1].name)}"
+        when :setinstancevariable
+          lines << "SETIVAR_HEX #{hex_payload(item[1].name)}"
+        when :opt_getconstant_path
+          path = item[1]
+          if path.is_a?(Array) && !path.empty?
+            is_abs = path[0] == :"" ? 1 : 0
+            segs = is_abs == 1 ? path[1..] : path
+            if segs.nil? || segs.empty?
+              lines << "UNSUPPORTED_GETCONST"
+            else
+              encoded = segs.map { |seg| hex_payload(seg.name) }.join(" ")
+              lines << "GETCONST #{is_abs} #{encoded}"
+            end
+          else
+            lines << "UNSUPPORTED_GETCONST"
+          end
+        when :newarray
+          if item[1] <= 16
+            lines << "NEWARRAY #{item[1]}"
+          else
+            lines << "UNSUPPORTED_newarray"
+          end
+        when :newhash
+          if item[1] <= 16 && item[1].even?
+            lines << "NEWHASH #{item[1]}"
+          else
+            lines << "UNSUPPORTED_newhash"
+          end
+        when :opt_new
+          lbl = item[2]
+          if lbl.is_a?(Symbol) && lbl.to_s.start_with?("label_")
+            lines << "JUMP #{lbl.to_s.delete_prefix("label_")}"
+          else
+            lines << "UNSUPPORTED_opt_new"
+          end
+        when :opt_plus
+          lines << "OPT_PLUS"
+        when :opt_minus
+          lines << "OPT_MINUS"
+        when :opt_mult
+          lines << "OPT_MULT"
+        when :opt_eq, :opt_neq, :opt_lt, :opt_le, :opt_gt, :opt_ge
+          lines << CMP_OPS.fetch(op)
+        when :jump
+          lines << "JUMP #{item[1].to_s.delete_prefix("label_")}"
+        when :branchif
+          lines << "BRANCHIF #{item[1].to_s.delete_prefix("label_")}"
+        when :branchunless
+          lines << "BRANCHUNLESS #{item[1].to_s.delete_prefix("label_")}"
+        when :opt_send_without_block, :opt_aref, :opt_aset, :opt_not, :opt_nil_p,
+             :opt_empty_p, :opt_length, :opt_size, :opt_succ
+          callinfo = item[1]
+          mid = callinfo.fetch(:mid)
+          argc = callinfo.fetch(:orig_argc)
+          flag = callinfo.fetch(:flag, 0)
+          simple = (flag & 0x10) != 0 && (flag & ~(0x10 | 0x04 | 0x08)) == 0
+          if !simple || argc > 16
+            lines << "UNSUPPORTED_SEND_FLAG_#{mid}"
+          else
+            callee_slot = slot_by_method[[klass, mid]]
+            if op == :opt_send_without_block && !has_side_effects && (flag & 0x04) != 0 && callee_slot && argc <= 2
+              lines << "SEND_SELF_SLOT #{callee_slot} #{argc}"
+            else
+              is_fcall = (flag & 0x04) != 0 ? 1 : 0
+              lines << "SEND_RT #{argc} #{is_fcall} #{hex_payload(mid.name)}"
+            end
+          end
+        when :leave
+          lines << "LEAVE"
+        else
+          lines << "UNSUPPORTED_#{op}"
         end
       end
+    end
 
-      lines.join("\n") + "\n"
+    lines.join("\n") + "\n"
+  end
+
+  class ActorSystem
+    def initialize(slab_path, max_slots: 256, arena_bytes: 2 * 1024 * 1024, workers: 4, reductions: 2000)
+      @handle = RedCompilerNative.actor_open(slab_path, max_slots, arena_bytes, workers, reductions)
+      raise "failed to open ActorSystem at #{slab_path}" unless @handle
+
+      @next_slot = 1
+      @slot_by_method = {}
+    end
+
+    def close
+      return unless @handle
+
+      RedCompilerNative.actor_close(@handle)
+      @handle = nil
+    end
+
+    def compile(klass, method_sym, quality: :sealed)
+      slot_id = allocate_slot(klass, method_sym)
+      unbound = klass.instance_method(method_sym)
+      raise ArgumentError, "actor behavior must have arity 2 (state, msg)" unless unbound.arity == 2
+
+      yarv_text = RedCompiler.lower_unbound_method(klass, unbound)
+      ns = RedCompiler.method_namespace(klass, method_sym)
+      if RedCompilerNative.actor_matches_key(@handle, slot_id, ns, yarv_text, 1)
+        return :warm
+      end
+
+      q_code = QUALITY_CODES.fetch(quality)
+      outcome = RedCompilerNative.actor_paint_yarv(@handle, slot_id, ns, yarv_text, 1, q_code)
+      raise "failed to compile pure actor behavior #{klass}##{method_sym} (outcome=#{outcome})" unless outcome > 0
+
+      :compiled
+    end
+
+    def spawn(klass, method_sym, init_state = 0)
+      slot_id = @slot_by_method.fetch([klass, method_sym]) { raise "uncompiled actor behavior #{klass}##{method_sym}" }
+      RedCompilerNative.actor_spawn(@handle, slot_id, init_state)
+    end
+
+    def spawn_supervised(klass, method_sym, init_state = 0, max_restarts: 3)
+      slot_id = @slot_by_method.fetch([klass, method_sym]) { raise "uncompiled actor behavior #{klass}##{method_sym}" }
+      RedCompilerNative.actor_spawn_supervised(@handle, slot_id, init_state, max_restarts)
+    end
+
+    def send(pid, msg, from: 0)
+      RedCompilerNative.actor_send(@handle, from, pid, msg)
+    end
+
+    def state(pid)
+      RedCompilerNative.actor_state(@handle, pid)
+    end
+
+    def wait_idle(timeout_ms: 5000)
+      RedCompilerNative.actor_wait_idle(@handle, timeout_ms)
+    end
+
+    def metrics
+      arr = RedCompilerNative.actor_metrics(@handle)
+      return nil unless arr
+
+      {
+        spawned: arr[0],
+        messages_sent: arr[1],
+        messages_processed: arr[2],
+        preemptions: arr[3],
+        crashes: arr[4],
+        supervisor_restarts: arr[5]
+      }
+    end
+
+    private
+
+    def allocate_slot(klass, method_sym)
+      @slot_by_method[[klass, method_sym]] ||= begin
+        id = @next_slot
+        @next_slot += 1
+        id
+      end
     end
   end
 end

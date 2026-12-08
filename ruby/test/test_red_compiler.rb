@@ -243,6 +243,44 @@ Dir.mktmpdir("red_cruby_test") do |dir|
   raise "warm obj child 2 failed: #{o2}" unless s2.success?
   assert_eq("warm:sealed:false", o2.strip, "warm obj child 2 rehydrates ivars/consts/sends/literals directly")
 
+  # 9. BEAM-style preemptive multi-core ActorSystem in Ruby (Cold -> Warm red.dust).
+  actor_slab = File.join(dir, "ruby_actors.red.dust")
+  actor_script = <<~RUBY
+    require #{lib_path.inspect}
+    class CounterActor
+      def handle(state, n)
+        acc = state
+        i = 0
+        while i < n
+          acc += 2
+          i += 1
+        end
+        acc
+      end
+    end
+    sys = RedCompiler::ActorSystem.new(#{actor_slab.inspect}, workers: 4, reductions: 250)
+    mode = sys.compile(CounterActor, :handle, quality: :sealed)
+    pids = Array.new(50) { |idx| sys.spawn(CounterActor, :handle, idx) }
+    pids.each { |pid| sys.send(pid, 1000) }
+    raise "actor wait timeout" unless sys.wait_idle(timeout_ms: 5000)
+    pids.each_with_index do |pid, idx|
+      st = sys.state(pid)
+      raise "bad actor state idx=\#{idx}: \#{st.inspect}" unless st == idx + 2000
+    end
+    m = sys.metrics
+    raise "expected preemptions > 0, got \#{m.inspect}" unless m[:preemptions] > 0
+    sys.close
+    puts mode
+  RUBY
+
+  ao1, as1 = Open3.capture2("ruby", "-e", actor_script)
+  raise "actor child 1 failed: #{ao1}" unless as1.success?
+  assert_eq("compiled", ao1.strip, "actor child 1 compiles into red.dust")
+
+  ao2, as2 = Open3.capture2("ruby", "-e", actor_script)
+  raise "actor child 2 failed: #{ao2}" unless as2.success?
+  assert_eq("warm", ao2.strip, "actor child 2 runs warm from red.dust")
+
   engine.close
 end
 

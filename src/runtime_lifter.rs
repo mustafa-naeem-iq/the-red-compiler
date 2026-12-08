@@ -285,6 +285,7 @@ fn emit_spliced_inst(
             arg0: map_v(arg0),
             arg1: map_v(arg1),
         }),
+        Inst::Reduce { cost } => b.reduce(cost),
         Inst::Ret { .. } => unreachable!(),
     }
 }
