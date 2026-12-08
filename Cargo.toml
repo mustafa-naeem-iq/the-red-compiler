@@ -1,0 +1,12 @@
+[package]
+name = "the-red-compiler"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-language JIT/AOT hybrid raw machine-code slab cache and progressive convergence engine"
+
+[lib]
+name = "red_compiler"
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,194 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+use crate::arena::ExecArena;
+use crate::dispatch::{DispatchTable, SlotFn, VmContext};
+use crate::hash::{SlotId, SlotKey};
+use crate::slab::{CoatQuality, RawSlabFile, SlabRecord};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintOutcome {
+    Painted(CoatQuality),
+    SkippedAlreadySealed,
+    SkippedNotHigherQuality,
+}
+
+/// Core Code-KV persistence, W^X arena, and monotonic convergence engine.
+pub struct CodeKvEngine {
+    slab: RawSlabFile,
+    arena: ExecArena,
+    dispatch: DispatchTable,
+    rt_helpers: Vec<usize>,
+    rev_deps: BTreeMap<SlotId, BTreeSet<SlotId>>,
+}
+
+impl CodeKvEngine {
+    pub fn open(
+        path: impl AsRef<Path>,
+        max_slots: usize,
+        arena_capacity: usize,
+    ) -> io::Result<Self> {
+        let slab = RawSlabFile::open(path)?;
+        let mut arena = ExecArena::new(arena_capacity)?;
+        let dispatch = DispatchTable::new(max_slots);
+        let mut rev_deps: BTreeMap<SlotId, BTreeSet<SlotId>> = BTreeMap::new();
+
+        for (&slot_id, rec) in slab.active_records() {
+            if (slot_id as usize) >= dispatch.len() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("slot_id {slot_id} exceeds max_slots {max_slots}"),
+                ));
+            }
+            if rec.quality == CoatQuality::Dry || rec.code.is_empty() {
+                continue;
+            }
+            let addr = arena.write_code(&rec.code)?;
+            dispatch.set_native(slot_id, addr);
+            for &callee in &rec.deps {
+                rev_deps.entry(callee).or_default().insert(slot_id);
+            }
+        }
+
+        Ok(Self {
+            slab,
+            arena,
+            dispatch,
+            rt_helpers: Vec::new(),
+            rev_deps,
+        })
+    }
+
+    pub fn register_helper(&mut self, helper_idx: usize, func: SlotFn) {
+        if helper_idx >= self.rt_helpers.len() {
+            self.rt_helpers.resize(helper_idx + 1, 0);
+        }
+        self.rt_helpers[helper_idx] = func as usize;
+    }
+
+    pub fn quality(&self, slot_id: SlotId) -> CoatQuality {
+        self.slab
+            .active_records()
+            .get(&slot_id)
+            .map(|r| r.quality)
+            .unwrap_or(CoatQuality::Dry)
+    }
+
+    fn detach_deps(&mut self, caller: SlotId) {
+        if let Some(prev) = self.slab.active_records().get(&caller) {
+            for &callee in &prev.deps {
+                if let Some(callers) = self.rev_deps.get_mut(&callee) {
+                    callers.remove(&caller);
+                }
+            }
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        inlined_deps: &[SlotId],
+        raw_pic_code: &[u8],
+    ) -> io::Result<PaintOutcome> {
+        if (slot_id as usize) >= self.dispatch.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slot_id {slot_id} out of range"),
+            ));
+        }
+        if quality == CoatQuality::Dry {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot paint with CoatQuality::Dry; use invalidate()",
+            ));
+        }
+
+        if let Some(existing) = self.slab.active_records().get(&slot_id) {
+            if existing.key == key {
+                if existing.quality == CoatQuality::Sealed {
+                    return Ok(PaintOutcome::SkippedAlreadySealed);
+                }
+                if quality <= existing.quality {
+                    return Ok(PaintOutcome::SkippedNotHigherQuality);
+                }
+            }
+        }
+
+        let addr = self.arena.write_code(raw_pic_code)?;
+        let rec = SlabRecord {
+            slot_id,
+            key,
+            quality,
+            deps: inlined_deps.to_vec(),
+            code: raw_pic_code.to_vec(),
+        };
+
+        self.detach_deps(slot_id);
+        self.slab.append_put(&rec)?;
+        for &callee in &rec.deps {
+            self.rev_deps.entry(callee).or_default().insert(slot_id);
+        }
+        self.dispatch.set_native(slot_id, addr);
+
+        Ok(PaintOutcome::Painted(quality))
+    }
+
+    /// Invalidates `slot_id` and transitively invalidates all caller slots that inlined it.
+    pub fn invalidate(&mut self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
+        if (slot_id as usize) >= self.dispatch.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slot_id {slot_id} out of range"),
+            ));
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(slot_id);
+        queue.push_back(slot_id);
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(callers) = self.rev_deps.get(&cur) {
+                for &caller in callers {
+                    if visited.insert(caller) {
+                        queue.push_back(caller);
+                    }
+                }
+            }
+        }
+
+        let invalidated: Vec<SlotId> = visited.into_iter().collect();
+        for &id in &invalidated {
+            self.dispatch.reset_to_interpreter(id);
+            self.detach_deps(id);
+            if self.slab.active_records().contains_key(&id) {
+                self.slab.append_invalidate(id)?;
+            }
+        }
+
+        Ok(invalidated)
+    }
+
+    pub fn call(&self, slot_id: SlotId, a: i64, b: i64, fallback_value: i64) -> (i64, u64) {
+        let mut ctx = VmContext {
+            dispatch_base: self.dispatch.base_ptr(),
+            rt_helpers: self.rt_helpers.as_ptr(),
+            interp_hits: 0,
+            fallback_value,
+        };
+        let fn_ptr = self.dispatch.get(slot_id);
+        let res = unsafe { fn_ptr(&mut ctx as *mut VmContext, a, b) };
+        (res, ctx.interp_hits)
+    }
+
+    pub fn arena_used(&self) -> usize {
+        self.arena.used()
+    }
+
+    pub fn slab_file_len(&self) -> io::Result<u64> {
+        self.slab.file_len()
+    }
+}
