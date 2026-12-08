@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::hash::{crc32_ieee, SlotId, SlotKey};
 
@@ -47,19 +47,51 @@ pub struct SlabRecord {
 
 /// Append-only, crash-safe binary slab file (`REDSLAB1`).
 pub struct RawSlabFile {
+    path: PathBuf,
     file: File,
     valid_len: u64,
+    committed_records: usize,
     records: BTreeMap<SlotId, SlabRecord>,
+}
+
+fn encode_record(
+    op: u8,
+    slot_id: SlotId,
+    key: SlotKey,
+    quality: CoatQuality,
+    deps: &[SlotId],
+    code: &[u8],
+) -> Vec<u8> {
+    let total = REC_HEADER_LEN + deps.len() * 4 + code.len() + 4;
+    let mut rec = Vec::with_capacity(total);
+    rec.extend_from_slice(REC_MAGIC);
+    rec.push(op);
+    rec.push(quality as u8);
+    rec.push(1); // Compute CRC over committed = 1 state
+    rec.push(0);
+    rec.extend_from_slice(&slot_id.to_le_bytes());
+    rec.extend_from_slice(&key.lo.to_le_bytes());
+    rec.extend_from_slice(&key.hi.to_le_bytes());
+    rec.extend_from_slice(&(deps.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&(code.len() as u32).to_le_bytes());
+    for &dep in deps {
+        rec.extend_from_slice(&dep.to_le_bytes());
+    }
+    rec.extend_from_slice(code);
+    let crc = crc32_ieee(&rec);
+    rec.extend_from_slice(&crc.to_le_bytes());
+    rec
 }
 
 impl RawSlabFile {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path_buf = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(&path_buf)?;
 
         let file_size = file.metadata()?.len();
         if file_size == 0 {
@@ -69,8 +101,10 @@ impl RawSlabFile {
             file.write_all(&hdr)?;
             file.sync_data()?;
             return Ok(Self {
+                path: path_buf,
                 file,
                 valid_len: FILE_HEADER_LEN as u64,
+                committed_records: 0,
                 records: BTreeMap::new(),
             });
         }
@@ -94,6 +128,7 @@ impl RawSlabFile {
         }
 
         let mut pos = FILE_HEADER_LEN;
+        let mut committed_records = 0usize;
         let mut records = BTreeMap::new();
 
         while pos + REC_HEADER_LEN + 4 <= buf.len() {
@@ -140,6 +175,7 @@ impl RawSlabFile {
 
             match op {
                 OP_PUT => {
+                    committed_records += 1;
                     let mut deps = Vec::with_capacity(dep_count);
                     let deps_start = pos + REC_HEADER_LEN;
                     for i in 0..dep_count {
@@ -163,6 +199,7 @@ impl RawSlabFile {
                     );
                 }
                 OP_INVALIDATE => {
+                    committed_records += 1;
                     records.remove(&slot_id);
                 }
                 _ => break,
@@ -178,8 +215,10 @@ impl RawSlabFile {
         }
 
         Ok(Self {
+            path: path_buf,
             file,
             valid_len,
+            committed_records,
             records,
         })
     }
@@ -193,24 +232,7 @@ impl RawSlabFile {
         deps: &[SlotId],
         code: &[u8],
     ) -> io::Result<()> {
-        let total = REC_HEADER_LEN + deps.len() * 4 + code.len() + 4;
-        let mut rec = Vec::with_capacity(total);
-        rec.extend_from_slice(REC_MAGIC);
-        rec.push(op);
-        rec.push(quality as u8);
-        rec.push(1); // Compute CRC over committed = 1 state
-        rec.push(0);
-        rec.extend_from_slice(&slot_id.to_le_bytes());
-        rec.extend_from_slice(&key.lo.to_le_bytes());
-        rec.extend_from_slice(&key.hi.to_le_bytes());
-        rec.extend_from_slice(&(deps.len() as u32).to_le_bytes());
-        rec.extend_from_slice(&(code.len() as u32).to_le_bytes());
-        for &dep in deps {
-            rec.extend_from_slice(&dep.to_le_bytes());
-        }
-        rec.extend_from_slice(code);
-        let crc = crc32_ieee(&rec);
-        rec.extend_from_slice(&crc.to_le_bytes());
+        let mut rec = encode_record(op, slot_id, key, quality, deps, code);
 
         // Two-phase commit: write record with committed=0, flush, flip committed=1, flush.
         rec[COMMITTED_OFFSET_IN_REC as usize] = 0;
@@ -225,6 +247,7 @@ impl RawSlabFile {
         self.file.sync_data()?;
 
         self.valid_len = rec_start + rec.len() as u64;
+        self.committed_records += 1;
         Ok(())
     }
 
@@ -260,5 +283,51 @@ impl RawSlabFile {
 
     pub fn file_len(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    pub fn live_record_count(&self) -> usize {
+        self.records
+            .values()
+            .filter(|r| r.quality != CoatQuality::Dry && !r.code.is_empty())
+            .count()
+    }
+
+    pub fn dead_records(&self) -> usize {
+        self.committed_records
+            .saturating_sub(self.live_record_count())
+    }
+
+    pub fn compact(&mut self) -> io::Result<u64> {
+        let tmp_path = self.path.with_extension("redslab.compact.tmp");
+        {
+            let mut tmp = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+
+            let mut hdr = [0u8; FILE_HEADER_LEN];
+            hdr[0..8].copy_from_slice(FILE_MAGIC);
+            hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
+            tmp.write_all(&hdr)?;
+
+            for (&slot_id, rec) in &self.records {
+                if rec.quality == CoatQuality::Dry || rec.code.is_empty() {
+                    continue;
+                }
+                let encoded =
+                    encode_record(OP_PUT, slot_id, rec.key, rec.quality, &rec.deps, &rec.code);
+                tmp.write_all(&encoded)?;
+            }
+            tmp.sync_all()?;
+        }
+
+        fs::rename(&tmp_path, &self.path)?;
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let new_len = file.metadata()?.len();
+        self.file = file;
+        self.valid_len = new_len;
+        self.committed_records = self.live_record_count();
+        Ok(new_len)
     }
 }

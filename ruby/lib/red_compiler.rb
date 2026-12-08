@@ -118,6 +118,29 @@ module RedCompiler
       RedCompilerNative.invalidate(@handle, slot_id)
     end
 
+    def slab_bytes
+      RedCompilerNative.slab_bytes(@handle)
+    end
+
+    def arena_bytes
+      RedCompilerNative.arena_bytes(@handle)
+    end
+
+    def compact
+      slab_before = slab_bytes
+      arena_before = arena_bytes
+      reclaimed = RedCompilerNative.compact(@handle)
+      raise "RedCompilerNative.compact failed" if reclaimed < 0
+
+      {
+        reclaimed_buckets: reclaimed,
+        slab_bytes_before: slab_before,
+        slab_bytes_after: slab_bytes,
+        arena_bytes_before: arena_before,
+        arena_bytes_after: arena_bytes
+      }
+    end
+
     private
 
     def allocate_slot(klass, method_sym)

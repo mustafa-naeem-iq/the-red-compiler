@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arena::ExecArena;
 use crate::codegen;
@@ -17,6 +18,24 @@ pub enum PaintOutcome {
     SkippedNotHigherQuality,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub live_buckets: usize,
+    pub reclaimed_buckets: usize,
+    pub slab_bytes_before: u64,
+    pub slab_bytes_after: u64,
+    pub arena_bytes_before: usize,
+    pub arena_bytes_after: usize,
+}
+
+struct CallGuard<'a>(&'a AtomicUsize);
+
+impl<'a> Drop for CallGuard<'a> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Core Code-KV persistence, W^X arena, and monotonic convergence engine.
 pub struct CodeKvEngine {
     slab: RawSlabFile,
@@ -25,6 +44,7 @@ pub struct CodeKvEngine {
     rt_helpers: Vec<usize>,
     rev_deps: BTreeMap<SlotId, BTreeSet<SlotId>>,
     ir_templates: BTreeMap<SlotId, IrFunction>,
+    active_calls: AtomicUsize,
 }
 
 impl CodeKvEngine {
@@ -62,6 +82,7 @@ impl CodeKvEngine {
             rt_helpers: Vec::new(),
             rev_deps,
             ir_templates: BTreeMap::new(),
+            active_calls: AtomicUsize::new(0),
         })
     }
 
@@ -238,6 +259,9 @@ impl CodeKvEngine {
     }
 
     pub fn call(&self, slot_id: SlotId, a: i64, b: i64, fallback_value: i64) -> (i64, u64) {
+        self.active_calls.fetch_add(1, Ordering::AcqRel);
+        let _guard = CallGuard(&self.active_calls);
+
         let mut ctx = VmContext {
             dispatch_base: self.dispatch.base_ptr(),
             rt_helpers: self.rt_helpers.as_ptr(),
@@ -256,5 +280,58 @@ impl CodeKvEngine {
 
     pub fn slab_file_len(&self) -> io::Result<u64> {
         self.slab.file_len()
+    }
+
+    pub fn live_buckets(&self) -> usize {
+        self.slab.live_record_count()
+    }
+
+    pub fn superseded_buckets(&self) -> usize {
+        self.slab.dead_records()
+    }
+
+    pub fn compact(&mut self) -> io::Result<CompactionStats> {
+        if self.active_calls.load(Ordering::Acquire) != 0 {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "cannot compact while native calls are active",
+            ));
+        }
+
+        let slab_bytes_before = self.slab.file_len()?;
+        let arena_bytes_before = self.arena.used();
+        let reclaimed_buckets = self.slab.dead_records();
+
+        let mut new_arena = ExecArena::new(self.arena.capacity())?;
+        let mut live_addrs = BTreeMap::new();
+        for (&slot_id, rec) in self.slab.active_records() {
+            if rec.quality == CoatQuality::Dry || rec.code.is_empty() {
+                continue;
+            }
+            let addr = new_arena.write_code(&rec.code)?;
+            live_addrs.insert(slot_id, addr);
+        }
+
+        // Flip every slot's dispatch entry atomically to the new arena or interpreter fallback
+        // before dropping (munmapping) the old arena.
+        for slot_id in 0..self.dispatch.len() as SlotId {
+            if let Some(&addr) = live_addrs.get(&slot_id) {
+                self.dispatch.set_native(slot_id, addr);
+            } else {
+                self.dispatch.reset_to_interpreter(slot_id);
+            }
+        }
+
+        self.arena = new_arena;
+        let slab_bytes_after = self.slab.compact()?;
+
+        Ok(CompactionStats {
+            live_buckets: live_addrs.len(),
+            reclaimed_buckets,
+            slab_bytes_before,
+            slab_bytes_after,
+            arena_bytes_before,
+            arena_bytes_after: self.arena.used(),
+        })
     }
 }

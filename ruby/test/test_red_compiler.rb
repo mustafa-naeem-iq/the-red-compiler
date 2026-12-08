@@ -158,6 +158,18 @@ Dir.mktmpdir("red_cruby_test") do |dir|
   raise "child 2 failed: #{out2}" unless st2.success?
   assert_eq("warm:sealed", out2.strip, "child 2 boots directly warm:sealed from .redslab")
 
+  # 7. Atomic hot-swap bucket compaction shrinks superseded .redslab & ExecArena.
+  5.times do |i|
+    CalcApp.class_eval("def tiered_fn(a, b); a + b + #{i + 10}; end")
+    assert_eq(true, engine.compile(CalcApp, :tiered_fn, quality: :sealed), "recompile tiered_fn #{i}")
+  end
+  stats = engine.compact
+  raise "expected reclaimed_buckets > 0, got #{stats[:reclaimed_buckets]}" unless stats[:reclaimed_buckets] > 0
+  raise "expected slab shrink: #{stats.inspect}" unless stats[:slab_bytes_after] < stats[:slab_bytes_before]
+  raise "expected arena shrink: #{stats.inspect}" unless stats[:arena_bytes_after] < stats[:arena_bytes_before]
+  assert_eq(34, app.tiered_fn(10, 10), "tiered_fn after compact")
+  assert_eq(3000, app.loop_sum(1000, 3), "loop_sum still alive after compact")
+
   engine.close
 end
 

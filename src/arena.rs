@@ -112,6 +112,10 @@ impl ExecArena {
     pub fn used(&self) -> usize {
         self.cursor
     }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
 }
 
 impl Drop for ExecArena {

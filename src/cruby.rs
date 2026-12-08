@@ -230,6 +230,40 @@ unsafe extern "C" fn cruby_invoke(
     rb_funcallv(recv, mid, argc, argv.as_ptr())
 }
 
+unsafe extern "C" fn cruby_compact(_mod: VALUE, handle_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let mut reg = registry().lock().unwrap();
+    let Some(engine) = reg.engines.get_mut(&handle) else {
+        return int2fix(-1) as VALUE;
+    };
+    match engine.compact() {
+        Ok(stats) => int2fix(stats.reclaimed_buckets as i64) as VALUE,
+        Err(_) => int2fix(-1) as VALUE,
+    }
+}
+
+unsafe extern "C" fn cruby_slab_bytes(_mod: VALUE, handle_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let reg = registry().lock().unwrap();
+    let bytes = reg
+        .engines
+        .get(&handle)
+        .and_then(|e| e.slab_file_len().ok())
+        .unwrap_or(0);
+    int2fix(bytes as i64) as VALUE
+}
+
+unsafe extern "C" fn cruby_arena_bytes(_mod: VALUE, handle_val: VALUE) -> VALUE {
+    let handle = fix2int(handle_val as i64) as u32;
+    let reg = registry().lock().unwrap();
+    let bytes = reg
+        .engines
+        .get(&handle)
+        .map(|e| e.arena_used())
+        .unwrap_or(0);
+    int2fix(bytes as i64) as VALUE
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Init_red_cruby() {
     let m = rb_define_module(c"RedCompilerNative".as_ptr());
@@ -261,4 +295,17 @@ pub unsafe extern "C" fn Init_red_cruby() {
         1,
     );
     rb_define_module_function(m, c"invoke".as_ptr(), cruby_invoke as *const c_void, 5);
+    rb_define_module_function(m, c"compact".as_ptr(), cruby_compact as *const c_void, 1);
+    rb_define_module_function(
+        m,
+        c"slab_bytes".as_ptr(),
+        cruby_slab_bytes as *const c_void,
+        1,
+    );
+    rb_define_module_function(
+        m,
+        c"arena_bytes".as_ptr(),
+        cruby_arena_bytes as *const c_void,
+        1,
+    );
 }

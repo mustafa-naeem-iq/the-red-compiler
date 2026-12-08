@@ -1,7 +1,132 @@
 use crate::ir::{Inst, IrError, IrFunction, LabelId, VReg};
 
-fn vreg_sp_offset(v: VReg) -> usize {
-    (3 + v.0 as usize) * 8
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VRegLoc {
+    Reg(u8),
+    StackOffset(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegAllocPlan {
+    pub locs: Vec<VRegLoc>,
+    pub saved_regs: Vec<u8>,
+    pub frame_bytes: usize,
+}
+
+const AARCH64_CALLEE_SAVED: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+const X86_64_CALLEE_SAVED: &[u8] = &[3, 12, 13, 14, 15]; // rbx, r12, r13, r14, r15
+
+pub fn allocate_registers(func: &IrFunction, phys_pool: &[u8]) -> RegAllocPlan {
+    let n = func.num_vregs as usize;
+    let mut scores = vec![0u64; n];
+
+    let mut label_pos = vec![0usize; func.num_labels as usize];
+    for (idx, inst) in func.insts.iter().enumerate() {
+        if let Inst::Label(l) = *inst {
+            label_pos[l.0 as usize] = idx;
+        }
+    }
+
+    let mut in_loop = vec![false; func.insts.len()];
+    for (idx, inst) in func.insts.iter().enumerate() {
+        let targets: [Option<LabelId>; 2] = match *inst {
+            Inst::Jump { target } => [Some(target), None],
+            Inst::BranchLt {
+                if_true, if_false, ..
+            }
+            | Inst::BranchEq {
+                if_true, if_false, ..
+            } => [Some(if_true), Some(if_false)],
+            _ => [None, None],
+        };
+        for t in targets.into_iter().flatten() {
+            let start = label_pos[t.0 as usize];
+            if start < idx {
+                for flag in &mut in_loop[start..=idx] {
+                    *flag = true;
+                }
+            }
+        }
+    }
+
+    for (idx, inst) in func.insts.iter().enumerate() {
+        let w = if in_loop[idx] { 16u64 } else { 1u64 };
+        let mut bump = |v: VReg| {
+            if let Some(slot) = scores.get_mut(v.0 as usize) {
+                *slot = slot.saturating_add(w);
+            }
+        };
+        match *inst {
+            Inst::Param { dst, .. } | Inst::ConstI64 { dst, .. } => bump(dst),
+            Inst::Mov { dst, src }
+            | Inst::ShlImm { dst, src, .. }
+            | Inst::SarImm { dst, src, .. } => {
+                bump(dst);
+                bump(src);
+            }
+            Inst::Add { dst, lhs, rhs }
+            | Inst::Sub { dst, lhs, rhs }
+            | Inst::Mul { dst, lhs, rhs }
+            | Inst::BitAnd { dst, lhs, rhs }
+            | Inst::BitOr { dst, lhs, rhs } => {
+                bump(dst);
+                bump(lhs);
+                bump(rhs);
+            }
+            Inst::GuardTagEq { src, .. } => bump(src),
+            Inst::GuardEq { lhs, rhs }
+            | Inst::GuardNotEq { lhs, rhs }
+            | Inst::BranchLt { lhs, rhs, .. }
+            | Inst::BranchEq { lhs, rhs, .. } => {
+                bump(lhs);
+                bump(rhs);
+            }
+            Inst::CallHelper {
+                dst, arg0, arg1, ..
+            }
+            | Inst::CallSlot {
+                dst, arg0, arg1, ..
+            } => {
+                bump(dst);
+                bump(arg0);
+                bump(arg1);
+            }
+            Inst::Ret { src } => bump(src),
+            Inst::Label(_) | Inst::Jump { .. } => {}
+        }
+    }
+
+    let mut ranked: Vec<(u64, u16)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, i as u16))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let reg_slots = ranked.len().min(phys_pool.len());
+    let mut locs = vec![VRegLoc::StackOffset(0); n];
+    let mut saved_regs = Vec::with_capacity(reg_slots);
+
+    for (i, &(_score, vreg_idx)) in ranked.iter().take(reg_slots).enumerate() {
+        let phys = phys_pool[i];
+        locs[vreg_idx as usize] = VRegLoc::Reg(phys);
+        saved_regs.push(phys);
+    }
+
+    let spill_base_slots = 3 + saved_regs.len();
+    let spill_count = ranked.len() - reg_slots;
+    for (spill_idx, &(_score, vreg_idx)) in ranked.iter().skip(reg_slots).enumerate() {
+        locs[vreg_idx as usize] = VRegLoc::StackOffset((spill_base_slots + spill_idx) * 8);
+    }
+
+    let total_slots = spill_base_slots + spill_count;
+    let frame_bytes = (total_slots * 8 + 15) & !15;
+
+    RegAllocPlan {
+        locs,
+        saved_regs,
+        frame_bytes,
+    }
 }
 
 mod aarch64 {
@@ -64,15 +189,65 @@ mod aarch64 {
         }
     }
 
-    fn emit_epilogue(out: &mut Vec<u8>, frame_bytes: usize) {
+    fn mov_reg(out: &mut Vec<u8>, dst: u8, src: u8) {
+        if dst != src {
+            emit_u32(out, 0xAA00_03E0 | ((src as u32) << 16) | (dst as u32));
+        }
+    }
+
+    fn ensure_reg(out: &mut Vec<u8>, loc: VRegLoc, scratch: u8) -> u8 {
+        match loc {
+            VRegLoc::Reg(r) => r,
+            VRegLoc::StackOffset(off) => {
+                ldr_sp(out, scratch, off);
+                scratch
+            }
+        }
+    }
+
+    fn store_loc(out: &mut Vec<u8>, src_reg: u8, dst: VRegLoc) {
+        match dst {
+            VRegLoc::Reg(r) => mov_reg(out, r, src_reg),
+            VRegLoc::StackOffset(off) => str_sp(out, src_reg, off),
+        }
+    }
+
+    fn emit_binop(out: &mut Vec<u8>, base_opc: u32, dst: VRegLoc, lhs: VRegLoc, rhs: VRegLoc) {
+        let lh = ensure_reg(out, lhs, 9);
+        let rh = ensure_reg(out, rhs, 10);
+        let d = match dst {
+            VRegLoc::Reg(r) => r,
+            VRegLoc::StackOffset(_) => 9,
+        };
+        emit_u32(
+            out,
+            base_opc | ((rh as u32) << 16) | ((lh as u32) << 5) | (d as u32),
+        );
+        if let VRegLoc::StackOffset(off) = dst {
+            str_sp(out, 9, off);
+        }
+    }
+
+    fn emit_cmp(out: &mut Vec<u8>, lhs: VRegLoc, rhs: VRegLoc) {
+        let lh = ensure_reg(out, lhs, 9);
+        let rh = ensure_reg(out, rhs, 10);
+        emit_u32(out, 0xEB00_001F | ((rh as u32) << 16) | ((lh as u32) << 5));
+    }
+
+    fn emit_epilogue(out: &mut Vec<u8>, frame_bytes: usize, saved_regs: &[u8]) {
+        for (i, &reg) in saved_regs.iter().enumerate() {
+            ldr_sp(out, reg, (3 + i) * 8);
+        }
         emit_u32(out, 0x9100_03FF | ((frame_bytes as u32) << 10)); // add sp, sp, #frame
         emit_u32(out, 0xA8C1_7BFD); // ldp x29, x30, [sp], #16
         emit_u32(out, 0xD65F_03C0); // ret
     }
 
-    pub fn compile(func: &IrFunction) -> Vec<u8> {
-        let frame_bytes = func.frame_bytes();
-        let mut out = Vec::with_capacity(func.insts.len() * 24);
+    pub fn compile(func: &IrFunction, phys_pool: &[u8]) -> Vec<u8> {
+        let plan = allocate_registers(func, phys_pool);
+        let frame_bytes = plan.frame_bytes;
+        let loc = |v: VReg| plan.locs[v.0 as usize];
+        let mut out = Vec::with_capacity(func.insts.len() * 16);
         let mut labels = vec![0usize; func.num_labels as usize];
         let mut fixups = Vec::new();
         let mut has_guards = false;
@@ -84,67 +259,94 @@ mod aarch64 {
         str_sp(&mut out, 0, 0);
         str_sp(&mut out, 1, 8);
         str_sp(&mut out, 2, 16);
+        for (i, &reg) in plan.saved_regs.iter().enumerate() {
+            str_sp(&mut out, reg, (3 + i) * 8);
+        }
 
         for inst in &func.insts {
             match *inst {
                 Inst::Param { dst, index } => {
                     let src_off = if index == 0 { 8 } else { 16 };
-                    ldr_sp(&mut out, 9, src_off);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    match loc(dst) {
+                        VRegLoc::Reg(r) => ldr_sp(&mut out, r, src_off),
+                        VRegLoc::StackOffset(off) => {
+                            ldr_sp(&mut out, 9, src_off);
+                            str_sp(&mut out, 9, off);
+                        }
+                    }
                 }
-                Inst::ConstI64 { dst, imm } => {
-                    mov_imm64(&mut out, 9, imm as u64);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
-                }
-                Inst::Mov { dst, src } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(src));
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
-                }
+                Inst::ConstI64 { dst, imm } => match loc(dst) {
+                    VRegLoc::Reg(r) => mov_imm64(&mut out, r, imm as u64),
+                    VRegLoc::StackOffset(off) => {
+                        mov_imm64(&mut out, 9, imm as u64);
+                        str_sp(&mut out, 9, off);
+                    }
+                },
+                Inst::Mov { dst, src } => match (loc(dst), loc(src)) {
+                    (VRegLoc::Reg(d), VRegLoc::Reg(s)) => mov_reg(&mut out, d, s),
+                    (VRegLoc::Reg(d), VRegLoc::StackOffset(off)) => ldr_sp(&mut out, d, off),
+                    (VRegLoc::StackOffset(off), VRegLoc::Reg(s)) => str_sp(&mut out, s, off),
+                    (VRegLoc::StackOffset(doff), VRegLoc::StackOffset(soff)) => {
+                        ldr_sp(&mut out, 9, soff);
+                        str_sp(&mut out, 9, doff);
+                    }
+                },
                 Inst::Add { dst, lhs, rhs } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0x8B0A_0129);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    emit_binop(&mut out, 0x8B00_0000, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::Sub { dst, lhs, rhs } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xCB0A_0129);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    emit_binop(&mut out, 0xCB00_0000, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::Mul { dst, lhs, rhs } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0x9B0A_7D29);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    emit_binop(&mut out, 0x9B00_7C00, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::BitAnd { dst, lhs, rhs } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0x8A0A_0129);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    emit_binop(&mut out, 0x8A00_0000, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::BitOr { dst, lhs, rhs } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xAA0A_0129);
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    emit_binop(&mut out, 0xAA00_0000, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::ShlImm { dst, src, shift } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(src));
+                    let s = ensure_reg(&mut out, loc(src), 9);
+                    let d = match loc(dst) {
+                        VRegLoc::Reg(r) => r,
+                        VRegLoc::StackOffset(_) => 9,
+                    };
                     if shift > 0 {
                         let immr = (64 - shift) as u32;
                         let imms = (63 - shift) as u32;
-                        emit_u32(&mut out, 0xD340_0129 | (immr << 16) | (imms << 10));
+                        emit_u32(
+                            &mut out,
+                            0xD340_0000
+                                | (immr << 16)
+                                | (imms << 10)
+                                | ((s as u32) << 5)
+                                | (d as u32),
+                        );
+                    } else {
+                        mov_reg(&mut out, d, s);
                     }
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    if let VRegLoc::StackOffset(off) = loc(dst) {
+                        str_sp(&mut out, 9, off);
+                    }
                 }
                 Inst::SarImm { dst, src, shift } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(src));
+                    let s = ensure_reg(&mut out, loc(src), 9);
+                    let d = match loc(dst) {
+                        VRegLoc::Reg(r) => r,
+                        VRegLoc::StackOffset(_) => 9,
+                    };
                     if shift > 0 {
-                        emit_u32(&mut out, 0x9340_FD29 | ((shift as u32) << 16));
+                        emit_u32(
+                            &mut out,
+                            0x9340_FC00 | ((shift as u32) << 16) | ((s as u32) << 5) | (d as u32),
+                        );
+                    } else {
+                        mov_reg(&mut out, d, s);
                     }
-                    str_sp(&mut out, 9, vreg_sp_offset(dst));
+                    if let VRegLoc::StackOffset(off) = loc(dst) {
+                        str_sp(&mut out, 9, off);
+                    }
                 }
                 Inst::GuardTagEq {
                     src,
@@ -152,9 +354,9 @@ mod aarch64 {
                     expected,
                 } => {
                     has_guards = true;
-                    ldr_sp(&mut out, 9, vreg_sp_offset(src));
+                    let s = ensure_reg(&mut out, loc(src), 9);
                     mov_imm64(&mut out, 10, mask);
-                    emit_u32(&mut out, 0x8A0A_0129); // and x9, x9, x10
+                    emit_u32(&mut out, 0x8A0A_0009 | ((s as u32) << 5)); // and x9, s, x10
                     mov_imm64(&mut out, 10, expected);
                     emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
                     let pos = out.len();
@@ -163,18 +365,14 @@ mod aarch64 {
                 }
                 Inst::GuardEq { lhs, rhs } => {
                     has_guards = true;
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     let pos = out.len();
                     emit_u32(&mut out, 0);
                     fixups.push(Fixup::BDeopt { pos, cond: COND_NE });
                 }
                 Inst::GuardNotEq { lhs, rhs } => {
                     has_guards = true;
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xEB0A_013F); // cmp x9, x10
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     let pos = out.len();
                     emit_u32(&mut out, 0);
                     fixups.push(Fixup::BDeopt { pos, cond: COND_EQ });
@@ -193,9 +391,7 @@ mod aarch64 {
                     if_true,
                     if_false,
                 } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xEB0A_013F);
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     let pos_true = out.len();
                     emit_u32(&mut out, 0);
                     fixups.push(Fixup::BCond {
@@ -216,9 +412,7 @@ mod aarch64 {
                     if_true,
                     if_false,
                 } => {
-                    ldr_sp(&mut out, 9, vreg_sp_offset(lhs));
-                    ldr_sp(&mut out, 10, vreg_sp_offset(rhs));
-                    emit_u32(&mut out, 0xEB0A_013F);
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     let pos_true = out.len();
                     emit_u32(&mut out, 0);
                     fixups.push(Fixup::BCond {
@@ -240,14 +434,20 @@ mod aarch64 {
                     arg1,
                 } => {
                     ldr_sp(&mut out, 0, 0); // ctx
-                    ldr_sp(&mut out, 1, vreg_sp_offset(arg0));
-                    ldr_sp(&mut out, 2, vreg_sp_offset(arg1));
+                    match loc(arg0) {
+                        VRegLoc::Reg(r) => mov_reg(&mut out, 1, r),
+                        VRegLoc::StackOffset(off) => ldr_sp(&mut out, 1, off),
+                    }
+                    match loc(arg1) {
+                        VRegLoc::Reg(r) => mov_reg(&mut out, 2, r),
+                        VRegLoc::StackOffset(off) => ldr_sp(&mut out, 2, off),
+                    }
                     ldr_base(&mut out, 9, 0, 8); // x9 = ctx->rt_helpers
                     mov_imm64(&mut out, 10, (helper_idx as u64) * 8);
                     emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
                     ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
-                    str_sp(&mut out, 0, vreg_sp_offset(dst));
+                    store_loc(&mut out, 0, loc(dst));
                 }
                 Inst::CallSlot {
                     dst,
@@ -256,18 +456,27 @@ mod aarch64 {
                     arg1,
                 } => {
                     ldr_sp(&mut out, 0, 0); // ctx
-                    ldr_sp(&mut out, 1, vreg_sp_offset(arg0));
-                    ldr_sp(&mut out, 2, vreg_sp_offset(arg1));
+                    match loc(arg0) {
+                        VRegLoc::Reg(r) => mov_reg(&mut out, 1, r),
+                        VRegLoc::StackOffset(off) => ldr_sp(&mut out, 1, off),
+                    }
+                    match loc(arg1) {
+                        VRegLoc::Reg(r) => mov_reg(&mut out, 2, r),
+                        VRegLoc::StackOffset(off) => ldr_sp(&mut out, 2, off),
+                    }
                     ldr_base(&mut out, 9, 0, 0); // x9 = ctx->dispatch_base
                     mov_imm64(&mut out, 10, (slot_id as u64) * 8);
                     emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
                     ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
-                    str_sp(&mut out, 0, vreg_sp_offset(dst));
+                    store_loc(&mut out, 0, loc(dst));
                 }
                 Inst::Ret { src } => {
-                    ldr_sp(&mut out, 0, vreg_sp_offset(src));
-                    emit_epilogue(&mut out, frame_bytes);
+                    match loc(src) {
+                        VRegLoc::Reg(r) => mov_reg(&mut out, 0, r),
+                        VRegLoc::StackOffset(off) => ldr_sp(&mut out, 0, off),
+                    }
+                    emit_epilogue(&mut out, frame_bytes, &plan.saved_regs);
                 }
             }
         }
@@ -279,7 +488,7 @@ mod aarch64 {
             ldr_sp(&mut out, 2, 16); // orig_b
             ldr_base(&mut out, 11, 0, 32); // ctx->deopt_trampoline (offset 0x20)
             emit_u32(&mut out, 0xD63F_0160); // blr x11
-            emit_epilogue(&mut out, frame_bytes);
+            emit_epilogue(&mut out, frame_bytes, &plan.saved_regs);
         }
 
         for f in fixups {
@@ -324,41 +533,96 @@ mod x86_64 {
         JneDeopt { pos: usize },
     }
 
-    fn load_rax(out: &mut Vec<u8>, disp: usize) {
-        out.extend_from_slice(&[0x48, 0x8B, 0x84, 0x24]);
+    fn rex(r: u8, x: u8, b: u8) -> u8 {
+        0x48 | (if r >= 8 { 4 } else { 0 })
+            | (if x >= 8 { 2 } else { 0 })
+            | (if b >= 8 { 1 } else { 0 })
+    }
+
+    fn modrm_reg(r: u8, b: u8) -> u8 {
+        0xC0 | ((r & 7) << 3) | (b & 7)
+    }
+
+    fn mov_reg(out: &mut Vec<u8>, dst: u8, src: u8) {
+        if dst != src {
+            out.extend_from_slice(&[rex(src, 0, dst), 0x89, modrm_reg(src, dst)]);
+        }
+    }
+
+    fn load_sp(out: &mut Vec<u8>, dst_reg: u8, disp: usize) {
+        out.extend_from_slice(&[rex(dst_reg, 0, 0), 0x8B, 0x84 | ((dst_reg & 7) << 3), 0x24]);
         out.extend_from_slice(&(disp as u32).to_le_bytes());
     }
 
-    fn load_rcx(out: &mut Vec<u8>, disp: usize) {
-        out.extend_from_slice(&[0x48, 0x8B, 0x8C, 0x24]);
+    fn store_sp(out: &mut Vec<u8>, src_reg: u8, disp: usize) {
+        out.extend_from_slice(&[rex(src_reg, 0, 0), 0x89, 0x84 | ((src_reg & 7) << 3), 0x24]);
         out.extend_from_slice(&(disp as u32).to_le_bytes());
     }
 
-    fn store_rax(out: &mut Vec<u8>, disp: usize) {
-        out.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
-        out.extend_from_slice(&(disp as u32).to_le_bytes());
-    }
-
-    fn movabs_rax(out: &mut Vec<u8>, imm: u64) {
-        out.extend_from_slice(&[0x48, 0xB8]);
+    fn movabs_reg(out: &mut Vec<u8>, reg: u8, imm: u64) {
+        out.extend_from_slice(&[rex(0, 0, reg), 0xB8 + (reg & 7)]);
         out.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn movabs_rcx(out: &mut Vec<u8>, imm: u64) {
-        out.extend_from_slice(&[0x48, 0xB9]);
-        out.extend_from_slice(&imm.to_le_bytes());
+    fn load_to_reg(out: &mut Vec<u8>, loc: VRegLoc, scratch: u8) -> u8 {
+        match loc {
+            VRegLoc::Reg(r) => r,
+            VRegLoc::StackOffset(off) => {
+                load_sp(out, scratch, off);
+                scratch
+            }
+        }
     }
 
-    fn emit_epilogue(out: &mut Vec<u8>, frame_bytes: usize) {
+    fn move_loc_to_reg(out: &mut Vec<u8>, loc: VRegLoc, dst_reg: u8) {
+        match loc {
+            VRegLoc::Reg(r) => mov_reg(out, dst_reg, r),
+            VRegLoc::StackOffset(off) => load_sp(out, dst_reg, off),
+        }
+    }
+
+    fn store_reg_to_loc(out: &mut Vec<u8>, src_reg: u8, dst: VRegLoc) {
+        match dst {
+            VRegLoc::Reg(r) => mov_reg(out, r, src_reg),
+            VRegLoc::StackOffset(off) => store_sp(out, src_reg, off),
+        }
+    }
+
+    fn emit_alu_op(out: &mut Vec<u8>, opc: u8, dst: VRegLoc, lhs: VRegLoc, rhs: VRegLoc) {
+        move_loc_to_reg(out, lhs, 0); // rax = lhs
+        let rh = load_to_reg(out, rhs, 1); // rh != rax (0)
+        out.extend_from_slice(&[rex(rh, 0, 0), opc, modrm_reg(rh, 0)]);
+        store_reg_to_loc(out, 0, dst);
+    }
+
+    fn emit_mul(out: &mut Vec<u8>, dst: VRegLoc, lhs: VRegLoc, rhs: VRegLoc) {
+        move_loc_to_reg(out, lhs, 0); // rax = lhs
+        let rh = load_to_reg(out, rhs, 1);
+        out.extend_from_slice(&[rex(0, 0, rh), 0x0F, 0xAF, modrm_reg(0, rh)]);
+        store_reg_to_loc(out, 0, dst);
+    }
+
+    fn emit_cmp(out: &mut Vec<u8>, lhs: VRegLoc, rhs: VRegLoc) {
+        let lh = load_to_reg(out, lhs, 0);
+        let rh = load_to_reg(out, rhs, 1);
+        out.extend_from_slice(&[rex(rh, 0, lh), 0x39, modrm_reg(rh, lh)]);
+    }
+
+    fn emit_epilogue(out: &mut Vec<u8>, frame_bytes: usize, saved_regs: &[u8]) {
+        for (i, &reg) in saved_regs.iter().enumerate() {
+            load_sp(out, reg, (3 + i) * 8);
+        }
         out.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, imm32
         out.extend_from_slice(&(frame_bytes as u32).to_le_bytes());
         out.push(0x5D); // pop rbp
         out.push(0xC3); // ret
     }
 
-    pub fn compile(func: &IrFunction) -> Vec<u8> {
-        let frame_bytes = func.frame_bytes();
-        let mut out = Vec::with_capacity(func.insts.len() * 24);
+    pub fn compile(func: &IrFunction, phys_pool: &[u8]) -> Vec<u8> {
+        let plan = allocate_registers(func, phys_pool);
+        let frame_bytes = plan.frame_bytes;
+        let loc = |v: VReg| plan.locs[v.0 as usize];
+        let mut out = Vec::with_capacity(func.insts.len() * 20);
         let mut labels = vec![0usize; func.num_labels as usize];
         let mut fixups = Vec::new();
         let mut has_guards = false;
@@ -369,64 +633,80 @@ mod x86_64 {
         out.extend_from_slice(&[0x48, 0x89, 0xBC, 0x24, 0, 0, 0, 0]); // rdi -> [rsp+0]
         out.extend_from_slice(&[0x48, 0x89, 0xB4, 0x24, 8, 0, 0, 0]); // rsi -> [rsp+8]
         out.extend_from_slice(&[0x48, 0x89, 0x94, 0x24, 16, 0, 0, 0]); // rdx -> [rsp+16]
+        for (i, &reg) in plan.saved_regs.iter().enumerate() {
+            store_sp(&mut out, reg, (3 + i) * 8);
+        }
 
         for inst in &func.insts {
             match *inst {
                 Inst::Param { dst, index } => {
-                    load_rax(&mut out, if index == 0 { 8 } else { 16 });
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    let src_off = if index == 0 { 8 } else { 16 };
+                    match loc(dst) {
+                        VRegLoc::Reg(r) => load_sp(&mut out, r, src_off),
+                        VRegLoc::StackOffset(off) => {
+                            load_sp(&mut out, 0, src_off);
+                            store_sp(&mut out, 0, off);
+                        }
+                    }
                 }
-                Inst::ConstI64 { dst, imm } => {
-                    movabs_rax(&mut out, imm as u64);
-                    store_rax(&mut out, vreg_sp_offset(dst));
-                }
-                Inst::Mov { dst, src } => {
-                    load_rax(&mut out, vreg_sp_offset(src));
-                    store_rax(&mut out, vreg_sp_offset(dst));
-                }
+                Inst::ConstI64 { dst, imm } => match loc(dst) {
+                    VRegLoc::Reg(r) => movabs_reg(&mut out, r, imm as u64),
+                    VRegLoc::StackOffset(off) => {
+                        movabs_reg(&mut out, 0, imm as u64);
+                        store_sp(&mut out, 0, off);
+                    }
+                },
+                Inst::Mov { dst, src } => match (loc(dst), loc(src)) {
+                    (VRegLoc::Reg(d), VRegLoc::Reg(s)) => mov_reg(&mut out, d, s),
+                    (VRegLoc::Reg(d), VRegLoc::StackOffset(off)) => load_sp(&mut out, d, off),
+                    (VRegLoc::StackOffset(off), VRegLoc::Reg(s)) => store_sp(&mut out, s, off),
+                    (VRegLoc::StackOffset(doff), VRegLoc::StackOffset(soff)) => {
+                        load_sp(&mut out, 0, soff);
+                        store_sp(&mut out, 0, doff);
+                    }
+                },
                 Inst::Add { dst, lhs, rhs } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    emit_alu_op(&mut out, 0x01, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::Sub { dst, lhs, rhs } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x29, 0xC8]); // sub rax, rcx
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    emit_alu_op(&mut out, 0x29, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::Mul { dst, lhs, rhs } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    emit_mul(&mut out, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::BitAnd { dst, lhs, rhs } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x21, 0xC8]); // and rax, rcx
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    emit_alu_op(&mut out, 0x21, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::BitOr { dst, lhs, rhs } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x09, 0xC8]); // or rax, rcx
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    emit_alu_op(&mut out, 0x09, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::ShlImm { dst, src, shift } => {
-                    load_rax(&mut out, vreg_sp_offset(src));
-                    if shift > 0 {
-                        out.extend_from_slice(&[0x48, 0xC1, 0xE0, shift]);
+                    if let (VRegLoc::Reg(d), VRegLoc::Reg(s)) = (loc(dst), loc(src)) {
+                        mov_reg(&mut out, d, s);
+                        if shift > 0 {
+                            out.extend_from_slice(&[rex(0, 0, d), 0xC1, 0xE0 | (d & 7), shift]);
+                        }
+                    } else {
+                        move_loc_to_reg(&mut out, loc(src), 0);
+                        if shift > 0 {
+                            out.extend_from_slice(&[0x48, 0xC1, 0xE0, shift]);
+                        }
+                        store_reg_to_loc(&mut out, 0, loc(dst));
                     }
-                    store_rax(&mut out, vreg_sp_offset(dst));
                 }
                 Inst::SarImm { dst, src, shift } => {
-                    load_rax(&mut out, vreg_sp_offset(src));
-                    if shift > 0 {
-                        out.extend_from_slice(&[0x48, 0xC1, 0xF8, shift]);
+                    if let (VRegLoc::Reg(d), VRegLoc::Reg(s)) = (loc(dst), loc(src)) {
+                        mov_reg(&mut out, d, s);
+                        if shift > 0 {
+                            out.extend_from_slice(&[rex(0, 0, d), 0xC1, 0xF8 | (d & 7), shift]);
+                        }
+                    } else {
+                        move_loc_to_reg(&mut out, loc(src), 0);
+                        if shift > 0 {
+                            out.extend_from_slice(&[0x48, 0xC1, 0xF8, shift]);
+                        }
+                        store_reg_to_loc(&mut out, 0, loc(dst));
                     }
-                    store_rax(&mut out, vreg_sp_offset(dst));
                 }
                 Inst::GuardTagEq {
                     src,
@@ -434,10 +714,10 @@ mod x86_64 {
                     expected,
                 } => {
                     has_guards = true;
-                    load_rax(&mut out, vreg_sp_offset(src));
-                    movabs_rcx(&mut out, mask);
+                    move_loc_to_reg(&mut out, loc(src), 0);
+                    movabs_reg(&mut out, 1, mask);
                     out.extend_from_slice(&[0x48, 0x21, 0xC8]); // and rax, rcx
-                    movabs_rcx(&mut out, expected);
+                    movabs_reg(&mut out, 1, expected);
                     out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
                     out.extend_from_slice(&[0x0F, 0x85]); // jne rel32
                     let pos = out.len();
@@ -446,9 +726,7 @@ mod x86_64 {
                 }
                 Inst::GuardEq { lhs, rhs } => {
                     has_guards = true;
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     out.extend_from_slice(&[0x0F, 0x85]); // jne rel32
                     let pos = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -456,9 +734,7 @@ mod x86_64 {
                 }
                 Inst::GuardNotEq { lhs, rhs } => {
                     has_guards = true;
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     out.extend_from_slice(&[0x0F, 0x84]); // je rel32
                     let pos = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -479,9 +755,7 @@ mod x86_64 {
                     if_true,
                     if_false,
                 } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     out.extend_from_slice(&[0x0F, 0x8C]); // jl rel32
                     let pos_true = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -503,9 +777,7 @@ mod x86_64 {
                     if_true,
                     if_false,
                 } => {
-                    load_rax(&mut out, vreg_sp_offset(lhs));
-                    load_rcx(&mut out, vreg_sp_offset(rhs));
-                    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                    emit_cmp(&mut out, loc(lhs), loc(rhs));
                     out.extend_from_slice(&[0x0F, 0x84]); // je rel32
                     let pos_true = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -531,12 +803,10 @@ mod x86_64 {
                     out.extend_from_slice(&[0x48, 0x8B, 0x47, 0x08]); // rax = ctx->rt_helpers
                     out.extend_from_slice(&[0x4C, 0x8B, 0x98]); // mov r11, [rax + disp32]
                     out.extend_from_slice(&((helper_idx as u32) * 8).to_le_bytes());
-                    out.extend_from_slice(&[0x48, 0x8B, 0xB4, 0x24]); // rsi = arg0
-                    out.extend_from_slice(&(vreg_sp_offset(arg0) as u32).to_le_bytes());
-                    out.extend_from_slice(&[0x48, 0x8B, 0x94, 0x24]); // rdx = arg1
-                    out.extend_from_slice(&(vreg_sp_offset(arg1) as u32).to_le_bytes());
+                    move_loc_to_reg(&mut out, loc(arg0), 6); // rsi = arg0
+                    move_loc_to_reg(&mut out, loc(arg1), 2); // rdx = arg1
                     out.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call *r11
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    store_reg_to_loc(&mut out, 0, loc(dst));
                 }
                 Inst::CallSlot {
                     dst,
@@ -548,16 +818,14 @@ mod x86_64 {
                     out.extend_from_slice(&[0x48, 0x8B, 0x07]); // rax = ctx->dispatch_base
                     out.extend_from_slice(&[0x4C, 0x8B, 0x98]); // mov r11, [rax + disp32]
                     out.extend_from_slice(&(slot_id * 8).to_le_bytes());
-                    out.extend_from_slice(&[0x48, 0x8B, 0xB4, 0x24]); // rsi = arg0
-                    out.extend_from_slice(&(vreg_sp_offset(arg0) as u32).to_le_bytes());
-                    out.extend_from_slice(&[0x48, 0x8B, 0x94, 0x24]); // rdx = arg1
-                    out.extend_from_slice(&(vreg_sp_offset(arg1) as u32).to_le_bytes());
+                    move_loc_to_reg(&mut out, loc(arg0), 6); // rsi = arg0
+                    move_loc_to_reg(&mut out, loc(arg1), 2); // rdx = arg1
                     out.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call *r11
-                    store_rax(&mut out, vreg_sp_offset(dst));
+                    store_reg_to_loc(&mut out, 0, loc(dst));
                 }
                 Inst::Ret { src } => {
-                    load_rax(&mut out, vreg_sp_offset(src));
-                    emit_epilogue(&mut out, frame_bytes);
+                    move_loc_to_reg(&mut out, loc(src), 0); // rax = src
+                    emit_epilogue(&mut out, frame_bytes, &plan.saved_regs);
                 }
             }
         }
@@ -569,7 +837,7 @@ mod x86_64 {
             out.extend_from_slice(&[0x48, 0x8B, 0x94, 0x24, 16, 0, 0, 0]); // rdx = orig_b
             out.extend_from_slice(&[0x4C, 0x8B, 0x5F, 0x20]); // mov r11, [rdi + 0x20]
             out.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call *r11
-            emit_epilogue(&mut out, frame_bytes);
+            emit_epilogue(&mut out, frame_bytes, &plan.saved_regs);
         }
 
         for f in fixups {
@@ -589,12 +857,17 @@ mod x86_64 {
 
 pub fn compile_aarch64(func: &IrFunction) -> Result<Vec<u8>, IrError> {
     func.validate()?;
-    Ok(aarch64::compile(func))
+    Ok(aarch64::compile(func, AARCH64_CALLEE_SAVED))
+}
+
+pub fn compile_aarch64_spilled(func: &IrFunction) -> Result<Vec<u8>, IrError> {
+    func.validate()?;
+    Ok(aarch64::compile(func, &[]))
 }
 
 pub fn compile_x86_64(func: &IrFunction) -> Result<Vec<u8>, IrError> {
     func.validate()?;
-    Ok(x86_64::compile(func))
+    Ok(x86_64::compile(func, X86_64_CALLEE_SAVED))
 }
 
 pub fn compile_host(func: &IrFunction) -> Result<Vec<u8>, IrError> {

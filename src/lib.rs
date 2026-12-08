@@ -12,7 +12,7 @@ mod sys;
 pub mod yarv;
 
 pub use dispatch::{SlotFn, VmContext};
-pub use engine::{CodeKvEngine, PaintOutcome};
+pub use engine::{CodeKvEngine, CompactionStats, PaintOutcome};
 pub use hash::{SlotId, SlotKey};
 pub use ir::{Inst, IrBuilder, IrError, IrFunction, LabelId, VReg};
 pub use opt::OptResult;
