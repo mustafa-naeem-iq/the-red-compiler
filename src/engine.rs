@@ -3,8 +3,10 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use crate::arena::ExecArena;
-use crate::dispatch::{DispatchTable, SlotFn, VmContext};
+use crate::codegen;
+use crate::dispatch::{default_interpreter_trampoline, DispatchTable, SlotFn, VmContext};
 use crate::hash::{SlotId, SlotKey};
+use crate::ir::IrFunction;
 use crate::slab::{CoatQuality, RawSlabFile, SlabRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +138,19 @@ impl CodeKvEngine {
         Ok(PaintOutcome::Painted(quality))
     }
 
+    pub fn paint_ir(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        inlined_deps: &[SlotId],
+        func: &IrFunction,
+    ) -> io::Result<PaintOutcome> {
+        let code = codegen::compile_host(func)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
+        self.paint(slot_id, key, quality, inlined_deps, &code)
+    }
+
     /// Invalidates `slot_id` and transitively invalidates all caller slots that inlined it.
     pub fn invalidate(&mut self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
         if (slot_id as usize) >= self.dispatch.len() {
@@ -178,6 +193,7 @@ impl CodeKvEngine {
             rt_helpers: self.rt_helpers.as_ptr(),
             interp_hits: 0,
             fallback_value,
+            deopt_trampoline: default_interpreter_trampoline as *const () as usize,
         };
         let fn_ptr = self.dispatch.get(slot_id);
         let res = unsafe { fn_ptr(&mut ctx as *mut VmContext, a, b) };
