@@ -28,6 +28,10 @@ pub mod os {
     pub const F_SETFL: i32 = 4;
     pub const O_NONBLOCK: i32 = 0x0004;
 
+    pub const RTLD_LAZY: i32 = 1;
+    #[allow(dead_code)]
+    pub const RTLD_LOCAL: i32 = 4;
+
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
     pub struct KEvent {
@@ -87,6 +91,10 @@ pub mod os {
         pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         pub fn close(fd: i32) -> i32;
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn dlopen(filename: *const core::ffi::c_char, flags: i32) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
+        #[allow(dead_code)]
+        pub fn dlclose(handle: *mut c_void) -> i32;
     }
 }
 
@@ -115,6 +123,10 @@ pub mod os {
     pub const F_GETFL: i32 = 3;
     pub const F_SETFL: i32 = 4;
     pub const O_NONBLOCK: i32 = 0x0800;
+
+    pub const RTLD_LAZY: i32 = 1;
+    #[allow(dead_code)]
+    pub const RTLD_LOCAL: i32 = 0;
 
     #[repr(C)]
     #[cfg_attr(target_arch = "x86_64", repr(packed))]
@@ -145,5 +157,9 @@ pub mod os {
         pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         pub fn close(fd: i32) -> i32;
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn dlopen(filename: *const core::ffi::c_char, flags: i32) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
+        #[allow(dead_code)]
+        pub fn dlclose(handle: *mut c_void) -> i32;
     }
 }

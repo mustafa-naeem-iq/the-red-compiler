@@ -215,11 +215,19 @@ pub enum DetachedValue {
     },
 }
 
+fn format_ruby_float(f: f64) -> String {
+    if f.is_finite() && f.fract() == 0.0 {
+        format!("{f:.1}")
+    } else {
+        f.to_string()
+    }
+}
+
 impl DetachedValue {
     pub fn display_string(&self) -> String {
         match self {
             DetachedValue::Imm(raw) => ActorHeap::new().format_value(RedValue(*raw)),
-            DetachedValue::Float(f) => f.to_string(),
+            DetachedValue::Float(f) => format_ruby_float(*f),
             DetachedValue::Str(s) => s.clone(),
             DetachedValue::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
             DetachedValue::Array(items) => {
@@ -541,6 +549,12 @@ impl ActorHeap {
         if depth >= MAX_VALUE_DEPTH {
             return false;
         }
+        if let (Some(ia), Some(HeapObject::Float(fb))) = (a.as_int(), self.get(b)) {
+            return (ia as f64) == *fb;
+        }
+        if let (Some(HeapObject::Float(fa)), Some(ib)) = (self.get(a), b.as_int()) {
+            return *fa == (ib as f64);
+        }
         let (Some(oa), Some(ob)) = (self.get(a), self.get(b)) else {
             return false;
         };
@@ -642,6 +656,73 @@ impl ActorHeap {
         Ok(RedValue::from_int(a.wrapping_add(b)))
     }
 
+    fn as_f64(&self, v: RedValue) -> Result<f64, HeapError> {
+        if let Some(n) = v.as_int() {
+            return Ok(n as f64);
+        }
+        match self.get(v) {
+            Some(HeapObject::Float(f)) => Ok(*f),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn ruby_add(&mut self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+            return Ok(RedValue::from_int(a.wrapping_add(b)));
+        }
+        if matches!(
+            self.get(lhs),
+            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_))
+        ) {
+            return self.str_concat(lhs, rhs);
+        }
+        let fa = self.as_f64(lhs)?;
+        let fb = self.as_f64(rhs)?;
+        self.alloc_float(fa + fb)
+    }
+
+    pub fn ruby_sub(&mut self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+            return Ok(RedValue::from_int(a.wrapping_sub(b)));
+        }
+        let fa = self.as_f64(lhs)?;
+        let fb = self.as_f64(rhs)?;
+        self.alloc_float(fa - fb)
+    }
+
+    pub fn ruby_mul(&mut self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+            return Ok(RedValue::from_int(a.wrapping_mul(b)));
+        }
+        let fa = self.as_f64(lhs)?;
+        let fb = self.as_f64(rhs)?;
+        self.alloc_float(fa * fb)
+    }
+
+    pub fn ruby_div(&mut self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+            if b == 0 {
+                return Err(HeapError::DivideByZero);
+            }
+            return Ok(RedValue::from_int(a.wrapping_div(b)));
+        }
+        let fa = self.as_f64(lhs)?;
+        let fb = self.as_f64(rhs)?;
+        if fb == 0.0 {
+            return Err(HeapError::DivideByZero);
+        }
+        self.alloc_float(fa / fb)
+    }
+
+    pub fn ruby_lt(&self, lhs: RedValue, rhs: RedValue) -> Result<bool, HeapError> {
+        if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+            return Ok(a < b);
+        }
+        let fa = self.as_f64(lhs)?;
+        let fb = self.as_f64(rhs)?;
+        Ok(fa < fb)
+    }
+
     pub fn str_raw_bytes(&self, v: RedValue) -> Result<&[u8], HeapError> {
         match self.get(v).ok_or(HeapError::InvalidHandle)? {
             HeapObject::Str(s) => Ok(s.as_bytes()),
@@ -737,7 +818,7 @@ impl ActorHeap {
         match obj {
             HeapObject::Str(s) => s.clone(),
             HeapObject::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
-            HeapObject::Float(f) => f.to_string(),
+            HeapObject::Float(f) => format_ruby_float(*f),
             HeapObject::Array(items) => {
                 let parts: Vec<String> = items
                     .iter()

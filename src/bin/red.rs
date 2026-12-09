@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use red_compiler::{
-    load_ruby_program, run_ruby_main, ActorId, ActorSystem, CoatQuality, DetachedValue, RED_NIL,
+    load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality, DetachedValue, RED_NIL,
 };
 
 fn print_usage() {
@@ -130,16 +130,12 @@ fn main() {
 
     match cmd {
         Cmd::Build { file, slab } => {
-            let source = fs::read_to_string(&file).unwrap_or_else(|e| {
-                eprintln!("error reading {}: {e}", file.display());
-                process::exit(1);
-            });
             let sys = ActorSystem::open(&slab, 512, 4 * 1024 * 1024, 1, 2000).unwrap_or_else(|e| {
                 eprintln!("error opening {}: {e}", slab.display());
                 process::exit(1);
             });
             let t0 = Instant::now();
-            let prog = load_ruby_program(&sys, &source, CoatQuality::Sealed).unwrap_or_else(|e| {
+            let prog = load_ruby_file(&sys, &file, CoatQuality::Sealed).unwrap_or_else(|e| {
                 eprintln!("compile error: {e}");
                 process::exit(1);
             });
@@ -162,17 +158,13 @@ fn main() {
             timeout_ms,
             serve,
         } => {
-            let source = fs::read_to_string(&file).unwrap_or_else(|e| {
-                eprintln!("error reading {}: {e}", file.display());
-                process::exit(1);
-            });
             let sys =
                 ActorSystem::open(&slab, 512, 4 * 1024 * 1024, workers, 2000).unwrap_or_else(|e| {
                     eprintln!("error opening {}: {e}", slab.display());
                     process::exit(1);
                 });
             let t0 = Instant::now();
-            let prog = load_ruby_program(&sys, &source, CoatQuality::Sealed).unwrap_or_else(|e| {
+            let prog = load_ruby_file(&sys, &file, CoatQuality::Sealed).unwrap_or_else(|e| {
                 eprintln!("compile error: {e}");
                 process::exit(1);
             });

@@ -13,10 +13,14 @@ use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
 use crate::io_reactor::{AcceptMode, IoMetrics, IoReactor, SocketId};
 use crate::ir::IrFunction;
+use crate::nif::{DirtyJob, NifFn, NifKind, NifRegistry};
 use crate::opt::inject_reductions;
 use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
-use crate::value::{symbol_name, ActorHeap, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE};
+use crate::value::{
+    intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
+    RED_FALSE, RED_NIL, RED_TRUE,
+};
 use crate::yarv::{compile_yarv_with_runtime, parse_yarv_text};
 use crate::zend::{compile_zend_with_runtime, parse_zend_text};
 
@@ -66,6 +70,20 @@ pub const ACTOR_HELPER_INDEX_GET: u16 = 42;
 pub const ACTOR_HELPER_INDEX_SET: u16 = 43;
 pub const ACTOR_HELPER_INT_DIV: u16 = 44;
 pub const ACTOR_HELPER_INT_MOD: u16 = 45;
+pub const ACTOR_HELPER_NIF_CALL_SYNC: u16 = 46;
+pub const ACTOR_HELPER_NIF_CALL_ASYNC: u16 = 47;
+pub const ACTOR_HELPER_REGISTER: u16 = 48;
+pub const ACTOR_HELPER_WHEREIS: u16 = 49;
+pub const ACTOR_HELPER_SPAWN_SUPERVISED: u16 = 50;
+pub const ACTOR_HELPER_TCP_CONNECT: u16 = 51;
+pub const ACTOR_HELPER_FLOAT_FROM_BITS: u16 = 52;
+pub const ACTOR_HELPER_RUBY_ADD: u16 = 53;
+pub const ACTOR_HELPER_RUBY_SUB: u16 = 54;
+pub const ACTOR_HELPER_RUBY_MUL: u16 = 55;
+pub const ACTOR_HELPER_RUBY_DIV: u16 = 56;
+pub const ACTOR_HELPER_RUBY_LT: u16 = 57;
+
+const DIRTY_IO_WORKERS: usize = 2;
 
 pub const ACTOR_ABORT_SENTINEL: i64 = i64::MIN + 0x24;
 const MAX_ARG_STACK: usize = 64;
@@ -104,6 +122,22 @@ pub struct SupervisorPolicy {
     pub restarts: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SupervisorGroupId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartStrategy {
+    OneForOne,
+    OneForAll,
+}
+
+struct SupervisorGroup {
+    strategy: RestartStrategy,
+    children: Vec<(ActorId, SlotId, i64)>,
+    max_restarts: u32,
+    restarts: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActorMetrics {
     pub spawned: u64,
@@ -112,6 +146,8 @@ pub struct ActorMetrics {
     pub preemptions: u64,
     pub crashes: u64,
     pub supervisor_restarts: u64,
+    pub nif_sync_calls: u64,
+    pub nif_async_calls: u64,
 }
 
 struct Actor {
@@ -125,6 +161,7 @@ struct Actor {
     used_reductions: u64,
     monitors: Vec<ActorId>,
     supervisor: Option<SupervisorPolicy>,
+    sup_group: Option<SupervisorGroupId>,
 }
 
 struct AtomicActorMetrics {
@@ -134,6 +171,8 @@ struct AtomicActorMetrics {
     preemptions: AtomicU64,
     crashes: AtomicU64,
     supervisor_restarts: AtomicU64,
+    nif_sync_calls: AtomicU64,
+    nif_async_calls: AtomicU64,
 }
 
 impl AtomicActorMetrics {
@@ -145,6 +184,8 @@ impl AtomicActorMetrics {
             preemptions: AtomicU64::new(0),
             crashes: AtomicU64::new(0),
             supervisor_restarts: AtomicU64::new(0),
+            nif_sync_calls: AtomicU64::new(0),
+            nif_async_calls: AtomicU64::new(0),
         }
     }
 
@@ -156,6 +197,8 @@ impl AtomicActorMetrics {
             preemptions: self.preemptions.load(Ordering::Relaxed),
             crashes: self.crashes.load(Ordering::Relaxed),
             supervisor_restarts: self.supervisor_restarts.load(Ordering::Relaxed),
+            nif_sync_calls: self.nif_sync_calls.load(Ordering::Relaxed),
+            nif_async_calls: self.nif_async_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -678,6 +721,195 @@ unsafe extern "C" fn helper_int_mod(ctx: *mut VmContext, a_raw: i64, b_raw: i64)
     RedValue::from_int(a.wrapping_rem(b)).0
 }
 
+fn extract_nif_name(e: &ActorExecCtx, val: i64) -> Option<String> {
+    let rv = RedValue(val);
+    if let Some(sym_id) = rv.as_symbol() {
+        return symbol_name(sym_id);
+    }
+    e.heap.str_bytes(rv).ok().map(|s| s.to_string())
+}
+
+fn detach_nif_args(e: &ActorExecCtx, args_val: i64) -> Result<Vec<DetachedValue>, ()> {
+    let rv = RedValue(args_val);
+    if rv.is_nil() {
+        return Ok(Vec::new());
+    }
+    if let Some(HeapObject::Array(items)) = e.heap.get(rv) {
+        let mut out = Vec::with_capacity(items.len());
+        for &item in items {
+            out.push(e.heap.detach(item).map_err(|_| ())?);
+        }
+        return Ok(out);
+    }
+    Ok(vec![detach_value_for_send(e, args_val)?])
+}
+
+fn nif_error_map(msg: String) -> DetachedValue {
+    DetachedValue::Map(vec![(
+        DetachedValue::Str("error".to_string()),
+        DetachedValue::Str(msg),
+    )])
+}
+
+unsafe extern "C" fn helper_nif_call_sync(
+    ctx: *mut VmContext,
+    name_val: i64,
+    args_val: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(name) = extract_nif_name(e, name_val) else {
+        return fail_actor(ctx, e, -13);
+    };
+    let Ok(args) = detach_nif_args(e, args_val) else {
+        return fail_actor(ctx, e, -3);
+    };
+    let detached = match e.system.nif_call_sync(&name, &args) {
+        Ok(d) => d,
+        Err(msg) => nif_error_map(msg),
+    };
+    e.heap
+        .attach(detached)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -3))
+}
+
+unsafe extern "C" fn helper_nif_call_async(
+    ctx: *mut VmContext,
+    name_val: i64,
+    args_val: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(tag_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(name) = extract_nif_name(e, name_val) else {
+        return RED_FALSE;
+    };
+    let Ok(args) = detach_nif_args(e, args_val) else {
+        return fail_actor(ctx, e, -3);
+    };
+    let reply_tag = if RedValue(tag_raw).is_nil() {
+        None
+    } else {
+        let Ok(d) = detach_value_for_send(e, tag_raw) else {
+            return fail_actor(ctx, e, -3);
+        };
+        Some(d)
+    };
+    RedValue::from_bool(e.system.nif_call_async(&name, args, e.pid, reply_tag)).0
+}
+
+unsafe extern "C" fn helper_register(ctx: *mut VmContext, sym_val: i64, pid_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let sym_id = if let Some(id) = RedValue(sym_val).as_symbol() {
+        id
+    } else if let Ok(s) = e.heap.str_bytes(RedValue(sym_val)) {
+        intern_symbol(s)
+    } else {
+        return RED_FALSE;
+    };
+    let Some(pid) = decode_actor_id(pid_raw) else {
+        return RED_FALSE;
+    };
+    RedValue::from_bool(e.system.register_name(sym_id, pid)).0
+}
+
+unsafe extern "C" fn helper_whereis(ctx: *mut VmContext, sym_val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let sym_id = if let Some(id) = RedValue(sym_val).as_symbol() {
+        id
+    } else if let Ok(s) = e.heap.str_bytes(RedValue(sym_val)) {
+        intern_symbol(s)
+    } else {
+        return RED_NIL;
+    };
+    match e.system.whereis(sym_id) {
+        Some(pid) => RedValue::from_pid(pid.0).0,
+        None => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_spawn_supervised(
+    ctx: *mut VmContext,
+    slot_id: i64,
+    init_state: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(max_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(max_r) = RedValue(max_raw).as_int() else {
+        return 0;
+    };
+    if slot_id < 0 || slot_id > u32::MAX as i64 || max_r < 0 {
+        return 0;
+    }
+    e.system
+        .spawn_supervised(slot_id as SlotId, init_state, max_r as u32)
+        .0 as i64
+}
+
+unsafe extern "C" fn helper_tcp_connect(ctx: *mut VmContext, addr_val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(addr) = e.heap.str_bytes(RedValue(addr_val)) else {
+        return RedValue::from_int(-1).0;
+    };
+    match e.system.tcp_connect(addr, e.pid) {
+        Ok(sid) => RedValue::from_int(sid.0 as i64).0,
+        Err(_) => RedValue::from_int(-1).0,
+    }
+}
+
+unsafe extern "C" fn helper_float_from_bits(ctx: *mut VmContext, bits: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let f = f64::from_bits(bits as u64);
+    e.heap
+        .alloc_float(f)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_ruby_add(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .ruby_add(RedValue(a), RedValue(b))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_ruby_sub(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .ruby_sub(RedValue(a), RedValue(b))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_ruby_mul(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .ruby_mul(RedValue(a), RedValue(b))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_ruby_div(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    match e.heap.ruby_div(RedValue(a), RedValue(b)) {
+        Ok(rv) => rv.0,
+        Err(HeapError::DivideByZero) => fail_actor(ctx, e, -11),
+        Err(_) => fail_actor(ctx, e, -12),
+    }
+}
+
+unsafe extern "C" fn helper_ruby_lt(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .ruby_lt(RedValue(a), RedValue(b))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -734,6 +966,12 @@ pub(crate) struct ActorSystemInner {
     shutdown: AtomicBool,
     metrics: AtomicActorMetrics,
     reactor: Arc<IoReactor>,
+    nifs: NifRegistry,
+    dirty_queue: Mutex<VecDeque<DirtyJob>>,
+    dirty_cv: Condvar,
+    registry: Mutex<HashMap<u32, ActorId>>,
+    next_sup_group: AtomicU64,
+    sup_groups: Mutex<HashMap<SupervisorGroupId, SupervisorGroup>>,
     capture_output: AtomicBool,
     captured_output: Mutex<Vec<String>>,
 }
@@ -742,6 +980,7 @@ pub(crate) struct ActorSystemInner {
 pub struct ActorSystem {
     inner: Arc<ActorSystemInner>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    dirty_workers: Mutex<Vec<JoinHandle<()>>>,
     reactor_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -755,7 +994,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 46] = [
+        let helpers: [SlotFn; 58] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -802,6 +1041,18 @@ impl ActorSystem {
             helper_index_set,
             helper_int_div,
             helper_int_mod,
+            helper_nif_call_sync,
+            helper_nif_call_async,
+            helper_register,
+            helper_whereis,
+            helper_spawn_supervised,
+            helper_tcp_connect,
+            helper_float_from_bits,
+            helper_ruby_add,
+            helper_ruby_sub,
+            helper_ruby_mul,
+            helper_ruby_div,
+            helper_ruby_lt,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -827,6 +1078,12 @@ impl ActorSystem {
             shutdown: AtomicBool::new(false),
             metrics: AtomicActorMetrics::new(),
             reactor,
+            nifs: NifRegistry::new_with_builtins(),
+            dirty_queue: Mutex::new(VecDeque::new()),
+            dirty_cv: Condvar::new(),
+            registry: Mutex::new(HashMap::new()),
+            next_sup_group: AtomicU64::new(1),
+            sup_groups: Mutex::new(HashMap::new()),
             capture_output: AtomicBool::new(false),
             captured_output: Mutex::new(Vec::new()),
         });
@@ -835,6 +1092,12 @@ impl ActorSystem {
         for _ in 0..worker_count {
             let inner_cloned = Arc::clone(&inner);
             handles.push(thread::spawn(move || inner_cloned.worker_loop()));
+        }
+
+        let mut dirty_handles = Vec::with_capacity(DIRTY_IO_WORKERS);
+        for _ in 0..DIRTY_IO_WORKERS {
+            let inner_dirty = Arc::clone(&inner);
+            dirty_handles.push(thread::spawn(move || inner_dirty.dirty_worker_loop()));
         }
 
         let inner_reactor = Arc::clone(&inner);
@@ -846,6 +1109,7 @@ impl ActorSystem {
         Ok(Arc::new(Self {
             inner,
             workers: Mutex::new(handles),
+            dirty_workers: Mutex::new(dirty_handles),
             reactor_thread: Mutex::new(Some(reactor_thread)),
         }))
     }
@@ -1013,6 +1277,54 @@ impl ActorSystem {
     pub fn take_captured_output(&self) -> Vec<String> {
         std::mem::take(&mut *self.inner.captured_output.lock().unwrap())
     }
+
+    pub fn register_nif(&self, name: &str, kind: NifKind, func: NifFn) {
+        self.inner.nifs.register(name, kind, func);
+    }
+
+    pub fn nif_call_sync(
+        &self,
+        name: &str,
+        args: &[DetachedValue],
+    ) -> Result<DetachedValue, String> {
+        self.inner.nif_call_sync(name, args)
+    }
+
+    pub fn nif_call_async(
+        &self,
+        name: &str,
+        args: Vec<DetachedValue>,
+        reply_to: ActorId,
+        reply_tag: Option<DetachedValue>,
+    ) -> bool {
+        self.inner.nif_call_async(name, args, reply_to, reply_tag)
+    }
+
+    pub fn register_name(&self, sym_id: u32, pid: ActorId) -> bool {
+        self.inner.register_name(sym_id, pid)
+    }
+
+    pub fn whereis(&self, sym_id: u32) -> Option<ActorId> {
+        self.inner.whereis(sym_id)
+    }
+
+    pub fn unregister_name(&self, sym_id: u32) -> bool {
+        self.inner.unregister_name(sym_id)
+    }
+
+    pub fn spawn_supervisor_group(
+        &self,
+        strategy: RestartStrategy,
+        specs: &[(SlotId, i64)],
+        max_restarts: u32,
+    ) -> (SupervisorGroupId, Vec<ActorId>) {
+        self.inner
+            .spawn_supervisor_group(strategy, specs, max_restarts)
+    }
+
+    pub fn tcp_connect(&self, addr: &str, owner_pid: ActorId) -> io::Result<SocketId> {
+        self.inner.tcp_connect(addr, owner_pid)
+    }
 }
 
 impl Drop for ActorSystem {
@@ -1021,6 +1333,14 @@ impl Drop for ActorSystem {
         self.inner.reactor.wake();
         if let Some(handle) = self.reactor_thread.lock().unwrap().take() {
             let _ = handle.join();
+        }
+        {
+            let _dq = self.inner.dirty_queue.lock().unwrap();
+            self.inner.dirty_cv.notify_all();
+        }
+        let dirty_handles = std::mem::take(&mut *self.dirty_workers.lock().unwrap());
+        for h in dirty_handles {
+            let _ = h.join();
         }
         {
             let _q = self.inner.run_queue.lock().unwrap();
@@ -1089,6 +1409,136 @@ impl ActorSystemInner {
     pub(crate) fn io_metrics(&self) -> IoMetrics {
         self.reactor.metrics()
     }
+
+    pub(crate) fn tcp_connect(&self, addr: &str, owner_pid: ActorId) -> io::Result<SocketId> {
+        self.reactor.tcp_connect(addr, owner_pid)
+    }
+
+    pub(crate) fn nif_call_sync(
+        &self,
+        name: &str,
+        args: &[DetachedValue],
+    ) -> Result<DetachedValue, String> {
+        self.metrics.nif_sync_calls.fetch_add(1, Ordering::Relaxed);
+        self.nifs.call_sync(name, args)
+    }
+
+    pub(crate) fn nif_call_async(
+        &self,
+        name: &str,
+        args: Vec<DetachedValue>,
+        reply_to: ActorId,
+        reply_tag: Option<DetachedValue>,
+    ) -> bool {
+        let Some((kind, _)) = self.nifs.lookup(name) else {
+            return false;
+        };
+        if kind == NifKind::Fast {
+            let out = match self.nifs.call_sync(name, &args) {
+                Ok(d) => d,
+                Err(msg) => nif_error_map(msg),
+            };
+            self.metrics.nif_async_calls.fetch_add(1, Ordering::Relaxed);
+            let payload = match reply_tag {
+                Some(tag) => DetachedValue::Array(vec![tag, out]),
+                None => out,
+            };
+            return self.send_detached(ActorId(0), reply_to, payload);
+        }
+        self.metrics.nif_async_calls.fetch_add(1, Ordering::Relaxed);
+        self.pending_turns.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut dq = self.dirty_queue.lock().unwrap();
+            dq.push_back(DirtyJob {
+                nif_name: name.to_string(),
+                args,
+                reply_to,
+                reply_tag,
+            });
+            self.dirty_cv.notify_one();
+        }
+        true
+    }
+
+    pub(crate) fn register_name(&self, sym_id: u32, pid: ActorId) -> bool {
+        let alive = {
+            let map = self.actors.lock().unwrap();
+            let Some(arc) = map.get(&pid) else {
+                return false;
+            };
+            let st = arc.lock().unwrap().status;
+            !matches!(st, ActorStatus::Dead(_))
+        };
+        if !alive {
+            return false;
+        }
+        self.registry.lock().unwrap().insert(sym_id, pid);
+        true
+    }
+
+    pub(crate) fn whereis(&self, sym_id: u32) -> Option<ActorId> {
+        let pid = *self.registry.lock().unwrap().get(&sym_id)?;
+        let alive = self
+            .actor_status(pid)
+            .is_some_and(|st| !matches!(st, ActorStatus::Dead(_)));
+        if alive {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn unregister_name(&self, sym_id: u32) -> bool {
+        self.registry.lock().unwrap().remove(&sym_id).is_some()
+    }
+
+    fn unregister_pid(&self, pid: ActorId) {
+        self.registry.lock().unwrap().retain(|_, &mut v| v != pid);
+    }
+
+    pub(crate) fn spawn_supervisor_group(
+        &self,
+        strategy: RestartStrategy,
+        specs: &[(SlotId, i64)],
+        max_restarts: u32,
+    ) -> (SupervisorGroupId, Vec<ActorId>) {
+        let gid = SupervisorGroupId(self.next_sup_group.fetch_add(1, Ordering::Relaxed));
+        let mut children = Vec::with_capacity(specs.len());
+        let mut pids = Vec::with_capacity(specs.len());
+
+        for &(slot_id, init_state) in specs {
+            let pid = match strategy {
+                RestartStrategy::OneForOne => self.spawn_internal(
+                    slot_id,
+                    init_state,
+                    None,
+                    Some(SupervisorPolicy {
+                        restart_slot: slot_id,
+                        init_state,
+                        max_restarts,
+                        restarts: 0,
+                    }),
+                    Some(gid),
+                ),
+                RestartStrategy::OneForAll => {
+                    self.spawn_internal(slot_id, init_state, None, None, Some(gid))
+                }
+            };
+            children.push((pid, slot_id, init_state));
+            pids.push(pid);
+        }
+
+        self.sup_groups.lock().unwrap().insert(
+            gid,
+            SupervisorGroup {
+                strategy,
+                children,
+                max_restarts,
+                restarts: 0,
+            },
+        );
+        (gid, pids)
+    }
     fn down_message(pid: ActorId) -> i64 {
         -(pid.0 as i64)
     }
@@ -1152,7 +1602,7 @@ impl ActorSystemInner {
     }
 
     pub(crate) fn spawn(&self, slot_id: SlotId, init_state: i64) -> ActorId {
-        self.spawn_internal(slot_id, init_state, None, None)
+        self.spawn_internal(slot_id, init_state, None, None, None)
     }
 
     fn spawn_with_budget(
@@ -1161,7 +1611,7 @@ impl ActorSystemInner {
         init_state: i64,
         max_total_reductions: Option<u64>,
     ) -> ActorId {
-        self.spawn_internal(slot_id, init_state, max_total_reductions, None)
+        self.spawn_internal(slot_id, init_state, max_total_reductions, None, None)
     }
 
     fn spawn_supervised(&self, slot_id: SlotId, init_state: i64, max_restarts: u32) -> ActorId {
@@ -1175,6 +1625,7 @@ impl ActorSystemInner {
                 max_restarts,
                 restarts: 0,
             }),
+            None,
         )
     }
 
@@ -1184,6 +1635,7 @@ impl ActorSystemInner {
         init_state: i64,
         max_total_reductions: Option<u64>,
         supervisor: Option<SupervisorPolicy>,
+        sup_group: Option<SupervisorGroupId>,
     ) -> ActorId {
         let pid = ActorId(self.next_pid.fetch_add(1, Ordering::Relaxed));
         let actor = Arc::new(Mutex::new(Actor {
@@ -1197,6 +1649,7 @@ impl ActorSystemInner {
             used_reductions: 0,
             monitors: Vec::new(),
             supervisor,
+            sup_group,
         }));
         self.actors.lock().unwrap().insert(pid, actor);
         self.metrics.spawned.fetch_add(1, Ordering::Relaxed);
@@ -1274,6 +1727,7 @@ impl ActorSystemInner {
         };
 
         self.reactor.close_for_owner(pid);
+        self.unregister_pid(pid);
         for watcher in monitors_to_notify {
             let _ = self.send(pid, watcher, Self::down_message(pid));
         }
@@ -1373,6 +1827,38 @@ impl ActorSystemInner {
         }
     }
 
+    fn dirty_worker_loop(&self) {
+        loop {
+            let next = {
+                let mut dq = self.dirty_queue.lock().unwrap();
+                loop {
+                    if let Some(job) = dq.pop_front() {
+                        break Some(job);
+                    }
+                    if self.shutdown.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    dq = self.dirty_cv.wait(dq).unwrap();
+                }
+            };
+
+            let Some(job) = next else {
+                return;
+            };
+
+            let out = match self.nifs.call_sync(&job.nif_name, &job.args) {
+                Ok(d) => d,
+                Err(msg) => nif_error_map(msg),
+            };
+            let payload = match job.reply_tag {
+                Some(tag) => DetachedValue::Array(vec![tag, out]),
+                None => out,
+            };
+            let _ = self.send_detached(ActorId(0), job.reply_to, payload);
+            self.mark_turn_finished_no_requeue();
+        }
+    }
+
     fn execute_one_turn(&self, pid: ActorId, yield_depth: u8) {
         let actor_arc = { self.actors.lock().unwrap().get(&pid).cloned() };
         let Some(arc) = actor_arc else {
@@ -1424,6 +1910,7 @@ impl ActorSystemInner {
             }
             Prep::KilledInQueue(monitors) => {
                 self.reactor.close_for_owner(pid);
+                self.unregister_pid(pid);
                 for watcher in monitors {
                     let _ = self.send(pid, watcher, Self::down_message(pid));
                 }
@@ -1498,6 +1985,10 @@ impl ActorSystemInner {
                     RequeueSameTurn,
                     Idle,
                     Dead(Vec<ActorId>),
+                    GroupCrash {
+                        gid: SupervisorGroupId,
+                        reason: ExitReason,
+                    },
                 }
 
                 let next_step = {
@@ -1507,33 +1998,48 @@ impl ActorSystemInner {
                     if let Some(reason) = fail_reason {
                         self.metrics.crashes.fetch_add(1, Ordering::Relaxed);
                         actor.heap.clear();
-                        let can_restart = reason != ExitReason::Killed
-                            && actor
-                                .supervisor
-                                .as_ref()
-                                .is_some_and(|s| s.restarts < s.max_restarts);
-                        if can_restart {
-                            let (restart_slot, init_state) = {
-                                let sup = actor.supervisor.as_mut().unwrap();
-                                sup.restarts += 1;
-                                (sup.restart_slot, sup.init_state)
-                            };
-                            actor.slot_id = restart_slot;
-                            actor.state = init_state;
-                            self.metrics
-                                .supervisor_restarts
-                                .fetch_add(1, Ordering::Relaxed);
-                            if !actor.mailbox.is_empty() {
-                                actor.status = ActorStatus::Runnable;
-                                NextStep::RequeueSameTurn
-                            } else {
-                                actor.status = ActorStatus::Waiting;
-                                NextStep::Idle
-                            }
+                        let one_for_all_gid = if reason != ExitReason::Killed {
+                            actor.sup_group.filter(|gid| {
+                                self.sup_groups
+                                    .lock()
+                                    .unwrap()
+                                    .get(gid)
+                                    .is_some_and(|g| g.strategy == RestartStrategy::OneForAll)
+                            })
                         } else {
-                            actor.status = ActorStatus::Dead(reason);
-                            actor.mailbox.clear();
-                            NextStep::Dead(std::mem::take(&mut actor.monitors))
+                            None
+                        };
+                        if let Some(gid) = one_for_all_gid {
+                            NextStep::GroupCrash { gid, reason }
+                        } else {
+                            let can_restart = reason != ExitReason::Killed
+                                && actor
+                                    .supervisor
+                                    .as_ref()
+                                    .is_some_and(|s| s.restarts < s.max_restarts);
+                            if can_restart {
+                                let (restart_slot, init_state) = {
+                                    let sup = actor.supervisor.as_mut().unwrap();
+                                    sup.restarts += 1;
+                                    (sup.restart_slot, sup.init_state)
+                                };
+                                actor.slot_id = restart_slot;
+                                actor.state = init_state;
+                                self.metrics
+                                    .supervisor_restarts
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if !actor.mailbox.is_empty() {
+                                    actor.status = ActorStatus::Runnable;
+                                    NextStep::RequeueSameTurn
+                                } else {
+                                    actor.status = ActorStatus::Waiting;
+                                    NextStep::Idle
+                                }
+                            } else {
+                                actor.status = ActorStatus::Dead(reason);
+                                actor.mailbox.clear();
+                                NextStep::Dead(std::mem::take(&mut actor.monitors))
+                            }
                         }
                     } else {
                         actor.state = res;
@@ -1559,11 +2065,79 @@ impl ActorSystemInner {
                     }
                     NextStep::Dead(monitors) => {
                         self.reactor.close_for_owner(pid);
+                        self.unregister_pid(pid);
                         for watcher in monitors {
                             let _ = self.send(pid, watcher, Self::down_message(pid));
                         }
                         self.mark_turn_finished_no_requeue();
                     }
+                    NextStep::GroupCrash { gid, reason } => {
+                        self.handle_group_crash(gid, pid, reason);
+                        self.mark_turn_finished_no_requeue();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_group_crash(&self, gid: SupervisorGroupId, crashed_pid: ActorId, reason: ExitReason) {
+        let decision = {
+            let mut groups = self.sup_groups.lock().unwrap();
+            let Some(group) = groups.get_mut(&gid) else {
+                return;
+            };
+            if group.restarts < group.max_restarts {
+                group.restarts += 1;
+                Some((true, group.children.clone()))
+            } else {
+                Some((false, group.children.clone()))
+            }
+        };
+
+        let Some((restart, children)) = decision else {
+            return;
+        };
+
+        if restart {
+            self.metrics
+                .supervisor_restarts
+                .fetch_add(1, Ordering::Relaxed);
+            for (child_pid, spec_slot, spec_init) in children {
+                self.reactor.close_for_owner(child_pid);
+                let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                if let Some(arc) = child_arc {
+                    let mut actor = arc.lock().unwrap();
+                    actor.heap.clear();
+                    actor.mailbox.clear();
+                    actor.slot_id = spec_slot;
+                    actor.state = spec_init;
+                    actor.used_reductions = 0;
+                    actor.killed.store(false, Ordering::Release);
+                    if child_pid == crashed_pid || actor.status != ActorStatus::Runnable {
+                        actor.status = ActorStatus::Waiting;
+                    }
+                }
+            }
+        } else {
+            for (child_pid, _, _) in children {
+                self.reactor.close_for_owner(child_pid);
+                self.unregister_pid(child_pid);
+                let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                let monitors = if let Some(arc) = child_arc {
+                    let mut actor = arc.lock().unwrap();
+                    if child_pid == crashed_pid || !matches!(actor.status, ActorStatus::Dead(_)) {
+                        actor.status = ActorStatus::Dead(reason);
+                        actor.heap.clear();
+                        actor.mailbox.clear();
+                        std::mem::take(&mut actor.monitors)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                for watcher in monitors {
+                    let _ = self.send(child_pid, watcher, Self::down_message(child_pid));
                 }
             }
         }

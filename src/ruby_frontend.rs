@@ -1,17 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::actor::{
     ActorId, ActorSystem, ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_CRASH,
-    ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_DIV, ACTOR_HELPER_INT_MOD,
-    ACTOR_HELPER_LEN, ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_OBJ_GET_FIELD,
+    ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET,
+    ACTOR_HELPER_INT_MOD, ACTOR_HELPER_LEN, ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET,
+    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_GET_FIELD,
     ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG,
-    ACTOR_HELPER_PUTS, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
-    ACTOR_HELPER_SPAWN, ACTOR_HELPER_STR_CONCAT, ACTOR_HELPER_STR_CONTAINS,
-    ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_TCP_CLOSE,
-    ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE,
-    ACTOR_HELPER_TO_STR, ACTOR_HELPER_VAL_EQ,
+    ACTOR_HELPER_PUTS, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV,
+    ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID,
+    ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED,
+    ACTOR_HELPER_STR_CONTAINS, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
+    ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN,
+    ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TO_STR, ACTOR_HELPER_VAL_EQ,
+    ACTOR_HELPER_WHEREIS,
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{IrBuilder, IrFunction, LabelId, SelectCond, VReg};
@@ -42,6 +47,7 @@ impl std::error::Error for RubyFrontendError {}
 #[derive(Clone, Debug, PartialEq)]
 enum TokenKind {
     Int(i64),
+    Float(f64),
     Str(String),
     Sym(String),
     Ident(String),
@@ -50,6 +56,7 @@ enum TokenKind {
     KwDef,
     KwClass,
     KwEnd,
+    KwDo,
     KwIf,
     KwElsif,
     KwElse,
@@ -76,6 +83,7 @@ enum TokenKind {
     Ge,
     AndAnd,
     OrOr,
+    Pipe,
     Bang,
     Eq,
     PlusEq,
@@ -101,13 +109,28 @@ struct Token {
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
+    let mut tokens = Vec::new();
+    tokenize_into(source, 1, &mut tokens)?;
+    let end_line = tokens.last().map(|t| t.line).unwrap_or(1);
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        line: end_line,
+    });
+    Ok(tokens)
+}
+
+fn tokenize_into(
+    source: &str,
+    start_line_num: usize,
+    tokens: &mut Vec<Token>,
+) -> Result<(), RubyFrontendError> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
-    let mut line = 1usize;
-    let mut tokens = Vec::new();
+    let mut line = start_line_num;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let base_len = tokens.len();
 
     let is_continuation_prev = |toks: &[Token]| -> bool {
         matches!(
@@ -126,6 +149,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                     | TokenKind::Ge
                     | TokenKind::AndAnd
                     | TokenKind::OrOr
+                    | TokenKind::Pipe
                     | TokenKind::Eq
                     | TokenKind::PlusEq
                     | TokenKind::MinusEq
@@ -133,6 +157,9 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                     | TokenKind::FatArrow
                     | TokenKind::Comma
                     | TokenKind::Dot
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
             )
         )
     };
@@ -152,15 +179,10 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                 if b == b'\n' {
                     line += 1;
                 }
-                if paren_depth == 0
-                    && bracket_depth == 0
-                    && brace_depth == 0
-                    && !is_continuation_prev(&tokens)
-                {
-                    if !matches!(
-                        tokens.last().map(|t| &t.kind),
-                        Some(TokenKind::Newline) | None
-                    ) {
+                if paren_depth == 0 && bracket_depth == 0 && !is_continuation_prev(&tokens) {
+                    if tokens.len() > base_len
+                        && !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Newline))
+                    {
                         tokens.push(Token {
                             kind: TokenKind::Newline,
                             line,
@@ -202,7 +224,6 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                 i += 1;
             }
             b'{' => {
-                brace_depth += 1;
                 tokens.push(Token {
                     kind: TokenKind::LBrace,
                     line,
@@ -210,7 +231,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                 i += 1;
             }
             b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
+                let _ = &mut brace_depth;
                 tokens.push(Token {
                     kind: TokenKind::RBrace,
                     line,
@@ -235,14 +256,106 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                 let quote = b;
                 let start_line = line;
                 i += 1;
-                let mut s = String::new();
+                let mut lit = String::new();
                 let mut closed = false;
+                let mut interp_pieces = 0usize;
+                let push_str = |toks: &mut Vec<Token>, text: String, ln: usize| {
+                    toks.push(Token {
+                        kind: TokenKind::Str(text),
+                        line: ln,
+                    });
+                };
+
                 while i < bytes.len() {
                     let c = bytes[i];
                     if c == quote {
                         i += 1;
                         closed = true;
                         break;
+                    }
+                    if quote == b'"' && c == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        let expr_line = line;
+                        if interp_pieces == 0 {
+                            tokens.push(Token {
+                                kind: TokenKind::LParen,
+                                line: start_line,
+                            });
+                            if !lit.is_empty() {
+                                push_str(tokens, core::mem::take(&mut lit), start_line);
+                                tokens.push(Token {
+                                    kind: TokenKind::Plus,
+                                    line: expr_line,
+                                });
+                            }
+                        } else {
+                            tokens.push(Token {
+                                kind: TokenKind::Plus,
+                                line: expr_line,
+                            });
+                            if !lit.is_empty() {
+                                push_str(tokens, core::mem::take(&mut lit), expr_line);
+                                tokens.push(Token {
+                                    kind: TokenKind::Plus,
+                                    line: expr_line,
+                                });
+                            }
+                        }
+                        i += 2;
+                        let expr_start = i;
+                        let mut depth = 1usize;
+                        let mut inner_quote: Option<u8> = None;
+                        while i < bytes.len() && depth > 0 {
+                            let ch_b = bytes[i];
+                            if let Some(iq) = inner_quote {
+                                if ch_b == b'\\' && i + 1 < bytes.len() {
+                                    i += 2;
+                                    continue;
+                                }
+                                if ch_b == iq {
+                                    inner_quote = None;
+                                }
+                            } else if ch_b == b'"' || ch_b == b'\'' {
+                                inner_quote = Some(ch_b);
+                            } else if ch_b == b'{' {
+                                depth += 1;
+                            } else if ch_b == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            let ch = source[i..].chars().next().unwrap();
+                            if ch == '\n' {
+                                line += 1;
+                            }
+                            i += ch.len_utf8();
+                        }
+                        if depth != 0 {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {expr_line}: unterminated string interpolation"
+                            )));
+                        }
+                        let expr_src = &source[expr_start..i];
+                        i += 1; // consume '}'
+                        tokens.push(Token {
+                            kind: TokenKind::LParen,
+                            line: expr_line,
+                        });
+                        tokenize_into(expr_src, expr_line, tokens)?;
+                        tokens.push(Token {
+                            kind: TokenKind::RParen,
+                            line: expr_line,
+                        });
+                        tokens.push(Token {
+                            kind: TokenKind::Dot,
+                            line: expr_line,
+                        });
+                        tokens.push(Token {
+                            kind: TokenKind::Ident("to_s".to_string()),
+                            line: expr_line,
+                        });
+                        interp_pieces += 1;
+                        continue;
                     }
                     if quote == b'"' && c == b'\\' {
                         i += 1;
@@ -252,23 +365,23 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                             )));
                         }
                         match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b'r' => s.push('\r'),
-                            b't' => s.push('\t'),
-                            b'\\' => s.push('\\'),
-                            b'"' => s.push('"'),
-                            b'\'' => s.push('\''),
-                            b'0' => s.push('\0'),
-                            other => s.push(other as char),
+                            b'n' => lit.push('\n'),
+                            b'r' => lit.push('\r'),
+                            b't' => lit.push('\t'),
+                            b'\\' => lit.push('\\'),
+                            b'"' => lit.push('"'),
+                            b'\'' => lit.push('\''),
+                            b'0' => lit.push('\0'),
+                            other => lit.push(other as char),
                         }
                         i += 1;
                     } else if quote == b'\'' && c == b'\\' && i + 1 < bytes.len() {
                         let next = bytes[i + 1];
                         if next == b'\'' || next == b'\\' {
-                            s.push(next as char);
+                            lit.push(next as char);
                             i += 2;
                         } else {
-                            s.push('\\');
+                            lit.push('\\');
                             i += 1;
                         }
                     } else {
@@ -276,7 +389,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                         if ch == '\n' {
                             line += 1;
                         }
-                        s.push(ch);
+                        lit.push(ch);
                         i += ch.len_utf8();
                     }
                 }
@@ -285,10 +398,21 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                         "line {start_line}: unterminated string literal"
                     )));
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Str(s),
-                    line: start_line,
-                });
+                if interp_pieces == 0 {
+                    push_str(tokens, lit, start_line);
+                } else {
+                    if !lit.is_empty() {
+                        tokens.push(Token {
+                            kind: TokenKind::Plus,
+                            line: start_line,
+                        });
+                        push_str(tokens, lit, start_line);
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::RParen,
+                        line: start_line,
+                    });
+                }
             }
             b':' => {
                 i += 1;
@@ -331,26 +455,41 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                let mut val: i64 = 0;
+                let mut digits = String::new();
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     if bytes[i] != b'_' {
-                        let d = (bytes[i] - b'0') as i64;
-                        val = val
-                            .checked_mul(10)
-                            .and_then(|v| v.checked_add(d))
-                            .ok_or_else(|| {
-                                RubyFrontendError::new(format!("line {line}: integer overflow"))
-                            })?;
+                        digits.push(bytes[i] as char);
                     }
                     i += 1;
                 }
-                if i == start {
+                if i == start || digits.is_empty() {
                     return Err(RubyFrontendError::new(format!("line {line}: bad integer")));
                 }
-                tokens.push(Token {
-                    kind: TokenKind::Int(val),
-                    line,
-                });
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    digits.push('.');
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        if bytes[i] != b'_' {
+                            digits.push(bytes[i] as char);
+                        }
+                        i += 1;
+                    }
+                    let f: f64 = digits.parse().map_err(|_| {
+                        RubyFrontendError::new(format!("line {line}: invalid float '{digits}'"))
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::Float(f),
+                        line,
+                    });
+                } else {
+                    let val: i64 = digits.parse().map_err(|_| {
+                        RubyFrontendError::new(format!("line {line}: integer overflow"))
+                    })?;
+                    tokens.push(Token {
+                        kind: TokenKind::Int(val),
+                        line,
+                    });
+                }
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 let start = i;
@@ -367,6 +506,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                     "def" => TokenKind::KwDef,
                     "class" => TokenKind::KwClass,
                     "end" => TokenKind::KwEnd,
+                    "do" => TokenKind::KwDo,
                     "if" => TokenKind::KwIf,
                     "elsif" => TokenKind::KwElsif,
                     "else" => TokenKind::KwElse,
@@ -522,6 +662,13 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
                 });
                 i += 2;
             }
+            b'|' => {
+                tokens.push(Token {
+                    kind: TokenKind::Pipe,
+                    line,
+                });
+                i += 1;
+            }
             other => {
                 return Err(RubyFrontendError::new(format!(
                     "line {line}: unexpected character '{}'",
@@ -531,11 +678,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
         }
     }
 
-    tokens.push(Token {
-        kind: TokenKind::Eof,
-        line,
-    });
-    Ok(tokens)
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -621,8 +764,15 @@ enum Stmt {
 }
 
 #[derive(Clone, Debug)]
+struct Block {
+    param: Option<String>,
+    body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
 enum Expr {
     Int(i64),
+    Float(f64),
     Bool(bool),
     Nil,
     Sym(String),
@@ -643,6 +793,7 @@ enum Expr {
         receiver: Box<Expr>,
         method: String,
         args: Vec<Expr>,
+        block: Option<Block>,
     },
     NewObject {
         class_name: String,
@@ -696,7 +847,8 @@ impl Parser {
             | TokenKind::Eof
             | TokenKind::KwEnd
             | TokenKind::KwElse
-            | TokenKind::KwElsif => {
+            | TokenKind::KwElsif
+            | TokenKind::RBrace => {
                 if matches!(self.cur().kind, TokenKind::Newline) {
                     self.pos += 1;
                 }
@@ -842,6 +994,7 @@ impl Parser {
                         | TokenKind::KwEnd
                         | TokenKind::KwElse
                         | TokenKind::KwElsif
+                        | TokenKind::RBrace
                 ) {
                     Stmt::Return(None)
                 } else {
@@ -1146,6 +1299,46 @@ impl Parser {
         Ok(args)
     }
 
+    fn parse_block_expr(&mut self) -> Result<Option<Block>, RubyFrontendError> {
+        let end_tok = match self.cur().kind {
+            TokenKind::LBrace => TokenKind::RBrace,
+            TokenKind::KwDo => TokenKind::KwEnd,
+            _ => return Ok(None),
+        };
+        let line = self.cur().line;
+        self.advance(); // consume '{' or 'do'
+        self.skip_newlines();
+        let param = if matches!(self.cur().kind, TokenKind::Pipe) {
+            self.advance();
+            let p = match self.advance().kind {
+                TokenKind::Ident(name) => name,
+                other => {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {line}: expected block parameter name, got {other:?}"
+                    )))
+                }
+            };
+            if !matches!(self.cur().kind, TokenKind::Pipe) {
+                return Err(RubyFrontendError::new(format!(
+                    "line {line}: expected '|' closing block parameter"
+                )));
+            }
+            self.advance();
+            self.skip_newlines();
+            Some(p)
+        } else {
+            None
+        };
+        let body = self.parse_block(core::slice::from_ref(&end_tok))?;
+        if self.cur().kind != end_tok {
+            return Err(RubyFrontendError::new(format!(
+                "line {line}: expected closing {end_tok:?} for block"
+            )));
+        }
+        self.advance();
+        Ok(Some(Block { param, body }))
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, RubyFrontendError> {
         let mut expr = self.parse_primary()?;
         loop {
@@ -1166,19 +1359,24 @@ impl Parser {
                     } else {
                         Vec::new()
                     };
-                    if let Expr::Var(ref name) = expr {
-                        if name.starts_with(|c: char| c.is_ascii_uppercase()) && method == "new" {
-                            expr = Expr::NewObject {
-                                class_name: name.clone(),
-                                args,
-                            };
-                            continue;
+                    let block = self.parse_block_expr()?;
+                    if block.is_none() {
+                        if let Expr::Var(ref name) = expr {
+                            if name.starts_with(|c: char| c.is_ascii_uppercase()) && method == "new"
+                            {
+                                expr = Expr::NewObject {
+                                    class_name: name.clone(),
+                                    args,
+                                };
+                                continue;
+                            }
                         }
                     }
                     expr = Expr::MethodCall {
                         receiver: Box::new(expr),
                         method,
                         args,
+                        block,
                     };
                 }
                 TokenKind::LBracket => {
@@ -1233,6 +1431,7 @@ impl Parser {
         let tok = self.advance();
         match tok.kind {
             TokenKind::Int(n) => Ok(Expr::Int(n)),
+            TokenKind::Float(f) => Ok(Expr::Float(f)),
             TokenKind::KwTrue => Ok(Expr::Bool(true)),
             TokenKind::KwFalse => Ok(Expr::Bool(false)),
             TokenKind::KwNil => Ok(Expr::Nil),
@@ -1305,8 +1504,10 @@ impl Parser {
             }
             TokenKind::LBrace => {
                 let mut entries = Vec::new();
+                self.skip_newlines();
                 if !matches!(self.cur().kind, TokenKind::RBrace) {
                     loop {
+                        self.skip_newlines();
                         let k = self.parse_expr()?;
                         if !matches!(self.cur().kind, TokenKind::FatArrow) {
                             return Err(RubyFrontendError::new(format!(
@@ -1317,8 +1518,10 @@ impl Parser {
                         self.advance();
                         let v = self.parse_expr()?;
                         entries.push((k, v));
+                        self.skip_newlines();
                         if matches!(self.cur().kind, TokenKind::Comma) {
                             self.advance();
+                            self.skip_newlines();
                             if matches!(self.cur().kind, TokenKind::RBrace) {
                                 break;
                             }
@@ -1327,6 +1530,7 @@ impl Parser {
                         }
                     }
                 }
+                self.skip_newlines();
                 if !matches!(self.cur().kind, TokenKind::RBrace) {
                     return Err(RubyFrontendError::new(format!(
                         "line {}: expected '}}'",
@@ -1369,10 +1573,18 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                 collect_symbols_in_expr(a, acc);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            receiver,
+            args,
+            block,
+            ..
+        } => {
             collect_symbols_in_expr(receiver, acc);
             for a in args {
                 collect_symbols_in_expr(a, acc);
+            }
+            if let Some(blk) = block {
+                collect_symbols_in_stmts(&blk.body, acc);
             }
         }
         Expr::NewObject { class_name, args } => {
@@ -1390,7 +1602,12 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             collect_symbols_in_stmts(then_body, acc);
             collect_symbols_in_stmts(else_body, acc);
         }
-        Expr::Int(_) | Expr::Bool(_) | Expr::Nil | Expr::Var(_) | Expr::SelfRef => {}
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::Nil
+        | Expr::Var(_)
+        | Expr::SelfRef => {}
     }
 }
 
@@ -1745,6 +1962,98 @@ impl<'a> FnLowerer<'a> {
         Ok(last)
     }
 
+    fn lower_int_or_ruby_helper(
+        &mut self,
+        lhs: VReg,
+        rhs: VReg,
+        expr_hint: Option<(&Expr, &Expr)>,
+        helper_idx: u16,
+        fast_op: impl FnOnce(&mut Self, VReg, VReg) -> VReg,
+    ) -> VReg {
+        if let Some((le, re)) = expr_hint {
+            if matches!(le, Expr::Int(_)) && matches!(re, Expr::Int(_)) {
+                return fast_op(self, lhs, rhs);
+            }
+            if matches!(le, Expr::Float(_) | Expr::Str(_))
+                || matches!(re, Expr::Float(_) | Expr::Str(_))
+            {
+                return self.b.call_helper(helper_idx, lhs, rhs);
+            }
+        }
+        let and_bits = self.b.bit_and(lhs, rhs);
+        let tag_bits = self.b.bit_and(and_bits, self.one_raw);
+        let l_int = self.b.new_label();
+        let l_slow = self.b.new_label();
+        let l_done = self.b.new_label();
+        let out = self.b.new_vreg();
+        self.b.branch_eq(tag_bits, self.one_raw, l_int, l_slow);
+
+        self.b.bind_label(l_int);
+        let fast_v = fast_op(self, lhs, rhs);
+        self.b.mov(out, fast_v);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_slow);
+        let slow_v = self.b.call_helper(helper_idx, lhs, rhs);
+        self.b.mov(out, slow_v);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_done);
+        out
+    }
+
+    fn lower_cmp(
+        &mut self,
+        lhs: VReg,
+        rhs: VReg,
+        expr_hint: Option<(&Expr, &Expr)>,
+        swap: bool,
+        invert: bool,
+    ) -> VReg {
+        let (x, y) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+        let (on_t, on_f) = if invert {
+            (self.v_false, self.v_true)
+        } else {
+            (self.v_true, self.v_false)
+        };
+        if let Some((le, re)) = expr_hint {
+            if matches!(le, Expr::Int(_)) && matches!(re, Expr::Int(_)) {
+                return self.b.select(SelectCond::Lt, x, y, on_t, on_f);
+            }
+        }
+        let and_bits = self.b.bit_and(x, y);
+        let tag_bits = self.b.bit_and(and_bits, self.one_raw);
+        let l_int = self.b.new_label();
+        let l_slow = self.b.new_label();
+        let l_done = self.b.new_label();
+        let out = self.b.new_vreg();
+        self.b.branch_eq(tag_bits, self.one_raw, l_int, l_slow);
+
+        self.b.bind_label(l_int);
+        let fast_v = self.b.select(SelectCond::Lt, x, y, on_t, on_f);
+        self.b.mov(out, fast_v);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_slow);
+        let raw_lt = self.b.call_helper(ACTOR_HELPER_RUBY_LT, x, y);
+        if invert {
+            let flipped = self.b.select(
+                SelectCond::Eq,
+                raw_lt,
+                self.v_true,
+                self.v_false,
+                self.v_true,
+            );
+            self.b.mov(out, flipped);
+        } else {
+            self.b.mov(out, raw_lt);
+        }
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_done);
+        out
+    }
+
     fn lower_binop(
         &mut self,
         op: BinOp,
@@ -1753,50 +2062,40 @@ impl<'a> FnLowerer<'a> {
         expr_hint: Option<(&Expr, &Expr)>,
     ) -> Result<VReg, RubyFrontendError> {
         match op {
-            BinOp::Add => {
-                if let Some((le, re)) = expr_hint {
-                    if matches!(le, Expr::Str(_)) || matches!(re, Expr::Str(_)) {
-                        return Ok(self.b.call_helper(ACTOR_HELPER_STR_CONCAT, lhs, rhs));
-                    }
-                    if matches!(le, Expr::Int(_)) && matches!(re, Expr::Int(_)) {
-                        let t = self.b.sub(lhs, self.one_raw);
-                        return Ok(self.b.add(t, rhs));
-                    }
-                }
-                let and_bits = self.b.bit_and(lhs, rhs);
-                let tag_bits = self.b.bit_and(and_bits, self.one_raw);
-                let l_int = self.b.new_label();
-                let l_str = self.b.new_label();
-                let l_done = self.b.new_label();
-                let out = self.b.new_vreg();
-                self.b.branch_eq(tag_bits, self.one_raw, l_int, l_str);
-
-                self.b.bind_label(l_int);
-                let adj = self.b.sub(lhs, self.one_raw);
-                let sum = self.b.add(adj, rhs);
-                self.b.mov(out, sum);
-                self.b.jump(l_done);
-
-                self.b.bind_label(l_str);
-                let cat = self.b.call_helper(ACTOR_HELPER_STR_CONCAT, lhs, rhs);
-                self.b.mov(out, cat);
-                self.b.jump(l_done);
-
-                self.b.bind_label(l_done);
-                Ok(out)
-            }
-            BinOp::Sub => {
-                let diff = self.b.sub(lhs, rhs);
-                Ok(self.b.add(diff, self.one_raw))
-            }
-            BinOp::Mul => {
-                let a = self.b.sar_imm(lhs, 1);
-                let b = self.b.sar_imm(rhs, 1);
-                let p = self.b.mul(a, b);
-                let shifted = self.b.shl_imm(p, 1);
-                Ok(self.b.bit_or(shifted, self.one_raw))
-            }
-            BinOp::Div => Ok(self.b.call_helper(ACTOR_HELPER_INT_DIV, lhs, rhs)),
+            BinOp::Add => Ok(self.lower_int_or_ruby_helper(
+                lhs,
+                rhs,
+                expr_hint,
+                ACTOR_HELPER_RUBY_ADD,
+                |this, l, r| {
+                    let adj = this.b.sub(l, this.one_raw);
+                    this.b.add(adj, r)
+                },
+            )),
+            BinOp::Sub => Ok(self.lower_int_or_ruby_helper(
+                lhs,
+                rhs,
+                expr_hint,
+                ACTOR_HELPER_RUBY_SUB,
+                |this, l, r| {
+                    let diff = this.b.sub(l, r);
+                    this.b.add(diff, this.one_raw)
+                },
+            )),
+            BinOp::Mul => Ok(self.lower_int_or_ruby_helper(
+                lhs,
+                rhs,
+                expr_hint,
+                ACTOR_HELPER_RUBY_MUL,
+                |this, l, r| {
+                    let a = this.b.sar_imm(l, 1);
+                    let b = this.b.sar_imm(r, 1);
+                    let p = this.b.mul(a, b);
+                    let shifted = this.b.shl_imm(p, 1);
+                    this.b.bit_or(shifted, this.one_raw)
+                },
+            )),
+            BinOp::Div => Ok(self.b.call_helper(ACTOR_HELPER_RUBY_DIV, lhs, rhs)),
             BinOp::Mod => Ok(self.b.call_helper(ACTOR_HELPER_INT_MOD, lhs, rhs)),
             BinOp::Eq => Ok(self.b.call_helper(ACTOR_HELPER_VAL_EQ, lhs, rhs)),
             BinOp::Ne => {
@@ -1805,18 +2104,10 @@ impl<'a> FnLowerer<'a> {
                     .b
                     .select(SelectCond::Eq, eq, self.v_true, self.v_false, self.v_true))
             }
-            BinOp::Lt => Ok(self
-                .b
-                .select(SelectCond::Lt, lhs, rhs, self.v_true, self.v_false)),
-            BinOp::Le => Ok(self
-                .b
-                .select(SelectCond::Lt, rhs, lhs, self.v_false, self.v_true)),
-            BinOp::Gt => Ok(self
-                .b
-                .select(SelectCond::Lt, rhs, lhs, self.v_true, self.v_false)),
-            BinOp::Ge => Ok(self
-                .b
-                .select(SelectCond::Lt, lhs, rhs, self.v_false, self.v_true)),
+            BinOp::Lt => Ok(self.lower_cmp(lhs, rhs, expr_hint, false, false)),
+            BinOp::Le => Ok(self.lower_cmp(lhs, rhs, expr_hint, true, true)),
+            BinOp::Gt => Ok(self.lower_cmp(lhs, rhs, expr_hint, true, false)),
+            BinOp::Ge => Ok(self.lower_cmp(lhs, rhs, expr_hint, false, true)),
             BinOp::Shl => Ok(self.b.call_helper(ACTOR_HELPER_PUSH, lhs, rhs)),
             BinOp::And | BinOp::Or => unreachable!("short-circuited in lower_expr"),
         }
@@ -1825,6 +2116,12 @@ impl<'a> FnLowerer<'a> {
     fn lower_expr(&mut self, expr: &Expr) -> Result<VReg, RubyFrontendError> {
         match expr {
             Expr::Int(n) => Ok(self.b.const_i64(RedValue::from_int(*n).0)),
+            Expr::Float(f) => {
+                let bits = self.b.const_i64(f.to_bits() as i64);
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_FLOAT_FROM_BITS, bits, self.zero))
+            }
             Expr::Bool(true) => Ok(self.v_true),
             Expr::Bool(false) => Ok(self.v_false),
             Expr::Nil => Ok(self.nil),
@@ -1882,8 +2179,32 @@ impl<'a> FnLowerer<'a> {
                 Ok(map)
             }
             Expr::Unary(UnaryOp::Neg, inner) => {
+                if let Expr::Float(f) = inner.as_ref() {
+                    let bits = self.b.const_i64((-f).to_bits() as i64);
+                    return Ok(self
+                        .b
+                        .call_helper(ACTOR_HELPER_FLOAT_FROM_BITS, bits, self.zero));
+                }
                 let v = self.lower_expr(inner)?;
-                Ok(self.b.sub(self.two_raw, v))
+                let tag_bit = self.b.bit_and(v, self.one_raw);
+                let l_int = self.b.new_label();
+                let l_float = self.b.new_label();
+                let l_done = self.b.new_label();
+                let out = self.b.new_vreg();
+                self.b.branch_eq(tag_bit, self.one_raw, l_int, l_float);
+
+                self.b.bind_label(l_int);
+                let negated = self.b.sub(self.two_raw, v);
+                self.b.mov(out, negated);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_float);
+                let fsub = self.b.call_helper(ACTOR_HELPER_RUBY_SUB, self.one_raw, v);
+                self.b.mov(out, fsub);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_done);
+                Ok(out)
             }
             Expr::Unary(UnaryOp::Not, inner) => {
                 let v = self.lower_expr(inner)?;
@@ -1974,7 +2295,8 @@ impl<'a> FnLowerer<'a> {
                 receiver,
                 method,
                 args,
-            } => self.lower_method_call(receiver, method, args),
+                block,
+            } => self.lower_method_call(receiver, method, args, block.as_ref()),
             Expr::If {
                 cond,
                 then_body,
@@ -2089,6 +2411,85 @@ impl<'a> FnLowerer<'a> {
                 let sid = self.lower_expr(&args[0])?;
                 Ok(self.b.call_helper(ACTOR_HELPER_TCP_CLOSE, sid, self.zero))
             }
+            "tcp_connect" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new(
+                        "tcp_connect expects (\"host:port\")",
+                    ));
+                }
+                let addr = self.lower_expr(&args[0])?;
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_TCP_CONNECT, addr, self.zero))
+            }
+            "nif_call" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(RubyFrontendError::new(
+                        "nif_call expects (name, args_array?)",
+                    ));
+                }
+                let n = self.lower_expr(&args[0])?;
+                let a = if args.len() == 2 {
+                    self.lower_expr(&args[1])?
+                } else {
+                    self.nil
+                };
+                Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, n, a))
+            }
+            "nif_call_async" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(RubyFrontendError::new(
+                        "nif_call_async expects (name, args_array, tag?)",
+                    ));
+                }
+                let n = self.lower_expr(&args[0])?;
+                let a = self.lower_expr(&args[1])?;
+                let tag = if args.len() == 3 {
+                    self.lower_expr(&args[2])?
+                } else {
+                    self.nil
+                };
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, tag, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_ASYNC, n, a))
+            }
+            "register" => {
+                if args.len() != 2 {
+                    return Err(RubyFrontendError::new("register expects (:name, pid)"));
+                }
+                let sym = self.lower_expr(&args[0])?;
+                let pid = self.lower_expr(&args[1])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_REGISTER, sym, pid))
+            }
+            "whereis" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("whereis expects (:name)"));
+                }
+                let sym = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_WHEREIS, sym, self.zero))
+            }
+            "spawn_supervised" => {
+                if args.len() != 3 {
+                    return Err(RubyFrontendError::new(
+                        "spawn_supervised expects (:fn_name, init_state, max_restarts)",
+                    ));
+                }
+                let slot_id = match &args[0] {
+                    Expr::Sym(s) => self.resolve_slot_target(s)?,
+                    _ => {
+                        return Err(RubyFrontendError::new(
+                            "spawn_supervised first argument must be a symbol like :worker",
+                        ))
+                    }
+                };
+                let init_v = self.lower_expr(&args[1])?;
+                let max_r = self.lower_expr(&args[2])?;
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, max_r, self.zero);
+                let slot_v = self.b.const_i64(slot_id as i64);
+                let raw_pid = self
+                    .b
+                    .call_helper(ACTOR_HELPER_SPAWN_SUPERVISED, slot_v, init_v);
+                Ok(self.emit_tag_pid(raw_pid))
+            }
             "crash" => {
                 if args.len() > 1 {
                     return Err(RubyFrontendError::new("crash expects 0 or 1 integer arg"));
@@ -2127,6 +2528,12 @@ impl<'a> FnLowerer<'a> {
                 | "tcp_local_port"
                 | "tcp_write"
                 | "tcp_close"
+                | "tcp_connect"
+                | "nif_call"
+                | "nif_call_async"
+                | "register"
+                | "whereis"
+                | "spawn_supervised"
                 | "crash"
                 | "puts"
         ) {
@@ -2181,14 +2588,106 @@ impl<'a> FnLowerer<'a> {
         )))
     }
 
+    fn lower_iterator_block(
+        &mut self,
+        rv: VReg,
+        method: &str,
+        block: &Block,
+    ) -> Result<VReg, RubyFrontendError> {
+        let is_times = method == "times";
+        let bound_v = if is_times {
+            rv
+        } else {
+            self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero)
+        };
+        let out_arr = match method {
+            "map" | "select" => self
+                .b
+                .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero),
+            _ => rv,
+        };
+
+        let i_reg = self.b.new_vreg();
+        self.b.mov(i_reg, self.one_raw); // tagged Fixnum(0)
+        let l_head = self.b.new_label();
+        let l_body = self.b.new_label();
+        let l_exit = self.b.new_label();
+
+        let prev_param = block
+            .param
+            .as_ref()
+            .and_then(|p| self.locals.get(p).copied().map(|v| (p.clone(), v)));
+        let param_v = if let Some(ref p) = block.param {
+            let v = self.b.new_vreg();
+            self.b.mov(v, self.nil);
+            self.locals.insert(p.clone(), v);
+            Some(v)
+        } else {
+            None
+        };
+
+        self.b.bind_label(l_head);
+        self.b.branch_lt(i_reg, bound_v, l_body, l_exit);
+
+        self.b.bind_label(l_body);
+        let elem = if is_times {
+            i_reg
+        } else {
+            self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, i_reg)
+        };
+        if let Some(pv) = param_v {
+            self.b.mov(pv, elem);
+        }
+        let body_val = self.lower_stmts(&block.body)?;
+        match method {
+            "map" => {
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, out_arr, body_val);
+            }
+            "select" => {
+                let l_keep = self.b.new_label();
+                let l_skip = self.b.new_label();
+                self.branch_on_ruby_truthy(body_val, l_keep, l_skip);
+                self.b.bind_label(l_keep);
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, out_arr, elem);
+                self.b.jump(l_skip);
+                self.b.bind_label(l_skip);
+            }
+            _ => {}
+        }
+        let next_i = self.b.add(i_reg, self.two_raw);
+        self.b.mov(i_reg, next_i);
+        self.b.jump(l_head);
+
+        self.b.bind_label(l_exit);
+
+        if let Some(ref p) = block.param {
+            if let Some((_, prev_v)) = prev_param {
+                self.locals.insert(p.clone(), prev_v);
+            } else {
+                self.locals.remove(p);
+            }
+        }
+        Ok(out_arr)
+    }
+
     fn lower_method_call(
         &mut self,
         receiver: &Expr,
         method: &str,
         args: &[Expr],
+        block: Option<&Block>,
     ) -> Result<VReg, RubyFrontendError> {
         let recv_class = self.infer_expr_class(receiver);
         let rv = self.lower_expr(receiver)?;
+
+        if let Some(blk) = block {
+            if args.is_empty() && matches!(method, "each" | "map" | "select" | "times") {
+                return self.lower_iterator_block(rv, method, blk);
+            }
+            return Err(RubyFrontendError::new(format!(
+                "block not supported on method '.{method}'"
+            )));
+        }
 
         match method {
             "nil?" if args.is_empty() => {
@@ -2393,4 +2892,87 @@ pub fn run_ruby_main(
     }
     sys.actor_detached_state(pid)
         .ok_or_else(|| RubyFrontendError::new("main actor state missing"))
+}
+
+fn parse_require_relative_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("require_relative")?;
+    if let Some(first) = rest.chars().next() {
+        if first.is_ascii_alphanumeric() || first == '_' {
+            return None;
+        }
+    }
+    let mut arg = rest.trim();
+    if let Some(inside) = arg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        arg = inside.trim();
+    }
+    if arg.len() >= 2
+        && ((arg.starts_with('"') && arg.ends_with('"'))
+            || (arg.starts_with('\'') && arg.ends_with('\'')))
+    {
+        return Some(arg[1..arg.len() - 1].to_string());
+    }
+    None
+}
+
+fn preprocess_recursive(
+    path: &Path,
+    visiting: &mut HashSet<PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut String,
+) -> Result<(), RubyFrontendError> {
+    let canon = fs::canonicalize(path).map_err(|e| {
+        RubyFrontendError::new(format!("failed to resolve '{}': {e}", path.display()))
+    })?;
+    if visited.contains(&canon) {
+        return Ok(());
+    }
+    if !visiting.insert(canon.clone()) {
+        return Err(RubyFrontendError::new(format!(
+            "circular require_relative detected at '{}'",
+            canon.display()
+        )));
+    }
+
+    let content = fs::read_to_string(&canon).map_err(|e| {
+        RubyFrontendError::new(format!("failed to read '{}': {e}", canon.display()))
+    })?;
+    let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+
+    for raw_line in content.lines() {
+        if let Some(rel) = parse_require_relative_line(raw_line) {
+            let mut dep = base_dir.join(&rel);
+            if dep.extension().is_none() && !dep.exists() {
+                dep.set_extension("rb");
+            }
+            preprocess_recursive(&dep, visiting, visited, out)?;
+        } else {
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+    }
+
+    visiting.remove(&canon);
+    visited.insert(canon);
+    Ok(())
+}
+
+/// Resolves `require_relative` directives recursively and flattens source in load order.
+pub fn preprocess_ruby_file(path: &Path) -> Result<String, RubyFrontendError> {
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut out = String::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut out)?;
+    Ok(out)
+}
+
+/// Loads a multi-file `.rb` entrypoint (resolving `require_relative`), compiles missing slots,
+/// and caches native code inside `red.dust`.
+pub fn load_ruby_file(
+    sys: &ActorSystem,
+    path: &Path,
+    quality: CoatQuality,
+) -> Result<LoadedRubyProgram, RubyFrontendError> {
+    let combined = preprocess_ruby_file(path)?;
+    load_ruby_program(sys, &combined, quality)
 }

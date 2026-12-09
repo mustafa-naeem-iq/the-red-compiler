@@ -505,6 +505,34 @@ impl IoReactor {
         Ok((sock_id, local_addr))
     }
 
+    pub fn tcp_connect(&self, addr: &str, owner_pid: ActorId) -> io::Result<SocketId> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_nonblocking(true)?;
+        let local_addr = stream.local_addr().ok();
+        let fd = stream.as_raw_fd();
+        let sock_id = SocketId(self.next_sock_id.fetch_add(1, Ordering::Relaxed));
+
+        poller::register_read(self.poller_fd, fd)?;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.fd_map.insert(fd, FdKind::Conn(sock_id));
+            st.conns.insert(
+                sock_id,
+                ConnEntry {
+                    stream,
+                    fd,
+                    local_addr,
+                    owner_pid,
+                    write_buf: VecDeque::new(),
+                    write_armed: false,
+                    close_after_write: false,
+                },
+            );
+        }
+        self.wake();
+        Ok(sock_id)
+    }
+
     pub fn tcp_local_addr(&self, sock_id: SocketId) -> Option<SocketAddr> {
         let st = self.state.lock().unwrap();
         if let Some(l) = st.listeners.get(&sock_id) {
