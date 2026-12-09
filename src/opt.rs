@@ -1390,7 +1390,7 @@ pub fn inline_callees(
                             return false;
                         };
                         let frame = ((3 + new_vregs as usize) * 8 + 15) & !15;
-                        frame <= 4080
+                        frame <= crate::ir::MAX_FRAME_BYTES
                     })
                 } else {
                     None
@@ -1733,25 +1733,26 @@ pub fn compact_vregs(func: &IrFunction) -> IrFunction {
 }
 
 #[inline]
-fn set_bit(bs: &mut [u64; 8], v: u16) {
+fn set_bit(bs: &mut [u64], v: u16) {
     let idx = (v as usize) >> 6;
-    if idx < 8 {
+    if idx < bs.len() {
         bs[idx] |= 1u64 << ((v as usize) & 63);
     }
 }
 
 #[inline]
-fn test_bit(bs: &[u64; 8], v: u16) -> bool {
+fn test_bit(bs: &[u64], v: u16) -> bool {
     let idx = (v as usize) >> 6;
-    idx < 8 && (bs[idx] & (1u64 << ((v as usize) & 63))) != 0
+    idx < bs.len() && (bs[idx] & (1u64 << ((v as usize) & 63))) != 0
 }
 
 pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
     let func = compact_vregs(func);
     let n = func.num_vregs as usize;
-    if n == 0 || n > 512 || func.insts.is_empty() {
+    if n == 0 || func.insts.is_empty() {
         return func;
     }
+    let words = n.div_ceil(64);
 
     let len = func.insts.len();
     let mut label_pos = vec![0usize; func.num_labels as usize];
@@ -1787,8 +1788,8 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
         }
     }
 
-    let mut defs = vec![[0u64; 8]; len];
-    let mut uses = vec![[0u64; 8]; len];
+    let mut defs = vec![0u64; len * words];
+    let mut uses = vec![0u64; len * words];
     let mut in_loop = vec![false; len];
 
     for (i, inst) in func.insts.iter().enumerate() {
@@ -1800,15 +1801,17 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
                 }
             }
         }
+        let def_row = &mut defs[i * words..(i + 1) * words];
         if let Some(d) = inst_dst(inst) {
-            set_bit(&mut defs[i], d.0);
+            set_bit(def_row, d.0);
         }
+        let use_row = &mut uses[i * words..(i + 1) * words];
         match *inst {
             Inst::Mov { src, .. }
             | Inst::ShlImm { src, .. }
             | Inst::SarImm { src, .. }
             | Inst::GuardTagEq { src, .. }
-            | Inst::Ret { src } => set_bit(&mut uses[i], src.0),
+            | Inst::Ret { src } => set_bit(use_row, src.0),
             Inst::Add { lhs, rhs, .. }
             | Inst::Sub { lhs, rhs, .. }
             | Inst::Mul { lhs, rhs, .. }
@@ -1828,8 +1831,8 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
                 arg1: rhs,
                 ..
             } => {
-                set_bit(&mut uses[i], lhs.0);
-                set_bit(&mut uses[i], rhs.0);
+                set_bit(use_row, lhs.0);
+                set_bit(use_row, rhs.0);
             }
             Inst::Select {
                 lhs,
@@ -1838,10 +1841,10 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
                 if_false,
                 ..
             } => {
-                set_bit(&mut uses[i], lhs.0);
-                set_bit(&mut uses[i], rhs.0);
-                set_bit(&mut uses[i], if_true.0);
-                set_bit(&mut uses[i], if_false.0);
+                set_bit(use_row, lhs.0);
+                set_bit(use_row, rhs.0);
+                set_bit(use_row, if_true.0);
+                set_bit(use_row, if_false.0);
             }
             Inst::Param { .. }
             | Inst::ConstI64 { .. }
@@ -1851,25 +1854,34 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
         }
     }
 
-    let mut live_in = vec![[0u64; 8]; len];
-    let mut live_out = vec![[0u64; 8]; len];
+    let mut live_in = vec![0u64; len * words];
+    let mut live_out = vec![0u64; len * words];
+    let mut out_b = vec![0u64; words];
+    let mut in_b = vec![0u64; words];
 
     loop {
         let mut changed = false;
         for i in (0..len).rev() {
-            let mut out_b = [0u64; 8];
+            out_b.fill(0);
             for &s in &succs[i] {
-                for w in 0..8 {
-                    out_b[w] |= live_in[s][w];
+                let sin = &live_in[s * words..(s + 1) * words];
+                for w in 0..words {
+                    out_b[w] |= sin[w];
                 }
             }
-            let mut in_b = [0u64; 8];
-            for w in 0..8 {
-                in_b[w] = uses[i][w] | (out_b[w] & !defs[i][w]);
+            let def_i = &defs[i * words..(i + 1) * words];
+            let use_i = &uses[i * words..(i + 1) * words];
+            for w in 0..words {
+                in_b[w] = use_i[w] | (out_b[w] & !def_i[w]);
             }
-            if out_b != live_out[i] || in_b != live_in[i] {
-                live_out[i] = out_b;
-                live_in[i] = in_b;
+            let lo_i = &mut live_out[i * words..(i + 1) * words];
+            if out_b.as_slice() != lo_i {
+                lo_i.copy_from_slice(&out_b);
+                changed = true;
+            }
+            let li_i = &mut live_in[i * words..(i + 1) * words];
+            if in_b.as_slice() != li_i {
+                li_i.copy_from_slice(&in_b);
                 changed = true;
             }
         }
@@ -1878,25 +1890,30 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
         }
     }
 
-    let mut adj = vec![[0u64; 8]; n];
+    let mut adj = vec![0u64; n * words];
     for i in 0..len {
-        let lin = &live_in[i];
-        let lout = &live_out[i];
+        let lin = &live_in[i * words..(i + 1) * words];
+        let lout = &live_out[i * words..(i + 1) * words];
+        let def_i = &defs[i * words..(i + 1) * words];
         for u in 0..n {
             if test_bit(lin, u as u16) {
-                for w in 0..8 {
-                    adj[u][w] |= lin[w];
+                let row = &mut adj[u * words..(u + 1) * words];
+                for w in 0..words {
+                    row[w] |= lin[w];
                 }
-                adj[u][u >> 6] &= !(1u64 << (u & 63));
+                row[u >> 6] &= !(1u64 << (u & 63));
             }
-            if test_bit(&defs[i], u as u16) {
-                for w in 0..8 {
-                    adj[u][w] |= lout[w];
+            if test_bit(def_i, u as u16) {
+                {
+                    let row = &mut adj[u * words..(u + 1) * words];
+                    for w in 0..words {
+                        row[w] |= lout[w];
+                    }
+                    row[u >> 6] &= !(1u64 << (u & 63));
                 }
-                adj[u][u >> 6] &= !(1u64 << (u & 63));
                 for v in 0..n {
                     if u != v && test_bit(lout, v as u16) {
-                        set_bit(&mut adj[v], u as u16);
+                        set_bit(&mut adj[v * words..(v + 1) * words], u as u16);
                     }
                 }
             }
@@ -1906,11 +1923,13 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
     let mut weights = vec![0u64; n];
     for i in 0..len {
         let w = if in_loop[i] { 16u64 } else { 1u64 };
+        let def_i = &defs[i * words..(i + 1) * words];
+        let use_i = &uses[i * words..(i + 1) * words];
         for v in 0..n {
-            if test_bit(&defs[i], v as u16) {
+            if test_bit(def_i, v as u16) {
                 weights[v] += w;
             }
-            if test_bit(&uses[i], v as u16) {
+            if test_bit(use_i, v as u16) {
                 weights[v] += w;
             }
         }
@@ -1921,10 +1940,12 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
 
     let mut colors = vec![u16::MAX; n];
     let mut num_colors = 0u16;
+    let mut used_colors = vec![0u64; words];
     for v in order {
-        let mut used_colors = [0u64; 8];
+        used_colors.fill(0);
+        let adj_v = &adj[v * words..(v + 1) * words];
         for u in 0..n {
-            if test_bit(&adj[v], u as u16) && colors[u] != u16::MAX {
+            if test_bit(adj_v, u as u16) && colors[u] != u16::MAX {
                 set_bit(&mut used_colors, colors[u]);
             }
         }

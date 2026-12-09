@@ -593,6 +593,14 @@ impl IoReactor {
             }
 
             if written < bytes.len() {
+                const MAX_CONN_WRITE_BUF: usize = 4 * 1024 * 1024;
+                let rem = bytes.len() - written;
+                if conn.write_buf.len().saturating_add(rem) > MAX_CONN_WRITE_BUF {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "connection write buffer full (backpressure limit exceeded)",
+                    ));
+                }
                 conn.write_buf.extend(&bytes[written..]);
                 if !conn.write_armed {
                     poller::set_write(self.poller_fd, conn.fd, true)?;

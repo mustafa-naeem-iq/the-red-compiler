@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::actor::ActorId;
 use crate::sys::os;
-use crate::value::{intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE};
+use crate::value::{
+    intern_symbol, symbol_name, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE,
+};
 
 /// Determines whether a NIF executes inline (`Fast`) or on the Dirty-I/O pool (`DirtyIo`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,6 +504,695 @@ fn nif_sqlite_close(store: &SqliteStore, args: &[DetachedValue]) -> Result<Detac
     }))
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<DetachedValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("json max nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err("unexpected end of json".to_string());
+        };
+        match b {
+            b'n' => self.expect_lit(b"null", DetachedValue::Imm(RED_NIL)),
+            b't' => self.expect_lit(b"true", DetachedValue::Imm(RED_TRUE)),
+            b'f' => self.expect_lit(b"false", DetachedValue::Imm(RED_FALSE)),
+            b'"' => self.parse_string().map(DetachedValue::Str),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(format!("unexpected json byte '{}'", other as char)),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: DetachedValue) -> Result<DetachedValue, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err("invalid json literal".to_string())
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape in json".to_string());
+        }
+        let s = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\u escape".to_string())?;
+        self.pos += 4;
+        u32::from_str_radix(s, 16).map_err(|_| format!("invalid hex in \\u{s}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(&esc) = self.bytes.get(self.pos) else {
+                    return Err("unterminated escape in json string".to_string());
+                };
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                        out.push(ch);
+                    }
+                    other => return Err(format!("invalid json escape \\{}", other as char)),
+                }
+            } else {
+                let s = core::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid utf8 in json".to_string())?;
+                let ch = s.chars().next().unwrap();
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated json string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<DetachedValue, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        let slice = core::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid json number".to_string())?;
+        if is_float {
+            let f: f64 = slice
+                .parse()
+                .map_err(|_| format!("invalid json float '{slice}'"))?;
+            Ok(DetachedValue::Float(f))
+        } else if let Ok(n) = slice.parse::<i64>() {
+            if (-(1i64 << 62)..=(1i64 << 62) - 1).contains(&n) {
+                Ok(DetachedValue::Imm(RedValue::from_int(n).0))
+            } else {
+                Ok(DetachedValue::Float(n as f64))
+            }
+        } else {
+            let f: f64 = slice
+                .parse()
+                .map_err(|_| format!("invalid json number '{slice}'"))?;
+            Ok(DetachedValue::Float(f))
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<DetachedValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(DetachedValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(DetachedValue::Array(items));
+                }
+                _ => return Err("expected ',' or ']' in json array".to_string()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<DetachedValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(DetachedValue::Map(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err("expected string key in json object".to_string());
+            }
+            let k = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err("expected ':' after json object key".to_string());
+            }
+            self.pos += 1;
+            let v = self.parse_value(depth)?;
+            entries.push((DetachedValue::Str(k), v));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(DetachedValue::Map(entries));
+                }
+                _ => return Err("expected ',' or '}' in json object".to_string()),
+            }
+        }
+    }
+}
+
+fn json_escape_into(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use core::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_write_val(val: &DetachedValue, out: &mut String, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("json_generate max nesting depth exceeded".to_string());
+    }
+    match val {
+        DetachedValue::Imm(raw) => {
+            let rv = RedValue(*raw);
+            if rv.is_nil() {
+                out.push_str("null");
+            } else if rv.0 == RED_TRUE {
+                out.push_str("true");
+            } else if rv.0 == RED_FALSE {
+                out.push_str("false");
+            } else if let Some(n) = rv.as_int() {
+                out.push_str(&n.to_string());
+            } else if let Some(sid) = rv.as_symbol() {
+                let sname = symbol_name(sid).unwrap_or_else(|| format!("sym#{sid}"));
+                json_escape_into(&sname, out);
+            } else if let Some(pid) = rv.as_pid() {
+                out.push_str(&format!("\"#<Actor:{pid}>\""));
+            } else {
+                out.push_str("null");
+            }
+        }
+        DetachedValue::Float(f) => {
+            if f.is_finite() {
+                if f.fract() == 0.0 {
+                    out.push_str(&format!("{f:.1}"));
+                } else {
+                    out.push_str(&f.to_string());
+                }
+            } else {
+                out.push_str("null");
+            }
+        }
+        DetachedValue::Str(s) => json_escape_into(s, out),
+        DetachedValue::FrozenBin(b) => {
+            json_escape_into(&String::from_utf8_lossy(b), out);
+        }
+        DetachedValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_write_val(item, out, depth + 1)?;
+            }
+            out.push(']');
+        }
+        DetachedValue::Map(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let k_str = k.display_string();
+                json_escape_into(&k_str, out);
+                out.push(':');
+                json_write_val(v, out, depth + 1)?;
+            }
+            out.push('}');
+        }
+        DetachedValue::Object { class_id, fields } => {
+            out.push('{');
+            let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
+            json_escape_into("__class__", out);
+            out.push(':');
+            json_escape_into(&cname, out);
+            for (fid, fv) in fields {
+                out.push(',');
+                let raw_name = symbol_name(*fid).unwrap_or_else(|| format!("field#{fid}"));
+                let trimmed = raw_name.strip_prefix('@').unwrap_or(&raw_name);
+                json_escape_into(trimmed, out);
+                out.push(':');
+                json_write_val(fv, out, depth + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn nif_json_parse(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("json_parse expects (str)".to_string());
+    }
+    let src = detached_to_str(&args[0], "json_parse")?;
+    let mut p = JsonParser::new(&src);
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing characters after json value".to_string());
+    }
+    Ok(val)
+}
+
+fn nif_json_generate(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("json_generate expects (value)".to_string());
+    }
+    let mut out = String::new();
+    json_write_val(&args[0], &mut out, 0)?;
+    Ok(DetachedValue::Str(out))
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = core::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("http_parse_request expects (raw_bytes)".to_string());
+    }
+    let raw = match &args[0] {
+        DetachedValue::Str(s) => s.as_bytes(),
+        DetachedValue::FrozenBin(b) => b.as_ref(),
+        _ => return Err("http_parse_request expects string or FrozenBin".to_string()),
+    };
+
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(DetachedValue::Map(vec![(
+            DetachedValue::Str("complete".to_string()),
+            DetachedValue::Imm(RED_FALSE),
+        )]));
+    };
+
+    let head = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut req_parts = req_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("GET").to_string();
+    let target = req_parts.next().unwrap_or("/");
+    let version = req_parts.next().unwrap_or("HTTP/1.1");
+
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let mut query_entries = Vec::new();
+    if let Some(qs) = raw_query {
+        for pair in qs.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            query_entries.push((
+                DetachedValue::Str(url_decode(k)),
+                DetachedValue::Str(url_decode(v)),
+            ));
+        }
+    }
+
+    let mut header_entries = Vec::new();
+    let mut content_length: usize = 0;
+    let mut conn_hdr: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_string();
+            if kl == "content-length" {
+                content_length = vt.parse::<usize>().unwrap_or(0);
+            } else if kl == "connection" {
+                conn_hdr = Some(vt.to_ascii_lowercase());
+            }
+            header_entries.push((DetachedValue::Str(kl), DetachedValue::Str(vt)));
+        }
+    }
+
+    let rest = &raw[hdr_end + 4..];
+    let complete = rest.len() >= content_length;
+    let body_slice = &rest[..rest.len().min(content_length)];
+    let body = String::from_utf8_lossy(body_slice).into_owned();
+
+    let keep_alive = if version == "HTTP/1.0" {
+        conn_hdr
+            .as_deref()
+            .is_some_and(|c| c.contains("keep-alive"))
+    } else {
+        !conn_hdr.as_deref().is_some_and(|c| c.contains("close"))
+    };
+
+    Ok(DetachedValue::Map(vec![
+        (
+            DetachedValue::Str("method".into()),
+            DetachedValue::Str(method),
+        ),
+        (
+            DetachedValue::Str("path".into()),
+            DetachedValue::Str(url_decode(raw_path)),
+        ),
+        (
+            DetachedValue::Str("query".into()),
+            DetachedValue::Map(query_entries),
+        ),
+        (
+            DetachedValue::Str("headers".into()),
+            DetachedValue::Map(header_entries),
+        ),
+        (DetachedValue::Str("body".into()), DetachedValue::Str(body)),
+        (
+            DetachedValue::Str("keep_alive".into()),
+            DetachedValue::Imm(if keep_alive { RED_TRUE } else { RED_FALSE }),
+        ),
+        (
+            DetachedValue::Str("complete".into()),
+            DetachedValue::Imm(if complete { RED_TRUE } else { RED_FALSE }),
+        ),
+    ]))
+}
+
+#[cfg(target_os = "macos")]
+mod crypto_sys {
+    use core::ffi::c_void;
+
+    const KCCHMAC_ALG_SHA256: u32 = 2;
+
+    extern "C" {
+        fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
+        fn CCHmac(
+            algorithm: u32,
+            key: *const c_void,
+            key_length: usize,
+            data: *const c_void,
+            data_length: usize,
+            mac_out: *mut u8,
+        );
+        fn arc4random_buf(buf: *mut c_void, nbytes: usize);
+    }
+
+    pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
+        let len = u32::try_from(data.len()).map_err(|_| "sha256 input too large".to_string())?;
+        let mut out = [0u8; 32];
+        let ptr = if data.is_empty() {
+            core::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void
+        } else {
+            data.as_ptr() as *const c_void
+        };
+        unsafe {
+            CC_SHA256(ptr, len, out.as_mut_ptr());
+        }
+        Ok(out)
+    }
+
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {
+        let mut out = [0u8; 32];
+        let kptr = if key.is_empty() {
+            core::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void
+        } else {
+            key.as_ptr() as *const c_void
+        };
+        let dptr = if data.is_empty() {
+            core::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void
+        } else {
+            data.as_ptr() as *const c_void
+        };
+        unsafe {
+            CCHmac(
+                KCCHMAC_ALG_SHA256,
+                kptr,
+                key.len(),
+                dptr,
+                data.len(),
+                out.as_mut_ptr(),
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
+        if !buf.is_empty() {
+            unsafe {
+                arc4random_buf(buf.as_mut_ptr() as *mut c_void, buf.len());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod crypto_sys {
+    use core::ffi::{c_char, c_int, c_uint, c_void};
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::sync::OnceLock;
+
+    use crate::sys::os;
+
+    type Sha256Fn = unsafe extern "C" fn(d: *const u8, n: usize, md: *mut u8) -> *mut u8;
+    type EvpSha256Fn = unsafe extern "C" fn() -> *const c_void;
+    type HmacFn = unsafe extern "C" fn(
+        evp_md: *const c_void,
+        key: *const c_void,
+        key_len: c_int,
+        d: *const u8,
+        n: usize,
+        md: *mut u8,
+        md_len: *mut c_uint,
+    ) -> *mut u8;
+
+    struct LibCryptoApi {
+        sha256: Sha256Fn,
+        evp_sha256: EvpSha256Fn,
+        hmac: HmacFn,
+    }
+
+    static LIBCRYPTO: OnceLock<Result<LibCryptoApi, String>> = OnceLock::new();
+
+    fn load_api() -> Result<&'static LibCryptoApi, String> {
+        let res = LIBCRYPTO.get_or_init(|| {
+            let candidates = ["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"];
+            let mut handle = core::ptr::null_mut();
+            for name in candidates {
+                let c = CString::new(name).unwrap();
+                let h = unsafe { os::dlopen(c.as_ptr(), os::RTLD_LAZY | os::RTLD_LOCAL) };
+                if !h.is_null() {
+                    handle = h;
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return Err("failed to load libcrypto.so".to_string());
+            }
+            let s1 = CString::new("SHA256").unwrap();
+            let s2 = CString::new("EVP_sha256").unwrap();
+            let s3 = CString::new("HMAC").unwrap();
+            unsafe {
+                let p1 = os::dlsym(handle, s1.as_ptr() as *const c_char);
+                let p2 = os::dlsym(handle, s2.as_ptr() as *const c_char);
+                let p3 = os::dlsym(handle, s3.as_ptr() as *const c_char);
+                if p1.is_null() || p2.is_null() || p3.is_null() {
+                    return Err("missing SHA256/HMAC symbols in libcrypto".to_string());
+                }
+                Ok(LibCryptoApi {
+                    sha256: core::mem::transmute::<*mut c_void, Sha256Fn>(p1),
+                    evp_sha256: core::mem::transmute::<*mut c_void, EvpSha256Fn>(p2),
+                    hmac: core::mem::transmute::<*mut c_void, HmacFn>(p3),
+                })
+            }
+        });
+        res.as_ref().map_err(|e| e.clone())
+    }
+
+    pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
+        let api = load_api()?;
+        let mut out = [0u8; 32];
+        unsafe {
+            (api.sha256)(data.as_ptr(), data.len(), out.as_mut_ptr());
+        }
+        Ok(out)
+    }
+
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {
+        let api = load_api()?;
+        let mut out = [0u8; 32];
+        let mut out_len: c_uint = 32;
+        let klen = c_int::try_from(key.len()).map_err(|_| "hmac key too long".to_string())?;
+        unsafe {
+            let md = (api.evp_sha256)();
+            (api.hmac)(
+                md,
+                key.as_ptr() as *const c_void,
+                klen,
+                data.as_ptr(),
+                data.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("failed to read /dev/urandom: {e}"))?;
+        Ok(())
+    }
+}
+
+fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
+fn extract_str_or_sym(v: &DetachedValue, fn_name: &str, idx: usize) -> Result<String, String> {
+    match v {
+        DetachedValue::Str(s) => Ok(s.clone()),
+        DetachedValue::Imm(raw) => RedValue(*raw)
+            .as_symbol()
+            .and_then(symbol_name)
+            .ok_or_else(|| format!("{fn_name}: arg {idx} must be String or Symbol")),
+        _ => Err(format!("{fn_name}: arg {idx} must be String or Symbol")),
+    }
+}
+
+fn nif_crypto_sha256(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("crypto_sha256 expects 1 argument (data)".to_string());
+    }
+    let s = extract_str_or_sym(&args[0], "crypto_sha256", 0)?;
+    let digest = crypto_sys::sha256(s.as_bytes())?;
+    Ok(DetachedValue::Str(to_hex_lower(&digest)))
+}
+
+fn nif_crypto_hmac_sha256(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 2 {
+        return Err("crypto_hmac_sha256 expects 2 arguments (key, data)".to_string());
+    }
+    let key = extract_str_or_sym(&args[0], "crypto_hmac_sha256", 0)?;
+    let data = extract_str_or_sym(&args[1], "crypto_hmac_sha256", 1)?;
+    let mac = crypto_sys::hmac_sha256(key.as_bytes(), data.as_bytes())?;
+    Ok(DetachedValue::Str(to_hex_lower(&mac)))
+}
+
+fn nif_crypto_random_hex(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("crypto_random_hex expects 1 integer argument (n_bytes)".to_string());
+    }
+    let n = match args[0] {
+        DetachedValue::Imm(raw) => RedValue(raw)
+            .as_int()
+            .ok_or_else(|| "crypto_random_hex: argument must be Fixnum".to_string())?,
+        _ => return Err("crypto_random_hex: argument must be Fixnum".to_string()),
+    };
+    if !(0..=65_536).contains(&n) {
+        return Err("crypto_random_hex: n_bytes must be between 0 and 65536".to_string());
+    }
+    let mut buf = vec![0u8; n as usize];
+    crypto_sys::random_bytes(&mut buf)?;
+    Ok(DetachedValue::Str(to_hex_lower(&buf)))
+}
+
 pub(crate) struct NifRegistry {
     entries: Mutex<HashMap<String, (NifKind, NifFn)>>,
     _sqlite_store: Arc<SqliteStore>,
@@ -547,6 +1238,37 @@ impl NifRegistry {
             "sqlite_close",
             NifKind::Fast,
             Arc::new(move |args| nif_sqlite_close(&s_close, args)),
+        );
+
+        reg.register(
+            "json_parse",
+            NifKind::Fast,
+            Arc::new(|args| nif_json_parse(args)),
+        );
+        reg.register(
+            "json_generate",
+            NifKind::Fast,
+            Arc::new(|args| nif_json_generate(args)),
+        );
+        reg.register(
+            "http_parse_request",
+            NifKind::Fast,
+            Arc::new(|args| nif_http_parse_request(args)),
+        );
+        reg.register(
+            "crypto_sha256",
+            NifKind::Fast,
+            Arc::new(|args| nif_crypto_sha256(args)),
+        );
+        reg.register(
+            "crypto_hmac_sha256",
+            NifKind::Fast,
+            Arc::new(|args| nif_crypto_hmac_sha256(args)),
+        );
+        reg.register(
+            "crypto_random_hex",
+            NifKind::Fast,
+            Arc::new(|args| nif_crypto_random_hex(args)),
         );
 
         reg

@@ -846,6 +846,193 @@ impl ActorHeap {
         }
     }
 
+    pub fn obj_class_id(&self, v: RedValue) -> Option<u32> {
+        match self.get(v) {
+            Some(HeapObject::Object { class_id, .. }) => Some(*class_id),
+            _ => None,
+        }
+    }
+
+    pub fn str_split(&mut self, s: RedValue, sep: RedValue) -> Result<RedValue, HeapError> {
+        let src = self.str_bytes(s)?.to_string();
+        let parts: Vec<String> = if sep.is_nil() {
+            src.split_whitespace().map(|p| p.to_string()).collect()
+        } else {
+            let delim = self.str_bytes(sep)?.to_string();
+            if delim.is_empty() {
+                src.chars().map(|c| c.to_string()).collect()
+            } else {
+                src.split(&delim).map(|p| p.to_string()).collect()
+            }
+        };
+        let mut handles = Vec::with_capacity(parts.len());
+        for part in parts {
+            handles.push(self.alloc_str(part)?);
+        }
+        self.alloc_array(handles)
+    }
+
+    pub fn str_strip(&mut self, s: RedValue) -> Result<RedValue, HeapError> {
+        let trimmed = self.str_bytes(s)?.trim().to_string();
+        self.alloc_str(trimmed)
+    }
+
+    pub fn arr_join(&mut self, arr: RedValue, sep: RedValue) -> Result<RedValue, HeapError> {
+        let sep_str = if sep.is_nil() {
+            String::new()
+        } else {
+            self.str_bytes(sep)?.to_string()
+        };
+        let items = match self.get(arr).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(v) => v.clone(),
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        let mut out = String::new();
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str(&sep_str);
+            }
+            out.push_str(&self.format_value(item));
+        }
+        self.alloc_str(out)
+    }
+
+    pub fn str_starts_with(&self, s: RedValue, prefix: RedValue) -> Result<bool, HeapError> {
+        let h = self.str_raw_bytes(s)?;
+        let p = self.str_raw_bytes(prefix)?;
+        Ok(h.starts_with(p))
+    }
+
+    pub fn str_ends_with(&self, s: RedValue, suffix: RedValue) -> Result<bool, HeapError> {
+        let h = self.str_raw_bytes(s)?;
+        let suf = self.str_raw_bytes(suffix)?;
+        Ok(h.ends_with(suf))
+    }
+
+    pub fn str_replace(
+        &mut self,
+        s: RedValue,
+        from: RedValue,
+        to: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        let src = self.str_bytes(s)?.to_string();
+        let pat = self.str_bytes(from)?.to_string();
+        let rep = self.str_bytes(to)?.to_string();
+        let replaced = if pat.is_empty() {
+            src
+        } else {
+            src.replace(&pat, &rep)
+        };
+        self.alloc_str(replaced)
+    }
+
+    pub fn val_to_i(&self, v: RedValue) -> Result<RedValue, HeapError> {
+        if v.is_int() {
+            return Ok(v);
+        }
+        if v.is_nil() || v.0 == RED_FALSE {
+            return Ok(RedValue::from_int(0));
+        }
+        if v.0 == RED_TRUE {
+            return Ok(RedValue::from_int(1));
+        }
+        match self.get(v) {
+            Some(HeapObject::Float(f)) => Ok(RedValue::from_int(*f as i64)),
+            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => {
+                let s = self.str_bytes(v)?.trim_start();
+                let mut end = 0usize;
+                for (i, b) in s.bytes().enumerate() {
+                    if i == 0 && (b == b'+' || b == b'-') {
+                        end = 1;
+                    } else if b.is_ascii_digit() {
+                        end = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let n = if end > 0 {
+                    s[..end].parse::<i64>().unwrap_or(0)
+                } else {
+                    0
+                };
+                Ok(RedValue::from_int(n))
+            }
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn val_to_f(&mut self, v: RedValue) -> Result<RedValue, HeapError> {
+        let f = if let Some(n) = v.as_int() {
+            n as f64
+        } else if v.is_nil() || v.0 == RED_FALSE {
+            0.0
+        } else if v.0 == RED_TRUE {
+            1.0
+        } else {
+            match self.get(v) {
+                Some(HeapObject::Float(val)) => *val,
+                Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => {
+                    self.str_bytes(v)?.trim().parse::<f64>().unwrap_or(0.0)
+                }
+                _ => return Err(HeapError::TypeMismatch),
+            }
+        };
+        self.alloc_float(f)
+    }
+
+    pub fn map_keys(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
+        let keys: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(entries) => entries.iter().map(|&(k, _)| k).collect(),
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        self.alloc_array(keys)
+    }
+
+    pub fn map_values(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
+        let vals: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(entries) => entries.iter().map(|&(_, v)| v).collect(),
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        self.alloc_array(vals)
+    }
+
+    pub fn map_has_key(&self, map: RedValue, key: RedValue) -> Result<bool, HeapError> {
+        let entries = match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(e) => e,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        Ok(entries.iter().any(|&(k, _)| self.values_equal(k, key)))
+    }
+
+    pub fn map_delete(&mut self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
+        let idx = map.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let entries_len = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(e) => e.len(),
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        let mut found_pos = None;
+        for pos in 0..entries_len {
+            let ek = match &self.objects[idx] {
+                HeapObject::Map(e) => e[pos].0,
+                _ => unreachable!(),
+            };
+            if self.values_equal(ek, key) {
+                found_pos = Some(pos);
+                break;
+            }
+        }
+        if let Some(pos) = found_pos {
+            if let HeapObject::Map(e) = &mut self.objects[idx] {
+                return Ok(e.remove(pos).1);
+            }
+        }
+        Ok(RedValue::nil())
+    }
+
+    pub fn val_empty(&self, v: RedValue) -> Result<bool, HeapError> {
+        Ok(self.val_len(v)? == 0)
+    }
+
     pub fn detach(&self, v: RedValue) -> Result<DetachedValue, HeapError> {
         self.detach_depth(v, 0)
     }

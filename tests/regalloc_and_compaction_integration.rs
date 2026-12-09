@@ -332,3 +332,132 @@ fn test_x86_64_regalloc_plan_uses_five_callee_saved_and_spills_rest() {
     assert!(!machine_code.is_empty());
     assert!(machine_code.contains(&0xC3));
 }
+
+#[test]
+fn test_large_frame_650_vregs_coalesce_and_native_exec() {
+    // 1) Function with 650 simultaneously live VRegs (> 512 VRegs, frame > 4080 bytes).
+    let mut b = IrBuilder::new();
+    let base = b.param(0);
+    let mut regs = Vec::with_capacity(650);
+    for _ in 0..650 {
+        regs.push(b.const_i64(1));
+    }
+    let mut acc = base;
+    for r in regs {
+        acc = b.add(acc, r);
+    }
+    b.ret(acc);
+    let big = b.build().expect("valid >4080B IR function");
+    assert!(
+        big.frame_bytes() > 4080 && big.frame_bytes() <= red_compiler::ir::MAX_FRAME_BYTES,
+        "unexpected frame_bytes={}",
+        big.frame_bytes()
+    );
+
+    let coalesced = red_compiler::opt::coalesce_vregs(&big);
+    assert!(
+        coalesced.num_vregs >= 650,
+        "expected >= 650 simultaneously live VRegs after coalesce, got {}",
+        coalesced.num_vregs
+    );
+    assert!(coalesced.frame_bytes() > 4080);
+
+    let slab = temp_slab_path("large_frame");
+    let _ = std::fs::remove_file(&slab);
+    let mut engine = CodeKvEngine::open(&slab, 16, 128 * 1024).unwrap();
+    engine
+        .paint_ir(
+            0,
+            SlotKey::from_parts("m18_large", b"big650", 1),
+            CoatQuality::Sealed,
+            &[],
+            &big,
+        )
+        .expect("paint >4080B frame");
+    assert_eq!(engine.call(0, 100, 0, 0), (750, 0));
+
+    // 2) Sequential 700 non-overlapping temps must coalesce well below 512 VRegs.
+    let mut b2 = IrBuilder::new();
+    let mut running = b2.param(0);
+    for i in 1..=700i64 {
+        let c = b2.const_i64(i);
+        running = b2.add(running, c);
+    }
+    b2.ret(running);
+    let seq_fn = b2.build().unwrap();
+    assert!(seq_fn.num_vregs > 700);
+    let seq_coalesced = red_compiler::opt::coalesce_vregs(&seq_fn);
+    assert!(
+        seq_coalesced.num_vregs < 16,
+        "expected sequential temps to coalesce < 16 VRegs, got {}",
+        seq_coalesced.num_vregs
+    );
+    engine
+        .paint_ir(
+            1,
+            SlotKey::from_parts("m18_large", b"seq700", 1),
+            CoatQuality::Sealed,
+            &[],
+            &seq_fn,
+        )
+        .expect("paint seq700");
+    assert_eq!(engine.call(1, 0, 0, 0), (700 * 701 / 2, 0));
+    let _ = std::fs::remove_file(&slab);
+}
+
+#[test]
+fn test_concurrent_multi_engine_warm_red_dust_reload() {
+    let seed_slab = temp_slab_path("warm_seed");
+    let _ = std::fs::remove_file(&seed_slab);
+    let src = r#"
+def helper_a(x)
+  x * 3 + 1
+end
+
+def helper_b(x)
+  helper_a(x) + 10
+end
+
+def main(state, msg)
+  helper_b(msg)
+end
+"#;
+
+    {
+        let sys = red_compiler::ActorSystem::open(&seed_slab, 16, 128 * 1024, 2, 2000).unwrap();
+        let cold = red_compiler::load_ruby_program(&sys, src, CoatQuality::Sealed).unwrap();
+        assert_eq!(cold.cold_compiled, 3);
+        assert_eq!(cold.warm_hits, 0);
+    }
+    let seed_bytes = std::fs::read(&seed_slab).expect("read seed red.dust");
+    let _ = std::fs::remove_file(&seed_slab);
+
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let bytes = seed_bytes.clone();
+        handles.push(std::thread::spawn(move || {
+            let p = temp_slab_path(&format!("warm_t{tid}"));
+            std::fs::write(&p, &bytes).expect("write thread red.dust copy");
+            let sys = red_compiler::ActorSystem::open(&p, 16, 128 * 1024, 2, 2000).unwrap();
+            let warm = red_compiler::load_ruby_program(&sys, src, CoatQuality::Sealed).unwrap();
+            assert_eq!(warm.cold_compiled, 0, "thread {tid} must not recompile");
+            assert_eq!(warm.warm_hits, 3, "thread {tid} expected 3 warm hits");
+
+            let out = red_compiler::run_ruby_main(
+                &sys,
+                &warm,
+                red_compiler::DetachedValue::Imm(red_compiler::RedValue::from_int(7).0),
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                red_compiler::DetachedValue::Imm(red_compiler::RedValue::from_int(32).0)
+            );
+            let _ = std::fs::remove_file(&p);
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+}

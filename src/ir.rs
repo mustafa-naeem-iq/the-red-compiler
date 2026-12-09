@@ -137,6 +137,8 @@ pub struct IrFunction {
     pub insts: Vec<Inst>,
 }
 
+pub const MAX_FRAME_BYTES: usize = 32_752;
+
 impl IrFunction {
     pub fn frame_bytes(&self) -> usize {
         ((3 + self.num_vregs as usize) * 8 + 15) & !15
@@ -146,7 +148,7 @@ impl IrFunction {
         if self.insts.is_empty() {
             return Err(IrError::EmptyFunction);
         }
-        if self.frame_bytes() > 4080 {
+        if self.frame_bytes() > MAX_FRAME_BYTES {
             return Err(IrError::TooManyFrameSlots);
         }
 

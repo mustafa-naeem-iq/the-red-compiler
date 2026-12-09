@@ -270,7 +270,12 @@ mod aarch64 {
         for (i, &reg) in saved_regs.iter().enumerate() {
             ldr_sp(out, reg, (3 + i) * 8);
         }
-        emit_u32(out, 0x9100_03FF | ((frame_bytes as u32) << 10)); // add sp, sp, #frame
+        if frame_bytes <= 4080 {
+            emit_u32(out, 0x9100_03FF | ((frame_bytes as u32) << 10)); // add sp, sp, #frame
+        } else {
+            mov_imm64(out, 11, frame_bytes as u64);
+            emit_u32(out, 0x8B2B_63FF); // add sp, sp, x11, uxtx
+        }
         emit_u32(out, 0xA8C1_7BFD); // ldp x29, x30, [sp], #16
         emit_u32(out, 0xD65F_03C0); // ret
     }
@@ -287,7 +292,12 @@ mod aarch64 {
         // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #frame
         emit_u32(&mut out, 0xA9BF_7BFD);
         emit_u32(&mut out, 0x9100_03FD);
-        emit_u32(&mut out, 0xD100_03FF | ((frame_bytes as u32) << 10));
+        if frame_bytes <= 4080 {
+            emit_u32(&mut out, 0xD100_03FF | ((frame_bytes as u32) << 10));
+        } else {
+            mov_imm64(&mut out, 11, frame_bytes as u64);
+            emit_u32(&mut out, 0xCB2B_63FF); // sub sp, sp, x11, uxtx
+        }
         str_sp(&mut out, 0, 0);
         str_sp(&mut out, 1, 8);
         str_sp(&mut out, 2, 16);

@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -19,7 +19,7 @@ use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
 use crate::value::{
     intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
-    RED_FALSE, RED_NIL, RED_TRUE,
+    RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
 };
 use crate::yarv::{compile_yarv_with_runtime, parse_yarv_text};
 use crate::zend::{compile_zend_with_runtime, parse_zend_text};
@@ -82,11 +82,33 @@ pub const ACTOR_HELPER_RUBY_SUB: u16 = 54;
 pub const ACTOR_HELPER_RUBY_MUL: u16 = 55;
 pub const ACTOR_HELPER_RUBY_DIV: u16 = 56;
 pub const ACTOR_HELPER_RUBY_LT: u16 = 57;
+pub const ACTOR_HELPER_POP_ARG: u16 = 58;
+pub const ACTOR_HELPER_OBJ_CLASS: u16 = 59;
+pub const ACTOR_HELPER_RAISE: u16 = 60;
+pub const ACTOR_HELPER_RESCUE_ENTER: u16 = 61;
+pub const ACTOR_HELPER_RESCUE_EXIT: u16 = 62;
+pub const ACTOR_HELPER_TAKE_EXC: u16 = 63;
+pub const ACTOR_HELPER_HAS_EXC: u16 = 64;
+pub const ACTOR_HELPER_STR_SPLIT: u16 = 65;
+pub const ACTOR_HELPER_STR_STRIP: u16 = 66;
+pub const ACTOR_HELPER_ARR_JOIN: u16 = 67;
+pub const ACTOR_HELPER_STR_STARTS_WITH: u16 = 68;
+pub const ACTOR_HELPER_STR_ENDS_WITH: u16 = 69;
+pub const ACTOR_HELPER_STR_REPLACE: u16 = 70;
+pub const ACTOR_HELPER_TO_I: u16 = 71;
+pub const ACTOR_HELPER_TO_F: u16 = 72;
+pub const ACTOR_HELPER_MAP_KEYS: u16 = 73;
+pub const ACTOR_HELPER_MAP_VALUES: u16 = 74;
+pub const ACTOR_HELPER_MAP_DELETE: u16 = 75;
+pub const ACTOR_HELPER_EMPTY: u16 = 76;
+pub const ACTOR_HELPER_HAS_KEY: u16 = 77;
+pub const ACTOR_HELPER_LINK: u16 = 78;
+pub const ACTOR_HELPER_TRAP_EXIT: u16 = 79;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
 pub const ACTOR_ABORT_SENTINEL: i64 = i64::MIN + 0x24;
-const MAX_ARG_STACK: usize = 64;
+const MAX_ARG_STACK: usize = 256;
 const MAX_PREEMPT_YIELD_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -129,7 +151,10 @@ pub struct SupervisorGroupId(pub u64);
 pub enum RestartStrategy {
     OneForOne,
     OneForAll,
+    RestForOne,
 }
+
+const DEFAULT_MAX_MAILBOX_SIZE: usize = 10_000;
 
 struct SupervisorGroup {
     strategy: RestartStrategy,
@@ -148,6 +173,7 @@ pub struct ActorMetrics {
     pub supervisor_restarts: u64,
     pub nif_sync_calls: u64,
     pub nif_async_calls: u64,
+    pub mailbox_drops: u64,
 }
 
 struct Actor {
@@ -155,11 +181,14 @@ struct Actor {
     state: i64,
     heap: ActorHeap,
     mailbox: VecDeque<ActorMessage>,
+    max_mailbox_size: usize,
     status: ActorStatus,
     killed: Arc<AtomicBool>,
     max_total_reductions: Option<u64>,
     used_reductions: u64,
     monitors: Vec<ActorId>,
+    links: HashSet<ActorId>,
+    trap_exit: bool,
     supervisor: Option<SupervisorPolicy>,
     sup_group: Option<SupervisorGroupId>,
 }
@@ -173,6 +202,7 @@ struct AtomicActorMetrics {
     supervisor_restarts: AtomicU64,
     nif_sync_calls: AtomicU64,
     nif_async_calls: AtomicU64,
+    mailbox_drops: AtomicU64,
 }
 
 impl AtomicActorMetrics {
@@ -186,6 +216,7 @@ impl AtomicActorMetrics {
             supervisor_restarts: AtomicU64::new(0),
             nif_sync_calls: AtomicU64::new(0),
             nif_async_calls: AtomicU64::new(0),
+            mailbox_drops: AtomicU64::new(0),
         }
     }
 
@@ -199,6 +230,7 @@ impl AtomicActorMetrics {
             supervisor_restarts: self.supervisor_restarts.load(Ordering::Relaxed),
             nif_sync_calls: self.nif_sync_calls.load(Ordering::Relaxed),
             nif_async_calls: self.nif_async_calls.load(Ordering::Relaxed),
+            mailbox_drops: self.mailbox_drops.load(Ordering::Relaxed),
         }
     }
 }
@@ -213,6 +245,8 @@ struct ActorExecCtx<'a> {
     used_reductions: u64,
     crashed: Option<ExitReason>,
     yield_depth: u8,
+    rescue_depth: u32,
+    exception_pending: Option<RedValue>,
 }
 
 static MRI_CATALOG: OnceLock<RuntimeCatalog> = OnceLock::new();
@@ -910,6 +944,181 @@ unsafe extern "C" fn helper_ruby_lt(ctx: *mut VmContext, a: i64, b: i64) -> i64 
         .unwrap_or_else(|_| fail_actor(ctx, e, -12))
 }
 
+unsafe extern "C" fn helper_pop_arg(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.arg_stack.pop().unwrap_or(RED_UNDEF)
+}
+
+unsafe extern "C" fn helper_obj_class(ctx: *mut VmContext, obj: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    match e.heap.obj_class_id(RedValue(obj)) {
+        Some(cid) => RedValue::from_symbol(cid).0,
+        None => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_raise(ctx: *mut VmContext, msg: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    if e.rescue_depth > 0 {
+        e.exception_pending = Some(RedValue(msg));
+        RED_UNDEF
+    } else {
+        fail_actor(ctx, e, -20)
+    }
+}
+
+unsafe extern "C" fn helper_rescue_enter(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.rescue_depth = e.rescue_depth.saturating_add(1);
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_rescue_exit(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.rescue_depth = e.rescue_depth.saturating_sub(1);
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_take_exc(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.exception_pending
+        .take()
+        .map(|rv| rv.0)
+        .unwrap_or(RED_UNDEF)
+}
+
+unsafe extern "C" fn helper_has_exc(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    RedValue::from_bool(e.exception_pending.is_some()).0
+}
+
+unsafe extern "C" fn helper_str_split(ctx: *mut VmContext, s: i64, sep: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_split(RedValue(s), RedValue(sep))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_strip(ctx: *mut VmContext, s: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_strip(RedValue(s))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_arr_join(ctx: *mut VmContext, arr: i64, sep: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .arr_join(RedValue(arr), RedValue(sep))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_str_starts_with(ctx: *mut VmContext, s: i64, p: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_starts_with(RedValue(s), RedValue(p))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_ends_with(ctx: *mut VmContext, s: i64, p: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_ends_with(RedValue(s), RedValue(p))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_replace(ctx: *mut VmContext, s: i64, pat: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(rep) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    e.heap
+        .str_replace(RedValue(s), RedValue(pat), RedValue(rep))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_to_i(ctx: *mut VmContext, v: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .val_to_i(RedValue(v))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_to_f(ctx: *mut VmContext, v: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .val_to_f(RedValue(v))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_map_keys(ctx: *mut VmContext, m: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_keys(RedValue(m))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_values(ctx: *mut VmContext, m: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_values(RedValue(m))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_delete(ctx: *mut VmContext, m: i64, k: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_delete(RedValue(m), RedValue(k))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_empty(ctx: *mut VmContext, v: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .val_empty(RedValue(v))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_has_key(ctx: *mut VmContext, m: i64, k: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_has_key(RedValue(m), RedValue(k))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_link(ctx: *mut VmContext, target_pid: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(raw) = RedValue(target_pid).as_pid().or_else(|| {
+        RedValue(target_pid)
+            .as_int()
+            .and_then(|v| if v >= 0 { Some(v as u64) } else { None })
+    }) else {
+        return fail_actor(ctx, e, -12);
+    };
+    let ok = e.system.link(e.pid, ActorId(raw));
+    RedValue::from_bool(ok).0
+}
+
+unsafe extern "C" fn helper_trap_exit(ctx: *mut VmContext, flag: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let enabled = RedValue(flag).is_ruby_truthy();
+    let ok = e.system.set_trap_exit(e.pid, enabled);
+    RedValue::from_bool(ok).0
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -994,7 +1203,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 58] = [
+        let helpers: [SlotFn; 80] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1053,6 +1262,28 @@ impl ActorSystem {
             helper_ruby_mul,
             helper_ruby_div,
             helper_ruby_lt,
+            helper_pop_arg,
+            helper_obj_class,
+            helper_raise,
+            helper_rescue_enter,
+            helper_rescue_exit,
+            helper_take_exc,
+            helper_has_exc,
+            helper_str_split,
+            helper_str_strip,
+            helper_arr_join,
+            helper_str_starts_with,
+            helper_str_ends_with,
+            helper_str_replace,
+            helper_to_i,
+            helper_to_f,
+            helper_map_keys,
+            helper_map_values,
+            helper_map_delete,
+            helper_empty,
+            helper_has_key,
+            helper_link,
+            helper_trap_exit,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -1181,6 +1412,18 @@ impl ActorSystem {
 
     pub fn monitor(&self, watcher: ActorId, target: ActorId) -> bool {
         self.inner.monitor(watcher, target)
+    }
+
+    pub fn link(&self, a: ActorId, b: ActorId) -> bool {
+        self.inner.link(a, b)
+    }
+
+    pub fn set_trap_exit(&self, pid: ActorId, enabled: bool) -> bool {
+        self.inner.set_trap_exit(pid, enabled)
+    }
+
+    pub fn set_max_mailbox(&self, pid: ActorId, cap: usize) -> bool {
+        self.inner.set_max_mailbox(pid, cap)
     }
 
     pub fn send(&self, from: ActorId, to: ActorId, value: i64) -> bool {
@@ -1520,7 +1763,7 @@ impl ActorSystemInner {
                     }),
                     Some(gid),
                 ),
-                RestartStrategy::OneForAll => {
+                RestartStrategy::OneForAll | RestartStrategy::RestForOne => {
                     self.spawn_internal(slot_id, init_state, None, None, Some(gid))
                 }
             };
@@ -1643,11 +1886,14 @@ impl ActorSystemInner {
             state: init_state,
             heap: ActorHeap::new(),
             mailbox: VecDeque::new(),
+            max_mailbox_size: DEFAULT_MAX_MAILBOX_SIZE,
             status: ActorStatus::Waiting,
             killed: Arc::new(AtomicBool::new(false)),
             max_total_reductions,
             used_reductions: 0,
             monitors: Vec::new(),
+            links: HashSet::new(),
+            trap_exit: false,
             supervisor,
             sup_group,
         }));
@@ -1672,6 +1918,143 @@ impl ActorSystemInner {
         true
     }
 
+    fn exit_reason_code(reason: ExitReason) -> i64 {
+        match reason {
+            ExitReason::Normal => 0,
+            ExitReason::Killed => -9,
+            ExitReason::ReductionLimit => -10,
+            ExitReason::Crashed(c) => c,
+        }
+    }
+
+    fn exit_message(dead_pid: ActorId, reason: ExitReason) -> DetachedValue {
+        DetachedValue::Array(vec![
+            DetachedValue::Str("EXIT".to_string()),
+            DetachedValue::Imm(RedValue::from_pid(dead_pid.0).0),
+            DetachedValue::Imm(RedValue::from_int(Self::exit_reason_code(reason)).0),
+        ])
+    }
+
+    fn deliver_exit_signal(&self, dead_pid: ActorId, reason: ExitReason, target: ActorId) {
+        let target_arc = self.actors.lock().unwrap().get(&target).cloned();
+        let Some(arc) = target_arc else {
+            return;
+        };
+        let trap = {
+            let mut actor = arc.lock().unwrap();
+            actor.links.remove(&dead_pid);
+            if matches!(actor.status, ActorStatus::Dead(_)) {
+                return;
+            }
+            actor.trap_exit
+        };
+        if trap {
+            let _ = self.send_detached(dead_pid, target, Self::exit_message(dead_pid, reason));
+        } else {
+            let _ = self.kill(target);
+        }
+    }
+
+    fn notify_links(&self, dead_pid: ActorId, reason: ExitReason, links: HashSet<ActorId>) {
+        for peer in links {
+            self.deliver_exit_signal(dead_pid, reason, peer);
+        }
+    }
+
+    pub fn set_trap_exit(&self, pid: ActorId, enabled: bool) -> bool {
+        let Some(arc) = self.actors.lock().unwrap().get(&pid).cloned() else {
+            return false;
+        };
+        let mut actor = arc.lock().unwrap();
+        if matches!(actor.status, ActorStatus::Dead(_)) {
+            return false;
+        }
+        actor.trap_exit = enabled;
+        true
+    }
+
+    pub fn set_max_mailbox(&self, pid: ActorId, cap: usize) -> bool {
+        let Some(arc) = self.actors.lock().unwrap().get(&pid).cloned() else {
+            return false;
+        };
+        let mut actor = arc.lock().unwrap();
+        if matches!(actor.status, ActorStatus::Dead(_)) {
+            return false;
+        }
+        actor.max_mailbox_size = cap.max(1);
+        true
+    }
+
+    pub fn link(&self, a: ActorId, b: ActorId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (arc_a, arc_b) = {
+            let map = self.actors.lock().unwrap();
+            (map.get(&a).cloned(), map.get(&b).cloned())
+        };
+        let (arc_a, arc_b) = match (arc_a, arc_b) {
+            (Some(a_arc), Some(b_arc)) => (a_arc, b_arc),
+            (Some(_), None) => {
+                self.deliver_exit_signal(b, ExitReason::Crashed(-1), a);
+                return false;
+            }
+            (None, Some(_)) => {
+                self.deliver_exit_signal(a, ExitReason::Crashed(-1), b);
+                return false;
+            }
+            (None, None) => return false,
+        };
+
+        enum LinkOutcome {
+            Linked,
+            ADead(ExitReason),
+            BDead(ExitReason),
+            BothDead,
+        }
+
+        let outcome = {
+            let (first, second, a_is_first) = if a.0 < b.0 {
+                (&arc_a, &arc_b, true)
+            } else {
+                (&arc_b, &arc_a, false)
+            };
+            let mut g1 = first.lock().unwrap();
+            let mut g2 = second.lock().unwrap();
+            let (ga, gb) = if a_is_first {
+                (&mut *g1, &mut *g2)
+            } else {
+                (&mut *g2, &mut *g1)
+            };
+            match (ga.status, gb.status) {
+                (ActorStatus::Dead(ra), ActorStatus::Dead(_rb)) => {
+                    let _ = ra;
+                    LinkOutcome::BothDead
+                }
+                (ActorStatus::Dead(ra), _) => LinkOutcome::ADead(ra),
+                (_, ActorStatus::Dead(rb)) => LinkOutcome::BDead(rb),
+                _ => {
+                    ga.links.insert(b);
+                    gb.links.insert(a);
+                    LinkOutcome::Linked
+                }
+            }
+        };
+
+        match outcome {
+            LinkOutcome::Linked => true,
+            LinkOutcome::ADead(ra) => {
+                self.deliver_exit_signal(a, ra, b);
+                false
+            }
+            LinkOutcome::BDead(rb) => {
+                self.deliver_exit_signal(b, rb, a);
+                false
+            }
+            LinkOutcome::BothDead => false,
+        }
+    }
+
     pub fn send(&self, from: ActorId, to: ActorId, value: i64) -> bool {
         self.send_detached(from, to, DetachedValue::Imm(value))
     }
@@ -1686,6 +2069,11 @@ impl ActorSystemInner {
             let mut actor = arc.lock().unwrap();
             if matches!(actor.status, ActorStatus::Dead(_)) || actor.killed.load(Ordering::Acquire)
             {
+                return false;
+            }
+            if actor.mailbox.len() >= actor.max_mailbox_size {
+                drop(actor);
+                self.metrics.mailbox_drops.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             actor.mailbox.push_back(ActorMessage { from, payload });
@@ -1710,7 +2098,7 @@ impl ActorSystemInner {
             return false;
         };
 
-        let monitors_to_notify = {
+        let (monitors_to_notify, links_to_notify) = {
             let mut actor = arc.lock().unwrap();
             if matches!(actor.status, ActorStatus::Dead(_)) {
                 return false;
@@ -1720,7 +2108,10 @@ impl ActorSystemInner {
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
                 actor.heap.clear();
                 actor.mailbox.clear();
-                std::mem::take(&mut actor.monitors)
+                (
+                    std::mem::take(&mut actor.monitors),
+                    std::mem::take(&mut actor.links),
+                )
             } else {
                 return true;
             }
@@ -1731,6 +2122,7 @@ impl ActorSystemInner {
         for watcher in monitors_to_notify {
             let _ = self.send(pid, watcher, Self::down_message(pid));
         }
+        self.notify_links(pid, ExitReason::Killed, links_to_notify);
         true
     }
 
@@ -1935,6 +2327,8 @@ impl ActorSystemInner {
                     used_reductions,
                     crashed: None,
                     yield_depth,
+                    rescue_depth: 0,
+                    exception_pending: None,
                 };
 
                 let slice_budget = self.reductions_per_slice as i64;
@@ -1973,6 +2367,8 @@ impl ActorSystemInner {
                     Some(ExitReason::Killed)
                 } else if res == ACTOR_ABORT_SENTINEL {
                     Some(ExitReason::Crashed(-1))
+                } else if ectx.exception_pending.is_some() {
+                    Some(ExitReason::Crashed(-20))
                 } else {
                     None
                 };
@@ -1984,7 +2380,7 @@ impl ActorSystemInner {
                 enum NextStep {
                     RequeueSameTurn,
                     Idle,
-                    Dead(Vec<ActorId>),
+                    Dead(ExitReason, Vec<ActorId>, HashSet<ActorId>),
                     GroupCrash {
                         gid: SupervisorGroupId,
                         reason: ExitReason,
@@ -1998,18 +2394,19 @@ impl ActorSystemInner {
                     if let Some(reason) = fail_reason {
                         self.metrics.crashes.fetch_add(1, Ordering::Relaxed);
                         actor.heap.clear();
-                        let one_for_all_gid = if reason != ExitReason::Killed {
+                        let group_gid = if reason != ExitReason::Killed {
                             actor.sup_group.filter(|gid| {
-                                self.sup_groups
-                                    .lock()
-                                    .unwrap()
-                                    .get(gid)
-                                    .is_some_and(|g| g.strategy == RestartStrategy::OneForAll)
+                                self.sup_groups.lock().unwrap().get(gid).is_some_and(|g| {
+                                    matches!(
+                                        g.strategy,
+                                        RestartStrategy::OneForAll | RestartStrategy::RestForOne
+                                    )
+                                })
                             })
                         } else {
                             None
                         };
-                        if let Some(gid) = one_for_all_gid {
+                        if let Some(gid) = group_gid {
                             NextStep::GroupCrash { gid, reason }
                         } else {
                             let can_restart = reason != ExitReason::Killed
@@ -2038,7 +2435,11 @@ impl ActorSystemInner {
                             } else {
                                 actor.status = ActorStatus::Dead(reason);
                                 actor.mailbox.clear();
-                                NextStep::Dead(std::mem::take(&mut actor.monitors))
+                                NextStep::Dead(
+                                    reason,
+                                    std::mem::take(&mut actor.monitors),
+                                    std::mem::take(&mut actor.links),
+                                )
                             }
                         }
                     } else {
@@ -2063,12 +2464,13 @@ impl ActorSystemInner {
                     NextStep::Idle => {
                         self.mark_turn_finished_no_requeue();
                     }
-                    NextStep::Dead(monitors) => {
+                    NextStep::Dead(reason, monitors, links) => {
                         self.reactor.close_for_owner(pid);
                         self.unregister_pid(pid);
                         for watcher in monitors {
                             let _ = self.send(pid, watcher, Self::down_message(pid));
                         }
+                        self.notify_links(pid, reason, links);
                         self.mark_turn_finished_no_requeue();
                     }
                     NextStep::GroupCrash { gid, reason } => {
@@ -2086,11 +2488,21 @@ impl ActorSystemInner {
             let Some(group) = groups.get_mut(&gid) else {
                 return;
             };
+            let slice_start = if group.strategy == RestartStrategy::RestForOne {
+                group
+                    .children
+                    .iter()
+                    .position(|(p, _, _)| *p == crashed_pid)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let affected = group.children[slice_start..].to_vec();
             if group.restarts < group.max_restarts {
                 group.restarts += 1;
-                Some((true, group.children.clone()))
+                Some((true, affected))
             } else {
-                Some((false, group.children.clone()))
+                Some((false, affected))
             }
         };
 
@@ -2123,22 +2535,26 @@ impl ActorSystemInner {
                 self.reactor.close_for_owner(child_pid);
                 self.unregister_pid(child_pid);
                 let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
-                let monitors = if let Some(arc) = child_arc {
+                let (monitors, links) = if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
                     if child_pid == crashed_pid || !matches!(actor.status, ActorStatus::Dead(_)) {
                         actor.status = ActorStatus::Dead(reason);
                         actor.heap.clear();
                         actor.mailbox.clear();
-                        std::mem::take(&mut actor.monitors)
+                        (
+                            std::mem::take(&mut actor.monitors),
+                            std::mem::take(&mut actor.links),
+                        )
                     } else {
-                        Vec::new()
+                        (Vec::new(), HashSet::new())
                     }
                 } else {
-                    Vec::new()
+                    (Vec::new(), HashSet::new())
                 };
                 for watcher in monitors {
                     let _ = self.send(child_pid, watcher, Self::down_message(child_pid));
                 }
+                self.notify_links(child_pid, reason, links);
             }
         }
     }

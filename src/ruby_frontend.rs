@@ -5,23 +5,31 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::actor::{
-    ActorId, ActorSystem, ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_CRASH,
-    ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET,
-    ACTOR_HELPER_INT_MOD, ACTOR_HELPER_LEN, ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET,
-    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_GET_FIELD,
-    ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG,
-    ACTOR_HELPER_PUTS, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV,
-    ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID,
-    ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED,
-    ACTOR_HELPER_STR_CONTAINS, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
-    ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN,
-    ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TO_STR, ACTOR_HELPER_VAL_EQ,
-    ACTOR_HELPER_WHEREIS,
+    ActorId, ActorSystem, ACTOR_HELPER_ARR_JOIN, ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH,
+    ACTOR_HELPER_CRASH, ACTOR_HELPER_EMPTY, ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC,
+    ACTOR_HELPER_HAS_KEY, ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD,
+    ACTOR_HELPER_LEN, ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_KEYS,
+    ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
+    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_CLASS,
+    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
+    ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS,
+    ACTOR_HELPER_RAISE, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
+    ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL,
+    ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
+    ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS,
+    ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
+    ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH,
+    ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE,
+    ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT,
+    ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
+    ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::slab::CoatQuality;
-use crate::value::{intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE};
+use crate::value::{
+    intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RubyFrontendError {
@@ -55,6 +63,8 @@ enum TokenKind {
     Ivar(String),
     KwDef,
     KwClass,
+    KwModule,
+    KwInclude,
     KwEnd,
     KwDo,
     KwIf,
@@ -62,6 +72,14 @@ enum TokenKind {
     KwElse,
     KwUnless,
     KwWhile,
+    KwCase,
+    KwWhen,
+    KwBreak,
+    KwNext,
+    KwBegin,
+    KwRescue,
+    KwEnsure,
+    KwRaise,
     KwReturn,
     KwTrue,
     KwFalse,
@@ -70,6 +88,7 @@ enum TokenKind {
     KwAnd,
     KwOr,
     KwNot,
+    Colon,
     Plus,
     Minus,
     Star,
@@ -130,6 +149,7 @@ fn tokenize_into(
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let mut last_word_end = usize::MAX;
     let base_len = tokens.len();
 
     let is_continuation_prev = |toks: &[Token]| -> bool {
@@ -155,6 +175,7 @@ fn tokenize_into(
                     | TokenKind::MinusEq
                     | TokenKind::Shl
                     | TokenKind::FatArrow
+                    | TokenKind::Colon
                     | TokenKind::Comma
                     | TokenKind::Dot
                     | TokenKind::LParen
@@ -415,26 +436,34 @@ fn tokenize_into(
                 }
             }
             b':' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'?'
-                        || bytes[i] == b'!')
-                {
+                if i == last_word_end {
                     i += 1;
+                    tokens.push(Token {
+                        kind: TokenKind::Colon,
+                        line,
+                    });
+                } else {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'_'
+                            || bytes[i] == b'?'
+                            || bytes[i] == b'!')
+                    {
+                        i += 1;
+                    }
+                    if i == start {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: expected symbol name after ':'"
+                        )));
+                    }
+                    let name = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+                    tokens.push(Token {
+                        kind: TokenKind::Sym(name),
+                        line,
+                    });
                 }
-                if i == start {
-                    return Err(RubyFrontendError::new(format!(
-                        "line {line}: expected symbol name after ':'"
-                    )));
-                }
-                let name = String::from_utf8_lossy(&bytes[start..i]).into_owned();
-                tokens.push(Token {
-                    kind: TokenKind::Sym(name),
-                    line,
-                });
             }
             b'@' => {
                 i += 1;
@@ -501,10 +530,13 @@ fn tokenize_into(
                 if i < bytes.len() && (bytes[i] == b'?' || bytes[i] == b'!') {
                     i += 1;
                 }
+                last_word_end = i;
                 let word = String::from_utf8_lossy(&bytes[start..i]).into_owned();
                 let kind = match word.as_str() {
                     "def" => TokenKind::KwDef,
                     "class" => TokenKind::KwClass,
+                    "module" => TokenKind::KwModule,
+                    "include" => TokenKind::KwInclude,
                     "end" => TokenKind::KwEnd,
                     "do" => TokenKind::KwDo,
                     "if" => TokenKind::KwIf,
@@ -512,6 +544,14 @@ fn tokenize_into(
                     "else" => TokenKind::KwElse,
                     "unless" => TokenKind::KwUnless,
                     "while" => TokenKind::KwWhile,
+                    "case" => TokenKind::KwCase,
+                    "when" => TokenKind::KwWhen,
+                    "break" => TokenKind::KwBreak,
+                    "next" => TokenKind::KwNext,
+                    "begin" => TokenKind::KwBegin,
+                    "rescue" => TokenKind::KwRescue,
+                    "ensure" => TokenKind::KwEnsure,
+                    "raise" => TokenKind::KwRaise,
                     "return" => TokenKind::KwReturn,
                     "true" => TokenKind::KwTrue,
                     "false" => TokenKind::KwFalse,
@@ -683,21 +723,36 @@ fn tokenize_into(
 
 #[derive(Clone, Debug)]
 struct Program {
+    modules: Vec<ModuleDef>,
     classes: Vec<ClassDef>,
     functions: Vec<FnDef>,
     top_level: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]
-struct ClassDef {
+struct ModuleDef {
     name: String,
     methods: Vec<FnDef>,
 }
 
 #[derive(Clone, Debug)]
+struct ClassDef {
+    name: String,
+    parent: Option<String>,
+    includes: Vec<String>,
+    methods: Vec<FnDef>,
+}
+
+#[derive(Clone, Debug)]
+struct ParamSpec {
+    name: String,
+    default: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
 struct FnDef {
     name: String,
-    params: Vec<String>,
+    params: Vec<ParamSpec>,
     body: Vec<Stmt>,
 }
 
@@ -759,6 +814,9 @@ enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    Break,
+    Next,
+    Raise(Expr),
     Return(Option<Expr>),
     Expr(Expr),
 }
@@ -776,6 +834,7 @@ enum Expr {
     Bool(bool),
     Nil,
     Sym(String),
+    Const(String),
     Str(String),
     Var(String),
     Ivar(String),
@@ -803,6 +862,17 @@ enum Expr {
         cond: Box<Expr>,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
+    },
+    Case {
+        subject: Box<Expr>,
+        whens: Vec<(Vec<Expr>, Vec<Stmt>)>,
+        else_body: Vec<Stmt>,
+    },
+    Begin {
+        body: Vec<Stmt>,
+        rescue_var: Option<String>,
+        rescue_body: Vec<Stmt>,
+        ensure_body: Vec<Stmt>,
     },
 }
 
@@ -848,6 +918,9 @@ impl Parser {
             | TokenKind::KwEnd
             | TokenKind::KwElse
             | TokenKind::KwElsif
+            | TokenKind::KwWhen
+            | TokenKind::KwRescue
+            | TokenKind::KwEnsure
             | TokenKind::RBrace => {
                 if matches!(self.cur().kind, TokenKind::Newline) {
                     self.pos += 1;
@@ -863,6 +936,7 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, RubyFrontendError> {
+        let mut modules = Vec::new();
         let mut classes = Vec::new();
         let mut functions = Vec::new();
         let mut top_level = Vec::new();
@@ -871,6 +945,7 @@ impl Parser {
             self.skip_newlines();
             match self.cur().kind {
                 TokenKind::Eof => break,
+                TokenKind::KwModule => modules.push(self.parse_module()?),
                 TokenKind::KwClass => classes.push(self.parse_class()?),
                 TokenKind::KwDef => functions.push(self.parse_def()?),
                 _ => top_level.push(self.parse_stmt()?),
@@ -878,20 +953,21 @@ impl Parser {
         }
 
         Ok(Program {
+            modules,
             classes,
             functions,
             top_level,
         })
     }
 
-    fn parse_class(&mut self) -> Result<ClassDef, RubyFrontendError> {
+    fn parse_module(&mut self) -> Result<ModuleDef, RubyFrontendError> {
         let line = self.cur().line;
         self.advance();
         let name = match self.advance().kind {
             TokenKind::Const(c) => c,
             other => {
                 return Err(RubyFrontendError::new(format!(
-                    "line {line}: expected class name constant, got {other:?}"
+                    "line {line}: expected module name constant, got {other:?}"
                 )))
             }
         };
@@ -907,13 +983,78 @@ impl Parser {
                 TokenKind::KwDef => methods.push(self.parse_def()?),
                 other => {
                     return Err(RubyFrontendError::new(format!(
+                        "line {}: expected method def or end inside module {name}, got {other:?}",
+                        self.cur().line
+                    )))
+                }
+            }
+        }
+        Ok(ModuleDef { name, methods })
+    }
+
+    fn parse_class(&mut self) -> Result<ClassDef, RubyFrontendError> {
+        let line = self.cur().line;
+        self.advance();
+        let name = match self.advance().kind {
+            TokenKind::Const(c) => c,
+            other => {
+                return Err(RubyFrontendError::new(format!(
+                    "line {line}: expected class name constant, got {other:?}"
+                )))
+            }
+        };
+        let parent = if matches!(self.cur().kind, TokenKind::Lt) {
+            self.advance();
+            match self.advance().kind {
+                TokenKind::Const(p) => Some(p),
+                other => {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {line}: expected superclass constant after '<', got {other:?}"
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+        self.skip_newlines();
+        let mut includes = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            self.skip_newlines();
+            match &self.cur().kind {
+                TokenKind::KwEnd => {
+                    self.advance();
+                    break;
+                }
+                TokenKind::KwInclude => {
+                    self.advance();
+                    let mod_name = match self.advance().kind {
+                        TokenKind::Const(c) => c,
+                        other => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {}: expected module constant after include, got {other:?}",
+                                self.cur().line
+                            )))
+                        }
+                    };
+                    includes.push(mod_name);
+                    self.expect_stmt_end()?;
+                }
+                TokenKind::KwDef => methods.push(self.parse_def()?),
+                other => {
+                    return Err(RubyFrontendError::new(format!(
                         "line {}: expected method def or end inside class {name}, got {other:?}",
                         self.cur().line
                     )))
                 }
             }
         }
-        Ok(ClassDef { name, methods })
+        Ok(ClassDef {
+            name,
+            parent,
+            includes,
+            methods,
+        })
     }
 
     fn parse_def(&mut self) -> Result<FnDef, RubyFrontendError> {
@@ -928,24 +1069,48 @@ impl Parser {
             }
         };
         let mut params = Vec::new();
+        let mut seen_default = false;
+        let parse_param_list = |this: &mut Self,
+                                params: &mut Vec<ParamSpec>,
+                                seen_default: &mut bool|
+         -> Result<(), RubyFrontendError> {
+            loop {
+                let pname = match this.advance().kind {
+                    TokenKind::Ident(p) => p,
+                    other => {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: expected param name, got {other:?}"
+                        )))
+                    }
+                };
+                let default = if matches!(this.cur().kind, TokenKind::Eq) {
+                    this.advance();
+                    *seen_default = true;
+                    Some(this.parse_expr()?)
+                } else {
+                    if *seen_default {
+                        return Err(RubyFrontendError::new(format!(
+                                "line {line}: required parameter '{pname}' cannot follow optional parameter"
+                            )));
+                    }
+                    None
+                };
+                params.push(ParamSpec {
+                    name: pname,
+                    default,
+                });
+                if matches!(this.cur().kind, TokenKind::Comma) {
+                    this.advance();
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        };
         if matches!(self.cur().kind, TokenKind::LParen) {
             self.advance();
             if !matches!(self.cur().kind, TokenKind::RParen) {
-                loop {
-                    match self.advance().kind {
-                        TokenKind::Ident(p) => params.push(p),
-                        other => {
-                            return Err(RubyFrontendError::new(format!(
-                                "line {line}: expected param name, got {other:?}"
-                            )))
-                        }
-                    }
-                    if matches!(self.cur().kind, TokenKind::Comma) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
+                parse_param_list(self, &mut params, &mut seen_default)?;
             }
             if !matches!(self.cur().kind, TokenKind::RParen) {
                 return Err(RubyFrontendError::new(format!(
@@ -953,6 +1118,8 @@ impl Parser {
                 )));
             }
             self.advance();
+        } else if matches!(self.cur().kind, TokenKind::Ident(_)) {
+            parse_param_list(self, &mut params, &mut seen_default)?;
         }
         self.skip_newlines();
         let body = self.parse_block(&[TokenKind::KwEnd])?;
@@ -985,6 +1152,21 @@ impl Parser {
             TokenKind::KwIf => self.parse_if(false)?,
             TokenKind::KwUnless => self.parse_if(true)?,
             TokenKind::KwWhile => self.parse_while()?,
+            TokenKind::KwCase => Stmt::Expr(self.parse_case()?),
+            TokenKind::KwBegin => Stmt::Expr(self.parse_begin()?),
+            TokenKind::KwBreak => {
+                self.advance();
+                Stmt::Break
+            }
+            TokenKind::KwNext => {
+                self.advance();
+                Stmt::Next
+            }
+            TokenKind::KwRaise => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                Stmt::Raise(expr)
+            }
             TokenKind::KwReturn => {
                 self.advance();
                 if matches!(
@@ -994,6 +1176,11 @@ impl Parser {
                         | TokenKind::KwEnd
                         | TokenKind::KwElse
                         | TokenKind::KwElsif
+                        | TokenKind::KwWhen
+                        | TokenKind::KwRescue
+                        | TokenKind::KwEnsure
+                        | TokenKind::KwIf
+                        | TokenKind::KwUnless
                         | TokenKind::RBrace
                 ) {
                     Stmt::Return(None)
@@ -1063,8 +1250,125 @@ impl Parser {
                 }
             }
         };
+        let stmt = if matches!(self.cur().kind, TokenKind::KwIf | TokenKind::KwUnless) {
+            let is_unless = matches!(self.advance().kind, TokenKind::KwUnless);
+            let raw_cond = self.parse_expr()?;
+            let cond = if is_unless {
+                Expr::Unary(UnaryOp::Not, Box::new(raw_cond))
+            } else {
+                raw_cond
+            };
+            Stmt::If {
+                cond,
+                then_body: vec![stmt],
+                else_body: Vec::new(),
+            }
+        } else {
+            stmt
+        };
         self.expect_stmt_end()?;
         Ok(stmt)
+    }
+
+    fn parse_case(&mut self) -> Result<Expr, RubyFrontendError> {
+        let line = self.cur().line;
+        self.advance(); // case
+        let subject = Box::new(self.parse_expr()?);
+        self.skip_newlines();
+        let mut whens = Vec::new();
+        while matches!(self.cur().kind, TokenKind::KwWhen) {
+            self.advance();
+            let mut patterns = Vec::new();
+            loop {
+                patterns.push(self.parse_expr()?);
+                if matches!(self.cur().kind, TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.skip_newlines();
+            let body =
+                self.parse_block(&[TokenKind::KwWhen, TokenKind::KwElse, TokenKind::KwEnd])?;
+            whens.push((patterns, body));
+        }
+        let else_body = if matches!(self.cur().kind, TokenKind::KwElse) {
+            self.advance();
+            self.skip_newlines();
+            self.parse_block(&[TokenKind::KwEnd])?
+        } else {
+            Vec::new()
+        };
+        if !matches!(self.cur().kind, TokenKind::KwEnd) {
+            return Err(RubyFrontendError::new(format!(
+                "line {line}: expected 'end' closing case"
+            )));
+        }
+        self.advance();
+        Ok(Expr::Case {
+            subject,
+            whens,
+            else_body,
+        })
+    }
+
+    fn parse_begin(&mut self) -> Result<Expr, RubyFrontendError> {
+        let line = self.cur().line;
+        self.advance(); // begin
+        self.skip_newlines();
+        let body =
+            self.parse_block(&[TokenKind::KwRescue, TokenKind::KwEnsure, TokenKind::KwEnd])?;
+        let mut rescue_var = None;
+        let mut rescue_body = Vec::new();
+        if matches!(self.cur().kind, TokenKind::KwRescue) {
+            self.advance();
+            if matches!(self.cur().kind, TokenKind::Const(_))
+                && matches!(self.peek(1), TokenKind::FatArrow)
+            {
+                self.advance();
+            }
+            if matches!(self.cur().kind, TokenKind::FatArrow) {
+                self.advance();
+                match self.advance().kind {
+                    TokenKind::Ident(v) => rescue_var = Some(v),
+                    other => {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {}: expected variable name after 'rescue =>', got {other:?}",
+                            self.cur().line
+                        )))
+                    }
+                }
+            } else if let TokenKind::Ident(v) = &self.cur().kind {
+                if matches!(
+                    self.peek(1),
+                    TokenKind::Newline | TokenKind::KwEnsure | TokenKind::KwEnd
+                ) {
+                    rescue_var = Some(v.clone());
+                    self.advance();
+                }
+            }
+            self.skip_newlines();
+            rescue_body = self.parse_block(&[TokenKind::KwEnsure, TokenKind::KwEnd])?;
+        }
+        let ensure_body = if matches!(self.cur().kind, TokenKind::KwEnsure) {
+            self.advance();
+            self.skip_newlines();
+            self.parse_block(&[TokenKind::KwEnd])?
+        } else {
+            Vec::new()
+        };
+        if !matches!(self.cur().kind, TokenKind::KwEnd) {
+            return Err(RubyFrontendError::new(format!(
+                "line {line}: expected 'end' closing begin"
+            )));
+        }
+        self.advance();
+        Ok(Expr::Begin {
+            body,
+            rescue_var,
+            rescue_body,
+            ensure_body,
+        })
     }
 
     fn parse_if(&mut self, is_unless: bool) -> Result<Stmt, RubyFrontendError> {
@@ -1360,9 +1664,10 @@ impl Parser {
                         Vec::new()
                     };
                     let block = self.parse_block_expr()?;
-                    if block.is_none() {
-                        if let Expr::Var(ref name) = expr {
-                            if name.starts_with(|c: char| c.is_ascii_uppercase()) && method == "new"
+                    if block.is_none() && method == "new" {
+                        match &expr {
+                            Expr::Const(name) | Expr::Var(name)
+                                if name.starts_with(|c: char| c.is_ascii_uppercase()) =>
                             {
                                 expr = Expr::NewObject {
                                     class_name: name.clone(),
@@ -1370,6 +1675,7 @@ impl Parser {
                                 };
                                 continue;
                             }
+                            _ => {}
                         }
                     }
                     expr = Expr::MethodCall {
@@ -1428,6 +1734,12 @@ impl Parser {
                 else_body,
             });
         }
+        if matches!(self.cur().kind, TokenKind::KwCase) {
+            return self.parse_case();
+        }
+        if matches!(self.cur().kind, TokenKind::KwBegin) {
+            return self.parse_begin();
+        }
         let tok = self.advance();
         match tok.kind {
             TokenKind::Int(n) => Ok(Expr::Int(n)),
@@ -1439,26 +1751,7 @@ impl Parser {
             TokenKind::Sym(s) => Ok(Expr::Sym(s)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
             TokenKind::Ivar(s) => Ok(Expr::Ivar(s)),
-            TokenKind::Const(c) => {
-                if matches!(self.cur().kind, TokenKind::Dot) {
-                    if let TokenKind::Ident(m) = self.peek(1) {
-                        if m == "new" {
-                            self.advance(); // .
-                            self.advance(); // new
-                            let args = if matches!(self.cur().kind, TokenKind::LParen) {
-                                self.parse_arg_list()?
-                            } else {
-                                Vec::new()
-                            };
-                            return Ok(Expr::NewObject {
-                                class_name: c,
-                                args,
-                            });
-                        }
-                    }
-                }
-                Ok(Expr::Sym(c))
-            }
+            TokenKind::Const(c) => Ok(Expr::Const(c)),
             TokenKind::Ident(name) => {
                 if matches!(self.cur().kind, TokenKind::LParen) {
                     let args = self.parse_arg_list()?;
@@ -1508,15 +1801,28 @@ impl Parser {
                 if !matches!(self.cur().kind, TokenKind::RBrace) {
                     loop {
                         self.skip_newlines();
-                        let k = self.parse_expr()?;
-                        if !matches!(self.cur().kind, TokenKind::FatArrow) {
-                            return Err(RubyFrontendError::new(format!(
-                                "line {}: expected '=>' in Hash literal",
-                                self.cur().line
-                            )));
-                        }
-                        self.advance();
-                        let v = self.parse_expr()?;
+                        let (k, v) = if matches!(self.cur().kind, TokenKind::Ident(_))
+                            && matches!(self.peek(1), TokenKind::Colon)
+                        {
+                            let key_name = match self.advance().kind {
+                                TokenKind::Ident(s) => s,
+                                _ => unreachable!(),
+                            };
+                            self.advance(); // :
+                            let val = self.parse_expr()?;
+                            (Expr::Sym(key_name), val)
+                        } else {
+                            let k = self.parse_expr()?;
+                            if !matches!(self.cur().kind, TokenKind::FatArrow) {
+                                return Err(RubyFrontendError::new(format!(
+                                    "line {}: expected '=>' in Hash literal",
+                                    self.cur().line
+                                )));
+                            }
+                            self.advance();
+                            let v = self.parse_expr()?;
+                            (k, v)
+                        };
                         entries.push((k, v));
                         self.skip_newlines();
                         if matches!(self.cur().kind, TokenKind::Comma) {
@@ -1550,7 +1856,7 @@ impl Parser {
 
 fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
     match expr {
-        Expr::Sym(s) | Expr::Str(s) => acc.push((s.clone(), intern_symbol(s))),
+        Expr::Sym(s) | Expr::Const(s) | Expr::Str(s) => acc.push((s.clone(), intern_symbol(s))),
         Expr::Ivar(s) => acc.push((s.clone(), intern_symbol(s))),
         Expr::Array(items) => {
             for item in items {
@@ -1602,6 +1908,30 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             collect_symbols_in_stmts(then_body, acc);
             collect_symbols_in_stmts(else_body, acc);
         }
+        Expr::Case {
+            subject,
+            whens,
+            else_body,
+        } => {
+            collect_symbols_in_expr(subject, acc);
+            for (pats, body) in whens {
+                for p in pats {
+                    collect_symbols_in_expr(p, acc);
+                }
+                collect_symbols_in_stmts(body, acc);
+            }
+            collect_symbols_in_stmts(else_body, acc);
+        }
+        Expr::Begin {
+            body,
+            rescue_body,
+            ensure_body,
+            ..
+        } => {
+            collect_symbols_in_stmts(body, acc);
+            collect_symbols_in_stmts(rescue_body, acc);
+            collect_symbols_in_stmts(ensure_body, acc);
+        }
         Expr::Int(_)
         | Expr::Float(_)
         | Expr::Bool(_)
@@ -1639,10 +1969,113 @@ fn collect_symbols_in_stmts(stmts: &[Stmt], acc: &mut Vec<(String, u32)>) {
                 collect_symbols_in_expr(cond, acc);
                 collect_symbols_in_stmts(body, acc);
             }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => collect_symbols_in_expr(e, acc),
-            Stmt::Return(None) => {}
+            Stmt::Raise(e) | Stmt::Return(Some(e)) | Stmt::Expr(e) => {
+                collect_symbols_in_expr(e, acc)
+            }
+            Stmt::Break | Stmt::Next | Stmt::Return(None) => {}
         }
     }
+}
+
+fn collect_symbols_in_fn(f: &FnDef, acc: &mut Vec<(String, u32)>) {
+    for p in &f.params {
+        if let Some(d) = &p.default {
+            collect_symbols_in_expr(d, acc);
+        }
+    }
+    collect_symbols_in_stmts(&f.body, acc);
+}
+
+fn flatten_class_methods(
+    class_name: &str,
+    class_map: &HashMap<String, &ClassDef>,
+    module_map: &HashMap<String, &ModuleDef>,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, Vec<FnDef>>,
+) -> Result<Vec<FnDef>, RubyFrontendError> {
+    if let Some(cached) = resolved.get(class_name) {
+        return Ok(cached.clone());
+    }
+    if !visiting.insert(class_name.to_string()) {
+        return Err(RubyFrontendError::new(format!(
+            "circular class inheritance involving '{class_name}'"
+        )));
+    }
+    let cdef = class_map
+        .get(class_name)
+        .ok_or_else(|| RubyFrontendError::new(format!("unknown superclass '{class_name}'")))?;
+
+    let mut ordered: Vec<FnDef> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let insert_method =
+        |m: &FnDef, ordered: &mut Vec<FnDef>, positions: &mut HashMap<String, usize>| {
+            if let Some(&idx) = positions.get(&m.name) {
+                ordered[idx] = m.clone();
+            } else {
+                positions.insert(m.name.clone(), ordered.len());
+                ordered.push(m.clone());
+            }
+        };
+
+    if let Some(parent_name) = &cdef.parent {
+        let parent_methods =
+            flatten_class_methods(parent_name, class_map, module_map, visiting, resolved)?;
+        for m in &parent_methods {
+            insert_method(m, &mut ordered, &mut positions);
+        }
+    }
+
+    for mod_name in &cdef.includes {
+        let mdef = module_map.get(mod_name).ok_or_else(|| {
+            RubyFrontendError::new(format!(
+                "unknown module '{mod_name}' included in class '{class_name}'"
+            ))
+        })?;
+        for m in &mdef.methods {
+            insert_method(m, &mut ordered, &mut positions);
+        }
+    }
+
+    for m in &cdef.methods {
+        insert_method(m, &mut ordered, &mut positions);
+    }
+
+    visiting.remove(class_name);
+    resolved.insert(class_name.to_string(), ordered.clone());
+    Ok(ordered)
+}
+
+fn resolve_program_classes(prog: &mut Program) -> Result<(), RubyFrontendError> {
+    let mut module_map = HashMap::new();
+    for m in &prog.modules {
+        if module_map.insert(m.name.clone(), m).is_some() {
+            return Err(RubyFrontendError::new(format!(
+                "duplicate module '{}'",
+                m.name
+            )));
+        }
+    }
+    let mut class_map = HashMap::new();
+    for c in &prog.classes {
+        if class_map.insert(c.name.clone(), c).is_some() {
+            return Err(RubyFrontendError::new(format!(
+                "duplicate class '{}'",
+                c.name
+            )));
+        }
+    }
+    let mut visiting = HashSet::new();
+    let mut resolved = HashMap::new();
+    let names: Vec<String> = prog.classes.iter().map(|c| c.name.clone()).collect();
+    for name in &names {
+        let _ = flatten_class_methods(name, &class_map, &module_map, &mut visiting, &mut resolved)?;
+    }
+    for c in &mut prog.classes {
+        if let Some(methods) = resolved.remove(&c.name) {
+            c.methods = methods;
+        }
+    }
+    Ok(())
 }
 
 fn compute_program_salt(prog: &Program) -> Vec<u8> {
@@ -1650,11 +2083,11 @@ fn compute_program_salt(prog: &Program) -> Vec<u8> {
     for c in &prog.classes {
         syms.push((c.name.clone(), intern_symbol(&c.name)));
         for m in &c.methods {
-            collect_symbols_in_stmts(&m.body, &mut syms);
+            collect_symbols_in_fn(m, &mut syms);
         }
     }
     for f in &prog.functions {
-        collect_symbols_in_stmts(&f.body, &mut syms);
+        collect_symbols_in_fn(f, &mut syms);
     }
     collect_symbols_in_stmts(&prog.top_level, &mut syms);
 
@@ -1665,32 +2098,58 @@ fn compute_program_salt(prog: &Program) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Debug)]
+struct FnSig {
+    slot: SlotId,
+    params: Vec<ParamSpec>,
+}
+
+impl FnSig {
+    fn min_args(&self) -> usize {
+        self.params
+            .iter()
+            .take_while(|p| p.default.is_none())
+            .count()
+    }
+    fn max_args(&self) -> usize {
+        self.params.len()
+    }
+}
+
 struct SlotLayout {
     slot_names: Vec<String>,
-    fn_slots: HashMap<String, SlotId>,
-    class_slots: HashMap<(String, String), SlotId>,
-    unique_method_slots: HashMap<String, Option<SlotId>>,
+    fn_sigs: HashMap<String, FnSig>,
+    class_sigs: HashMap<(String, String), FnSig>,
+    method_dispatch: HashMap<String, Vec<(u32, FnSig)>>,
     entry_slot: SlotId,
 }
 
 fn build_slot_layout(prog: &Program) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
-    let mut fn_slots = HashMap::new();
-    let mut class_slots = HashMap::new();
-    let mut method_owners: HashMap<String, Vec<SlotId>> = HashMap::new();
+    let mut fn_sigs = HashMap::new();
+    let mut class_sigs = HashMap::new();
+    let mut method_dispatch: HashMap<String, Vec<(u32, FnSig)>> = HashMap::new();
 
     for c in &prog.classes {
+        let cls_sym = intern_symbol(&c.name);
         for m in &c.methods {
             let sid = slot_names.len() as SlotId;
             let full = format!("{}#{}", c.name, m.name);
             slot_names.push(full);
-            class_slots.insert((c.name.clone(), m.name.clone()), sid);
-            method_owners.entry(m.name.clone()).or_default().push(sid);
+            let sig = FnSig {
+                slot: sid,
+                params: m.params.clone(),
+            };
+            class_sigs.insert((c.name.clone(), m.name.clone()), sig.clone());
+            method_dispatch
+                .entry(m.name.clone())
+                .or_default()
+                .push((cls_sym, sig));
         }
     }
 
     for f in &prog.functions {
-        if fn_slots.contains_key(&f.name) {
+        if fn_sigs.contains_key(&f.name) {
             return Err(RubyFrontendError::new(format!(
                 "duplicate top-level function '{}'",
                 f.name
@@ -1698,39 +2157,43 @@ fn build_slot_layout(prog: &Program) -> Result<SlotLayout, RubyFrontendError> {
         }
         let sid = slot_names.len() as SlotId;
         slot_names.push(f.name.clone());
-        fn_slots.insert(f.name.clone(), sid);
+        fn_sigs.insert(
+            f.name.clone(),
+            FnSig {
+                slot: sid,
+                params: f.params.clone(),
+            },
+        );
     }
 
     let entry_slot = if !prog.top_level.is_empty() {
         let sid = slot_names.len() as SlotId;
         slot_names.push("__main__".to_string());
         sid
-    } else if let Some(&sid) = fn_slots.get("main") {
-        sid
-    } else if let Some(&sid) = fn_slots.values().next() {
-        sid
+    } else if let Some(sig) = fn_sigs.get("main") {
+        sig.slot
+    } else if let Some(sig) = fn_sigs.values().next() {
+        sig.slot
     } else if !slot_names.is_empty() {
         0
     } else {
         return Err(RubyFrontendError::new("empty Ruby program"));
     };
 
-    let mut unique_method_slots = HashMap::new();
-    for (mname, sids) in method_owners {
-        if sids.len() == 1 {
-            unique_method_slots.insert(mname, Some(sids[0]));
-        } else {
-            unique_method_slots.insert(mname, None);
-        }
-    }
-
     Ok(SlotLayout {
         slot_names,
-        fn_slots,
-        class_slots,
-        unique_method_slots,
+        fn_sigs,
+        class_sigs,
+        method_dispatch,
         entry_slot,
     })
+}
+
+#[derive(Clone)]
+struct LoopFrame {
+    next_label: LabelId,
+    break_label: LabelId,
+    rescue_depth: usize,
 }
 
 struct FnLowerer<'a> {
@@ -1739,6 +2202,9 @@ struct FnLowerer<'a> {
     locals: HashMap<String, VReg>,
     var_classes: HashMap<String, String>,
     current_class: Option<String>,
+    loop_stack: Vec<LoopFrame>,
+    rescue_stack: Vec<LabelId>,
+    ensure_stack: Vec<Vec<Stmt>>,
     zero: VReg,
     one_raw: VReg,
     two_raw: VReg,
@@ -1767,6 +2233,9 @@ impl<'a> FnLowerer<'a> {
             locals: HashMap::new(),
             var_classes: HashMap::new(),
             current_class,
+            loop_stack: Vec::new(),
+            rescue_stack: Vec::new(),
+            ensure_stack: Vec::new(),
             zero,
             one_raw,
             two_raw,
@@ -1789,19 +2258,93 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn resolve_slot_target(&self, name: &str) -> Result<SlotId, RubyFrontendError> {
-        if let Some(&sid) = self.layout.fn_slots.get(name) {
-            return Ok(sid);
+        if let Some(sig) = self.layout.fn_sigs.get(name) {
+            return Ok(sig.slot);
         }
-        if let Some(&sid) = self
+        if let Some(sig) = self
             .layout
-            .class_slots
+            .class_sigs
             .get(&(name.to_string(), "on_message".to_string()))
         {
-            return Ok(sid);
+            return Ok(sig.slot);
         }
         Err(RubyFrontendError::new(format!(
             "unknown actor handler/function ':{name}'"
         )))
+    }
+
+    fn emit_unwind_check(&mut self) {
+        let has_exc = self
+            .b
+            .call_helper(ACTOR_HELPER_HAS_EXC, self.zero, self.zero);
+        let l_unwind = self.b.new_label();
+        let l_ok = self.b.new_label();
+        self.b.branch_eq(has_exc, self.v_true, l_unwind, l_ok);
+        self.b.bind_label(l_unwind);
+        if let Some(&l_catch) = self.rescue_stack.last() {
+            self.b.jump(l_catch);
+        } else {
+            self.b.mov(self.ret_val, self.nil);
+            self.b.jump(self.ret_label);
+        }
+        self.b.bind_label(l_ok);
+    }
+
+    fn call_sig_slot(
+        &mut self,
+        label: &str,
+        sig: &FnSig,
+        fixed_self: Option<VReg>,
+        user_args: &[VReg],
+    ) -> Result<VReg, RubyFrontendError> {
+        let min_a = sig.min_args();
+        let max_a = sig.max_args();
+        if user_args.len() < min_a || user_args.len() > max_a {
+            return Err(RubyFrontendError::new(format!(
+                "wrong number of arguments for '{label}' (given {}, expected {}..={})",
+                user_args.len(),
+                min_a,
+                max_a
+            )));
+        }
+        let mut all_params = Vec::with_capacity(max_a);
+        all_params.extend_from_slice(user_args);
+        if all_params.len() < max_a {
+            let v_undef = self.b.const_i64(RED_UNDEF);
+            all_params.resize(max_a, v_undef);
+        }
+
+        let (a0, a1, extra_start) = if let Some(sv) = fixed_self {
+            let arg1 = all_params.first().copied().unwrap_or(self.nil);
+            (sv, arg1, 1usize)
+        } else {
+            let arg0 = all_params.first().copied().unwrap_or(self.nil);
+            let arg1 = all_params.get(1).copied().unwrap_or(self.nil);
+            (arg0, arg1, 2usize)
+        };
+
+        if all_params.len() > extra_start {
+            for &extra in all_params[extra_start..].iter().rev() {
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, extra, self.zero);
+            }
+        }
+
+        let res = self.b.call_slot(sig.slot, a0, a1);
+        self.emit_unwind_check();
+        Ok(res)
+    }
+
+    fn intersect_var_classes(
+        left: &HashMap<String, String>,
+        right: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for (k, v) in left {
+            if right.get(k) == Some(v) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
     }
 
     fn branch_on_ruby_truthy(&mut self, val: VReg, if_true: LabelId, if_false: LabelId) {
@@ -1847,10 +2390,13 @@ impl<'a> FnLowerer<'a> {
 
         self.branch_on_ruby_truthy(cond_v, l_then, l_else);
 
+        let before_vc = self.var_classes.clone();
+
         self.b.bind_label(l_then);
         let tv = self.lower_stmts(then_body)?;
         self.b.mov(res, tv);
         self.b.jump(l_end);
+        let then_vc = std::mem::replace(&mut self.var_classes, before_vc);
 
         self.b.bind_label(l_else);
         if !else_body.is_empty() {
@@ -1858,8 +2404,146 @@ impl<'a> FnLowerer<'a> {
             self.b.mov(res, ev);
         }
         self.b.jump(l_end);
+        self.var_classes = Self::intersect_var_classes(&then_vc, &self.var_classes);
 
         self.b.bind_label(l_end);
+        Ok(res)
+    }
+
+    fn lower_case(
+        &mut self,
+        subject: &Expr,
+        whens: &[(Vec<Expr>, Vec<Stmt>)],
+        else_body: &[Stmt],
+    ) -> Result<VReg, RubyFrontendError> {
+        let subj_v = self.lower_expr(subject)?;
+        let l_end = self.b.new_label();
+        let res = self.b.new_vreg();
+        self.b.mov(res, self.nil);
+
+        let before_vc = self.var_classes.clone();
+        let mut branch_vcs = Vec::with_capacity(whens.len() + 1);
+
+        for (patterns, body) in whens {
+            let l_match = self.b.new_label();
+            let l_next_when = self.b.new_label();
+            for pat in patterns {
+                let pv = self.lower_expr(pat)?;
+                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, subj_v, pv);
+                let l_miss = self.b.new_label();
+                self.b.branch_eq(eq, self.v_true, l_match, l_miss);
+                self.b.bind_label(l_miss);
+            }
+            self.b.jump(l_next_when);
+
+            self.b.bind_label(l_match);
+            self.var_classes = before_vc.clone();
+            let bv = self.lower_stmts(body)?;
+            self.b.mov(res, bv);
+            self.b.jump(l_end);
+            branch_vcs.push(self.var_classes.clone());
+
+            self.b.bind_label(l_next_when);
+        }
+
+        self.var_classes = before_vc;
+        if !else_body.is_empty() {
+            let ev = self.lower_stmts(else_body)?;
+            self.b.mov(res, ev);
+        }
+        self.b.jump(l_end);
+        branch_vcs.push(self.var_classes.clone());
+
+        let mut merged = branch_vcs.remove(0);
+        for bvc in branch_vcs {
+            merged = Self::intersect_var_classes(&merged, &bvc);
+        }
+        self.var_classes = merged;
+
+        self.b.bind_label(l_end);
+        Ok(res)
+    }
+
+    fn lower_begin(
+        &mut self,
+        body: &[Stmt],
+        rescue_var: Option<&str>,
+        rescue_body: &[Stmt],
+        ensure_body: &[Stmt],
+    ) -> Result<VReg, RubyFrontendError> {
+        let has_rescue = rescue_var.is_some() || !rescue_body.is_empty();
+        if !has_rescue && ensure_body.is_empty() {
+            return self.lower_stmts(body);
+        }
+
+        let res = self.b.new_vreg();
+        self.b.mov(res, self.nil);
+        let l_catch = self.b.new_label();
+        let l_after_rescue = self.b.new_label();
+        let l_done = self.b.new_label();
+
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_RESCUE_ENTER, self.zero, self.zero);
+        self.rescue_stack.push(l_catch);
+        self.ensure_stack.push(ensure_body.to_vec());
+
+        let before_vc = self.var_classes.clone();
+        let bv = self.lower_stmts(body)?;
+        self.b.mov(res, bv);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_RESCUE_EXIT, self.zero, self.zero);
+        self.b.jump(l_after_rescue);
+
+        self.rescue_stack.pop();
+        let body_vc = std::mem::replace(&mut self.var_classes, before_vc.clone());
+
+        self.b.bind_label(l_catch);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_RESCUE_EXIT, self.zero, self.zero);
+        if has_rescue {
+            let exc_v = self
+                .b
+                .call_helper(ACTOR_HELPER_TAKE_EXC, self.zero, self.zero);
+            if let Some(vname) = rescue_var {
+                let lv = self.get_or_alloc_local(vname);
+                self.b.mov(lv, exc_v);
+                self.var_classes.remove(vname);
+            }
+            let rv = self.lower_stmts(rescue_body)?;
+            self.b.mov(res, rv);
+            self.b.jump(l_after_rescue);
+            self.var_classes = Self::intersect_var_classes(&body_vc, &self.var_classes);
+        } else {
+            // Ensure-only exception path: run ensure_body then propagate exception outward
+            self.ensure_stack.pop();
+            if !ensure_body.is_empty() {
+                let _ = self.lower_stmts(ensure_body)?;
+            }
+            if let Some(&outer_catch) = self.rescue_stack.last() {
+                self.b.jump(outer_catch);
+            } else {
+                let exc_v = self
+                    .b
+                    .call_helper(ACTOR_HELPER_TAKE_EXC, self.zero, self.zero);
+                let _ = self.b.call_helper(ACTOR_HELPER_RAISE, exc_v, self.zero);
+                self.b.mov(self.ret_val, self.nil);
+                self.b.jump(self.ret_label);
+            }
+            // Re-push for normal pop below
+            self.ensure_stack.push(ensure_body.to_vec());
+            self.var_classes = Self::intersect_var_classes(&body_vc, &before_vc);
+        }
+
+        self.b.bind_label(l_after_rescue);
+        self.ensure_stack.pop();
+        if !ensure_body.is_empty() {
+            let _ = self.lower_stmts(ensure_body)?;
+        }
+        self.b.jump(l_done);
+        self.b.bind_label(l_done);
         Ok(res)
     }
 
@@ -1929,16 +2613,58 @@ impl<'a> FnLowerer<'a> {
                 let l_head = self.b.new_label();
                 let l_body = self.b.new_label();
                 let l_exit = self.b.new_label();
+                let before_vc = self.var_classes.clone();
 
                 self.b.bind_label(l_head);
                 let cv = self.lower_expr(cond)?;
                 self.branch_on_ruby_truthy(cv, l_body, l_exit);
 
                 self.b.bind_label(l_body);
+                self.loop_stack.push(LoopFrame {
+                    next_label: l_head,
+                    break_label: l_exit,
+                    rescue_depth: self.rescue_stack.len(),
+                });
                 let _ = self.lower_stmts(body)?;
+                self.loop_stack.pop();
                 self.b.jump(l_head);
 
+                self.var_classes = Self::intersect_var_classes(&before_vc, &self.var_classes);
                 self.b.bind_label(l_exit);
+                Ok(self.nil)
+            }
+            Stmt::Break => {
+                let frame = self
+                    .loop_stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| RubyFrontendError::new("'break' used outside loop"))?;
+                for _ in frame.rescue_depth..self.rescue_stack.len() {
+                    let _ = self
+                        .b
+                        .call_helper(ACTOR_HELPER_RESCUE_EXIT, self.zero, self.zero);
+                }
+                self.b.jump(frame.break_label);
+                Ok(self.nil)
+            }
+            Stmt::Next => {
+                let frame = self
+                    .loop_stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| RubyFrontendError::new("'next' used outside loop"))?;
+                for _ in frame.rescue_depth..self.rescue_stack.len() {
+                    let _ = self
+                        .b
+                        .call_helper(ACTOR_HELPER_RESCUE_EXIT, self.zero, self.zero);
+                }
+                self.b.jump(frame.next_label);
+                Ok(self.nil)
+            }
+            Stmt::Raise(expr) => {
+                let msg = self.lower_expr(expr)?;
+                let _ = self.b.call_helper(ACTOR_HELPER_RAISE, msg, self.zero);
+                self.emit_unwind_check();
                 Ok(self.nil)
             }
             Stmt::Return(expr) => {
@@ -1947,6 +2673,21 @@ impl<'a> FnLowerer<'a> {
                     None => self.nil,
                 };
                 self.b.mov(self.ret_val, rv);
+                let rescue_depth = self.rescue_stack.len();
+                for _ in 0..rescue_depth {
+                    let _ = self
+                        .b
+                        .call_helper(ACTOR_HELPER_RESCUE_EXIT, self.zero, self.zero);
+                }
+                let saved_ensures: Vec<Vec<Stmt>> = self.ensure_stack.drain(..).collect();
+                let saved_rescues: Vec<LabelId> = self.rescue_stack.drain(..).collect();
+                for ens in saved_ensures.iter().rev() {
+                    if !ens.is_empty() {
+                        let _ = self.lower_stmts(ens)?;
+                    }
+                }
+                self.ensure_stack = saved_ensures;
+                self.rescue_stack = saved_rescues;
                 self.b.jump(self.ret_label);
                 Ok(rv)
             }
@@ -2125,7 +2866,9 @@ impl<'a> FnLowerer<'a> {
             Expr::Bool(true) => Ok(self.v_true),
             Expr::Bool(false) => Ok(self.v_false),
             Expr::Nil => Ok(self.nil),
-            Expr::Sym(s) => Ok(self.b.const_i64(RedValue::from_symbol(intern_symbol(s)).0)),
+            Expr::Sym(s) | Expr::Const(s) => {
+                Ok(self.b.const_i64(RedValue::from_symbol(intern_symbol(s)).0))
+            }
             Expr::Str(s) => Ok(self.emit_sym_str(s)),
             Expr::SelfRef => self
                 .locals
@@ -2137,7 +2880,13 @@ impl<'a> FnLowerer<'a> {
                     Ok(v)
                 } else if matches!(name.as_str(), "self_pid" | "sender_pid") {
                     self.lower_builtin_call(name, &[])
-                } else if self.layout.fn_slots.contains_key(name) {
+                } else if self.current_class.as_ref().is_some_and(|c| {
+                    self.layout
+                        .class_sigs
+                        .contains_key(&(c.clone(), name.clone()))
+                }) {
+                    self.lower_call(name, &[])
+                } else if self.layout.fn_sigs.contains_key(name) {
                     self.lower_call(name, &[])
                 } else {
                     Err(RubyFrontendError::new(format!(
@@ -2268,26 +3017,29 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Call { name, args } => self.lower_call(name, args),
             Expr::NewObject { class_name, args } => {
-                if args.len() > 1 {
-                    return Err(RubyFrontendError::new(format!(
-                        "{class_name}.new supports at most 1 initializer argument"
-                    )));
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_regs.push(self.lower_expr(a)?);
                 }
                 let cls_v = self
                     .b
                     .const_i64(RedValue::from_symbol(intern_symbol(class_name)).0);
                 let obj = self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero);
-                if let Some(&init_slot) = self
+                if let Some(init_sig) = self
                     .layout
-                    .class_slots
+                    .class_sigs
                     .get(&(class_name.clone(), "initialize".to_string()))
                 {
-                    let arg1 = if let Some(a) = args.first() {
-                        self.lower_expr(a)?
-                    } else {
-                        self.nil
-                    };
-                    let _ = self.b.call_slot(init_slot, obj, arg1);
+                    let _ = self.call_sig_slot(
+                        &format!("{class_name}#initialize"),
+                        init_sig,
+                        Some(obj),
+                        &arg_regs,
+                    )?;
+                } else if !arg_regs.is_empty() {
+                    return Err(RubyFrontendError::new(format!(
+                        "{class_name}.new expects 0 arguments (no initialize method defined)"
+                    )));
                 }
                 Ok(obj)
             }
@@ -2302,6 +3054,17 @@ impl<'a> FnLowerer<'a> {
                 then_body,
                 else_body,
             } => self.lower_if(cond, then_body, else_body),
+            Expr::Case {
+                subject,
+                whens,
+                else_body,
+            } => self.lower_case(subject, whens, else_body),
+            Expr::Begin {
+                body,
+                rescue_var,
+                rescue_body,
+                ensure_body,
+            } => self.lower_begin(body, rescue_var.as_deref(), rescue_body, ensure_body),
         }
     }
 
@@ -2502,6 +3265,36 @@ impl<'a> FnLowerer<'a> {
                 };
                 Ok(self.b.call_helper(ACTOR_HELPER_CRASH, code, self.zero))
             }
+            "http_parse_request" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new(
+                        "http_parse_request expects (raw_str)",
+                    ));
+                }
+                let raw = self.lower_expr(&args[0])?;
+                let nif_name = self.emit_sym_str("http_parse_request");
+                let arr = self
+                    .b
+                    .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, raw);
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nif_name, arr))
+            }
+            "link" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("link expects (pid)"));
+                }
+                let pid = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_LINK, pid, self.zero))
+            }
+            "trap_exit" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("trap_exit expects (bool)"));
+                }
+                let flag = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_TRAP_EXIT, flag, self.zero))
+            }
             "puts" => {
                 if args.is_empty() {
                     return Ok(self.b.call_helper(ACTOR_HELPER_PUTS, self.nil, self.zero));
@@ -2535,52 +3328,34 @@ impl<'a> FnLowerer<'a> {
                 | "whereis"
                 | "spawn_supervised"
                 | "crash"
+                | "http_parse_request"
+                | "link"
+                | "trap_exit"
                 | "puts"
         ) {
             return self.lower_builtin_call(name, args);
         }
 
-        if let Some(cls) = &self.current_class {
-            if let Some(&sid) = self
-                .layout
-                .class_slots
-                .get(&(cls.clone(), name.to_string()))
-            {
-                if args.len() > 1 {
-                    return Err(RubyFrontendError::new(format!(
-                        "{cls}#{name} supports at most 1 explicit argument"
-                    )));
+        if let Some(cls) = self.current_class.clone() {
+            if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), name.to_string())) {
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_regs.push(self.lower_expr(a)?);
                 }
                 let self_v = *self
                     .locals
                     .get("self")
                     .ok_or_else(|| RubyFrontendError::new("missing self"))?;
-                let a1 = if let Some(a) = args.first() {
-                    self.lower_expr(a)?
-                } else {
-                    self.nil
-                };
-                return Ok(self.b.call_slot(sid, self_v, a1));
+                return self.call_sig_slot(&format!("{cls}#{name}"), sig, Some(self_v), &arg_regs);
             }
         }
 
-        if let Some(&sid) = self.layout.fn_slots.get(name) {
-            if args.len() > 2 {
-                return Err(RubyFrontendError::new(format!(
-                    "function '{name}' supports at most 2 arguments"
-                )));
+        if let Some(sig) = self.layout.fn_sigs.get(name) {
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                arg_regs.push(self.lower_expr(a)?);
             }
-            let a0 = if let Some(a) = args.first() {
-                self.lower_expr(a)?
-            } else {
-                self.nil
-            };
-            let a1 = if let Some(a) = args.get(1) {
-                self.lower_expr(a)?
-            } else {
-                self.nil
-            };
-            return Ok(self.b.call_slot(sid, a0, a1));
+            return self.call_sig_slot(name, sig, None, &arg_regs);
         }
 
         Err(RubyFrontendError::new(format!(
@@ -2611,7 +3386,9 @@ impl<'a> FnLowerer<'a> {
         self.b.mov(i_reg, self.one_raw); // tagged Fixnum(0)
         let l_head = self.b.new_label();
         let l_body = self.b.new_label();
+        let l_continue = self.b.new_label();
         let l_exit = self.b.new_label();
+        let before_vc = self.var_classes.clone();
 
         let prev_param = block
             .param
@@ -2621,6 +3398,7 @@ impl<'a> FnLowerer<'a> {
             let v = self.b.new_vreg();
             self.b.mov(v, self.nil);
             self.locals.insert(p.clone(), v);
+            self.var_classes.remove(p);
             Some(v)
         } else {
             None
@@ -2638,7 +3416,13 @@ impl<'a> FnLowerer<'a> {
         if let Some(pv) = param_v {
             self.b.mov(pv, elem);
         }
+        self.loop_stack.push(LoopFrame {
+            next_label: l_continue,
+            break_label: l_exit,
+            rescue_depth: self.rescue_stack.len(),
+        });
         let body_val = self.lower_stmts(&block.body)?;
+        self.loop_stack.pop();
         match method {
             "map" => {
                 let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, out_arr, body_val);
@@ -2654,11 +3438,15 @@ impl<'a> FnLowerer<'a> {
             }
             _ => {}
         }
+        self.b.jump(l_continue);
+
+        self.b.bind_label(l_continue);
         let next_i = self.b.add(i_reg, self.two_raw);
         self.b.mov(i_reg, next_i);
         self.b.jump(l_head);
 
         self.b.bind_label(l_exit);
+        self.var_classes = Self::intersect_var_classes(&before_vc, &self.var_classes);
 
         if let Some(ref p) = block.param {
             if let Some((_, prev_v)) = prev_param {
@@ -2677,6 +3465,27 @@ impl<'a> FnLowerer<'a> {
         args: &[Expr],
         block: Option<&Block>,
     ) -> Result<VReg, RubyFrontendError> {
+        if block.is_none() {
+            if let Expr::Const(cls) = receiver {
+                if cls == "JSON" && args.len() == 1 {
+                    let nif_name = match method {
+                        "parse" => Some("json_parse"),
+                        "generate" => Some("json_generate"),
+                        _ => None,
+                    };
+                    if let Some(nn) = nif_name {
+                        let av = self.lower_expr(&args[0])?;
+                        let nsym = self.emit_sym_str(nn);
+                        let arr = self
+                            .b
+                            .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                        let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, av);
+                        return Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nsym, arr));
+                    }
+                }
+            }
+        }
+
         let recv_class = self.infer_expr_class(receiver);
         let rv = self.lower_expr(receiver)?;
 
@@ -2710,35 +3519,133 @@ impl<'a> FnLowerer<'a> {
                 let needle = self.lower_expr(&args[0])?;
                 Ok(self.b.call_helper(ACTOR_HELPER_STR_CONTAINS, rv, needle))
             }
-            _ => {
-                let slot_id = if let Some(cls) = recv_class {
-                    self.layout
-                        .class_slots
-                        .get(&(cls, method.to_string()))
-                        .copied()
+            "split" if args.len() <= 1 => {
+                let sep = if let Some(a) = args.first() {
+                    self.lower_expr(a)?
                 } else {
-                    self.layout
-                        .unique_method_slots
-                        .get(method)
-                        .copied()
-                        .flatten()
+                    self.emit_sym_str(" ")
                 };
-                let Some(sid) = slot_id else {
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_SPLIT, rv, sep))
+            }
+            "strip" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_STRIP, rv, self.zero))
+            }
+            "join" if args.len() <= 1 => {
+                let sep = if let Some(a) = args.first() {
+                    self.lower_expr(a)?
+                } else {
+                    self.emit_sym_str("")
+                };
+                Ok(self.b.call_helper(ACTOR_HELPER_ARR_JOIN, rv, sep))
+            }
+            "start_with?" if args.len() == 1 => {
+                let prefix = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_STARTS_WITH, rv, prefix))
+            }
+            "end_with?" if args.len() == 1 => {
+                let suffix = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_ENDS_WITH, rv, suffix))
+            }
+            "gsub" if args.len() == 2 => {
+                let from = self.lower_expr(&args[0])?;
+                let to = self.lower_expr(&args[1])?;
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, to, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_REPLACE, rv, from))
+            }
+            "to_i" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_I, rv, self.zero)),
+            "to_f" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_F, rv, self.zero)),
+            "keys" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_KEYS, rv, self.zero))
+            }
+            "values" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_VALUES, rv, self.zero))
+            }
+            "delete" if args.len() == 1 => {
+                let key = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_DELETE, rv, key))
+            }
+            "has_key?" | "key?" if args.len() == 1 => {
+                let key = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_HAS_KEY, rv, key))
+            }
+            "empty?" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_EMPTY, rv, self.zero))
+            }
+            _ => {
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_regs.push(self.lower_expr(a)?);
+                }
+
+                if let Some(cls) = recv_class {
+                    let sig = self
+                        .layout
+                        .class_sigs
+                        .get(&(cls.clone(), method.to_string()))
+                        .ok_or_else(|| {
+                            RubyFrontendError::new(format!("undefined method '.{method}' on {cls}"))
+                        })?;
+                    return self.call_sig_slot(
+                        &format!("{cls}#{method}"),
+                        sig,
+                        Some(rv),
+                        &arg_regs,
+                    );
+                }
+
+                let Some(candidates) = self.layout.method_dispatch.get(method) else {
                     return Err(RubyFrontendError::new(format!(
                         "cannot resolve method '.{method}' on receiver"
                     )));
                 };
-                if args.len() > 1 {
+
+                let compat: Vec<&(u32, FnSig)> = candidates
+                    .iter()
+                    .filter(|(_, s)| {
+                        arg_regs.len() >= s.min_args() && arg_regs.len() <= s.max_args()
+                    })
+                    .collect();
+
+                if compat.is_empty() {
                     return Err(RubyFrontendError::new(format!(
-                        "method '.{method}' supports at most 1 argument"
+                        "wrong number of arguments ({}) for method '.{method}'",
+                        args.len()
                     )));
                 }
-                let a1 = if let Some(a) = args.first() {
-                    self.lower_expr(a)?
-                } else {
-                    self.nil
-                };
-                Ok(self.b.call_slot(sid, rv, a1))
+
+                if compat.len() == 1 && candidates.len() == 1 {
+                    return self.call_sig_slot(
+                        &format!(".{method}"),
+                        &compat[0].1,
+                        Some(rv),
+                        &arg_regs,
+                    );
+                }
+
+                let cls_sym = self.b.call_helper(ACTOR_HELPER_OBJ_CLASS, rv, self.zero);
+                let out = self.b.new_vreg();
+                self.b.mov(out, self.nil);
+                let l_done = self.b.new_label();
+
+                for (cid, sig) in &compat {
+                    let l_match = self.b.new_label();
+                    let l_next = self.b.new_label();
+                    let c_val = self.b.const_i64(RedValue::from_symbol(*cid).0);
+                    self.b.branch_eq(cls_sym, c_val, l_match, l_next);
+                    self.b.bind_label(l_match);
+                    let r = self.call_sig_slot(&format!(".{method}"), sig, Some(rv), &arg_regs)?;
+                    self.b.mov(out, r);
+                    self.b.jump(l_done);
+                    self.b.bind_label(l_next);
+                }
+
+                let err_msg =
+                    self.emit_sym_str(&format!("NoMethodError: undefined method '{method}'"));
+                let _ = self.b.call_helper(ACTOR_HELPER_RAISE, err_msg, self.zero);
+                self.emit_unwind_check();
+                self.b.jump(l_done);
+                self.b.bind_label(l_done);
+                Ok(out)
             }
         }
     }
@@ -2761,32 +3668,42 @@ fn lower_function(
     current_class: Option<&str>,
 ) -> Result<IrFunction, RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, current_class.map(|s| s.to_string()));
-    if current_class.is_some() {
-        if def.params.len() > 1 {
-            return Err(RubyFrontendError::new(format!(
-                "class method '{}#{}' supports at most 1 parameter",
-                current_class.unwrap(),
-                def.name
-            )));
-        }
+    let fixed_offset = if current_class.is_some() {
         let self_v = lowerer.b.param(0);
         lowerer.locals.insert("self".to_string(), self_v);
-        if let Some(p0) = def.params.first() {
-            let pv = lowerer.b.param(1);
-            lowerer.locals.insert(p0.clone(), pv);
-        }
+        1usize
     } else {
-        if def.params.len() > 2 {
-            return Err(RubyFrontendError::new(format!(
-                "function '{}' supports at most 2 parameters",
-                def.name
-            )));
-        }
-        for (idx, p) in def.params.iter().enumerate() {
-            let pv = lowerer.b.param(idx as u8);
-            lowerer.locals.insert(p.clone(), pv);
+        0usize
+    };
+
+    let mut bound_params = Vec::with_capacity(def.params.len());
+    for (idx, p) in def.params.iter().enumerate() {
+        let native_idx = idx + fixed_offset;
+        let pv = if native_idx < 2 {
+            lowerer.b.param(native_idx as u8)
+        } else {
+            lowerer
+                .b
+                .call_helper(ACTOR_HELPER_POP_ARG, lowerer.zero, lowerer.zero)
+        };
+        lowerer.locals.insert(p.name.clone(), pv);
+        bound_params.push(pv);
+    }
+
+    let undef_v = lowerer.b.const_i64(RED_UNDEF);
+    for (p, pv) in def.params.iter().zip(bound_params.iter()) {
+        if let Some(def_expr) = &p.default {
+            let l_default = lowerer.b.new_label();
+            let l_ok = lowerer.b.new_label();
+            lowerer.b.branch_eq(*pv, undef_v, l_default, l_ok);
+            lowerer.b.bind_label(l_default);
+            let dv = lowerer.lower_expr(def_expr)?;
+            lowerer.b.mov(*pv, dv);
+            lowerer.b.jump(l_ok);
+            lowerer.b.bind_label(l_ok);
         }
     }
+
     lowerer.finish(&def.body)
 }
 
@@ -2807,7 +3724,8 @@ pub fn load_ruby_program(
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(tokens);
-    let prog = parser.parse_program()?;
+    let mut prog = parser.parse_program()?;
+    resolve_program_classes(&mut prog)?;
     let salt = compute_program_salt(&prog);
     let layout = build_slot_layout(&prog)?;
 
