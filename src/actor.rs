@@ -1,6 +1,7 @@
 use core::ffi::c_void;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -10,11 +11,12 @@ use std::time::{Duration, Instant};
 use crate::dispatch::{default_interpreter_trampoline, SlotFn, VmContext};
 use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
+use crate::io_reactor::{AcceptMode, IoMetrics, IoReactor, SocketId};
 use crate::ir::IrFunction;
 use crate::opt::inject_reductions;
 use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
-use crate::value::{symbol_name, ActorHeap, DetachedValue, RedValue, RED_NIL};
+use crate::value::{symbol_name, ActorHeap, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE};
 use crate::yarv::{compile_yarv_with_runtime, parse_yarv_text};
 use crate::zend::{compile_zend_with_runtime, parse_zend_text};
 
@@ -50,6 +52,20 @@ pub const ACTOR_HELPER_VAL_EQ: u16 = 28;
 pub const ACTOR_HELPER_TYPE_OF: u16 = 29;
 pub const ACTOR_HELPER_PHP_TRUTHY: u16 = 30;
 pub const ACTOR_HELPER_PHP_ADD: u16 = 31;
+pub const ACTOR_HELPER_SEND_AFTER: u16 = 32;
+pub const ACTOR_HELPER_TCP_WRITE: u16 = 33;
+pub const ACTOR_HELPER_TCP_CLOSE: u16 = 34;
+pub const ACTOR_HELPER_TCP_LISTEN: u16 = 35;
+pub const ACTOR_HELPER_TCP_LOCAL_PORT: u16 = 36;
+pub const ACTOR_HELPER_PUTS: u16 = 37;
+pub const ACTOR_HELPER_TO_STR: u16 = 38;
+pub const ACTOR_HELPER_STR_CONTAINS: u16 = 39;
+pub const ACTOR_HELPER_LEN: u16 = 40;
+pub const ACTOR_HELPER_PUSH: u16 = 41;
+pub const ACTOR_HELPER_INDEX_GET: u16 = 42;
+pub const ACTOR_HELPER_INDEX_SET: u16 = 43;
+pub const ACTOR_HELPER_INT_DIV: u16 = 44;
+pub const ACTOR_HELPER_INT_MOD: u16 = 45;
 
 pub const ACTOR_ABORT_SENTINEL: i64 = i64::MIN + 0x24;
 const MAX_ARG_STACK: usize = 64;
@@ -193,32 +209,39 @@ fn decode_sym_or_id(raw: i64) -> u32 {
     RedValue(raw).as_symbol().unwrap_or(raw as u32)
 }
 
+fn decode_actor_id(raw: i64) -> Option<ActorId> {
+    if let Some(p) = RedValue(raw).as_pid() {
+        (p > 0).then_some(ActorId(p))
+    } else if raw > 0 {
+        Some(ActorId(raw as u64))
+    } else {
+        None
+    }
+}
+
+fn detach_value_for_send(e: &ActorExecCtx, val: i64) -> Result<DetachedValue, ()> {
+    let rv = RedValue(val);
+    if rv.is_heap_handle() && e.heap.get(rv).is_some() {
+        e.heap.detach(rv).map_err(|_| ())
+    } else {
+        Ok(DetachedValue::Imm(val))
+    }
+}
+
 unsafe extern "C" fn helper_self_pid(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     exec_ctx(ctx).pid.0 as i64
 }
 
 unsafe extern "C" fn helper_send(ctx: *mut VmContext, target_pid: i64, value: i64) -> i64 {
     let e = exec_ctx(ctx);
-    let target = if let Some(p) = RedValue(target_pid).as_pid() {
-        p
-    } else if target_pid > 0 {
-        target_pid as u64
-    } else {
+    let Some(target) = decode_actor_id(target_pid) else {
         return 0;
     };
-    let rv = RedValue(value);
-    let payload = if rv.is_heap_handle() && e.heap.get(rv).is_some() {
-        match e.heap.detach(rv) {
-            Ok(d) => d,
-            Err(_) => {
-                let _ = fail_actor(ctx, e, -3);
-                return 0;
-            }
-        }
-    } else {
-        DetachedValue::Imm(value)
+    let Ok(payload) = detach_value_for_send(e, value) else {
+        let _ = fail_actor(ctx, e, -3);
+        return 0;
     };
-    if e.system.send_detached(e.pid, ActorId(target), payload) {
+    if e.system.send_detached(e.pid, target, payload) {
         1
     } else {
         0
@@ -479,6 +502,182 @@ unsafe extern "C" fn helper_php_add(ctx: *mut VmContext, a: i64, b: i64) -> i64 
         .unwrap_or_else(|_| fail_actor(ctx, e, -10))
 }
 
+unsafe extern "C" fn helper_send_after(
+    ctx: *mut VmContext,
+    delay_ms_raw: i64,
+    target_pid: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(delay_ms) = RedValue(delay_ms_raw).as_int() else {
+        return RED_FALSE;
+    };
+    if delay_ms < 0 {
+        return RED_FALSE;
+    }
+    let Some(target) = decode_actor_id(target_pid) else {
+        return RED_FALSE;
+    };
+    let Ok(payload) = detach_value_for_send(e, val) else {
+        let _ = fail_actor(ctx, e, -3);
+        return RED_FALSE;
+    };
+    e.system.send_after_detached(
+        e.pid,
+        target,
+        Duration::from_millis(delay_ms as u64),
+        payload,
+    );
+    RED_TRUE
+}
+
+unsafe extern "C" fn helper_tcp_write(ctx: *mut VmContext, sock_raw: i64, data_val: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(sock_num) = RedValue(sock_raw).as_int() else {
+        return RedValue::from_int(-1).0;
+    };
+    if sock_num <= 0 {
+        return RedValue::from_int(-1).0;
+    }
+    let Ok(bytes) = e.heap.str_raw_bytes(RedValue(data_val)) else {
+        return fail_actor(ctx, e, -12);
+    };
+    match e.system.tcp_write(SocketId(sock_num as u64), bytes) {
+        Ok(n) => RedValue::from_int(n as i64).0,
+        Err(_) => RedValue::from_int(-1).0,
+    }
+}
+
+unsafe extern "C" fn helper_tcp_close(ctx: *mut VmContext, sock_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(sock_num) = RedValue(sock_raw).as_int() else {
+        return RED_FALSE;
+    };
+    if sock_num <= 0 {
+        return RED_FALSE;
+    }
+    RedValue::from_bool(e.system.tcp_close(SocketId(sock_num as u64))).0
+}
+
+unsafe extern "C" fn helper_tcp_listen(
+    ctx: *mut VmContext,
+    port_raw: i64,
+    handler_slot_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let (Some(port), Some(slot)) = (
+        RedValue(port_raw).as_int(),
+        RedValue(handler_slot_raw).as_int(),
+    ) else {
+        return RedValue::from_int(-1).0;
+    };
+    if !(0..=65535).contains(&port) || slot < 0 || slot > u32::MAX as i64 {
+        return RedValue::from_int(-1).0;
+    }
+    let addr = format!("127.0.0.1:{port}");
+    match e.system.tcp_listen_spawn(&addr, slot as SlotId) {
+        Ok((sock_id, _)) => RedValue::from_int(sock_id.0 as i64).0,
+        Err(_) => RedValue::from_int(-1).0,
+    }
+}
+
+unsafe extern "C" fn helper_tcp_local_port(ctx: *mut VmContext, sock_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(sock_num) = RedValue(sock_raw).as_int() else {
+        return RED_NIL;
+    };
+    if sock_num <= 0 {
+        return RED_NIL;
+    }
+    match e.system.tcp_local_addr(SocketId(sock_num as u64)) {
+        Some(addr) => RedValue::from_int(addr.port() as i64).0,
+        None => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_puts(ctx: *mut VmContext, val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let line = e.heap.format_value(RedValue(val));
+    e.system.record_output(line);
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_to_str(ctx: *mut VmContext, val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let text = e.heap.format_value(RedValue(val));
+    e.heap
+        .alloc_str(text)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_contains(ctx: *mut VmContext, haystack: i64, needle: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_contains(RedValue(haystack), RedValue(needle))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_len(ctx: *mut VmContext, target: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .val_len(RedValue(target))
+        .map(|n| RedValue::from_int(n as i64).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_push(ctx: *mut VmContext, target: i64, val: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .push_item(RedValue(target), RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_index_get(ctx: *mut VmContext, target: i64, key: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .index_get(RedValue(target), RedValue(key))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_index_set(ctx: *mut VmContext, target: i64, key: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    e.heap
+        .index_set(RedValue(target), RedValue(key), RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_int_div(ctx: *mut VmContext, a_raw: i64, b_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let (Some(a), Some(b)) = (RedValue(a_raw).as_int(), RedValue(b_raw).as_int()) else {
+        return fail_actor(ctx, e, -11);
+    };
+    if b == 0 {
+        return fail_actor(ctx, e, -11);
+    }
+    RedValue::from_int(a.wrapping_div(b)).0
+}
+
+unsafe extern "C" fn helper_int_mod(ctx: *mut VmContext, a_raw: i64, b_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let (Some(a), Some(b)) = (RedValue(a_raw).as_int(), RedValue(b_raw).as_int()) else {
+        return fail_actor(ctx, e, -11);
+    };
+    if b == 0 {
+        return fail_actor(ctx, e, -11);
+    }
+    RedValue::from_int(a.wrapping_rem(b)).0
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -519,7 +718,7 @@ unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i6
     0
 }
 
-struct ActorSystemInner {
+pub(crate) struct ActorSystemInner {
     engine: Mutex<CodeKvEngine>,
     dispatch_base: usize,
     rt_helpers: usize,
@@ -534,12 +733,16 @@ struct ActorSystemInner {
     idle_cv: Condvar,
     shutdown: AtomicBool,
     metrics: AtomicActorMetrics,
+    reactor: Arc<IoReactor>,
+    capture_output: AtomicBool,
+    captured_output: Mutex<Vec<String>>,
 }
 
 /// BEAM-style share-nothing preemptive actor runtime backed by `CodeKvEngine`.
 pub struct ActorSystem {
     inner: Arc<ActorSystemInner>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    reactor_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActorSystem {
@@ -551,7 +754,8 @@ impl ActorSystem {
         reductions_per_slice: u64,
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
-        let helpers: [SlotFn; 32] = [
+        let reactor = Arc::new(IoReactor::new()?);
+        let helpers: [SlotFn; 46] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -584,6 +788,20 @@ impl ActorSystem {
             helper_type_of,
             helper_php_truthy,
             helper_php_add,
+            helper_send_after,
+            helper_tcp_write,
+            helper_tcp_close,
+            helper_tcp_listen,
+            helper_tcp_local_port,
+            helper_puts,
+            helper_to_str,
+            helper_str_contains,
+            helper_len,
+            helper_push,
+            helper_index_get,
+            helper_index_set,
+            helper_int_div,
+            helper_int_mod,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -608,6 +826,9 @@ impl ActorSystem {
             idle_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             metrics: AtomicActorMetrics::new(),
+            reactor,
+            capture_output: AtomicBool::new(false),
+            captured_output: Mutex::new(Vec::new()),
         });
 
         let mut handles = Vec::with_capacity(worker_count);
@@ -616,9 +837,16 @@ impl ActorSystem {
             handles.push(thread::spawn(move || inner_cloned.worker_loop()));
         }
 
+        let inner_reactor = Arc::clone(&inner);
+        let reactor_thread = thread::spawn(move || {
+            let reactor_ref = Arc::clone(&inner_reactor.reactor);
+            reactor_ref.run_loop(&inner_reactor);
+        });
+
         Ok(Arc::new(Self {
             inner,
             workers: Mutex::new(handles),
+            reactor_thread: Mutex::new(Some(reactor_thread)),
         }))
     }
 
@@ -730,11 +958,70 @@ impl ActorSystem {
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         self.inner.wait_idle(timeout)
     }
+
+    pub fn send_after(&self, from: ActorId, to: ActorId, delay: Duration, value: i64) {
+        self.inner
+            .send_after_detached(from, to, delay, DetachedValue::Imm(value));
+    }
+
+    pub fn send_after_detached(
+        &self,
+        from: ActorId,
+        to: ActorId,
+        delay: Duration,
+        payload: DetachedValue,
+    ) {
+        self.inner.send_after_detached(from, to, delay, payload);
+    }
+
+    pub fn tcp_listen_spawn(
+        &self,
+        addr: &str,
+        handler_slot: SlotId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.inner.tcp_listen_spawn(addr, handler_slot)
+    }
+
+    pub fn tcp_listen_notify(
+        &self,
+        addr: &str,
+        owner_pid: ActorId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.inner.tcp_listen_notify(addr, owner_pid)
+    }
+
+    pub fn tcp_write(&self, sock_id: SocketId, bytes: &[u8]) -> io::Result<usize> {
+        self.inner.tcp_write(sock_id, bytes)
+    }
+
+    pub fn tcp_close(&self, sock_id: SocketId) -> bool {
+        self.inner.tcp_close(sock_id)
+    }
+
+    pub fn tcp_local_addr(&self, sock_id: SocketId) -> Option<SocketAddr> {
+        self.inner.tcp_local_addr(sock_id)
+    }
+
+    pub fn io_metrics(&self) -> IoMetrics {
+        self.inner.io_metrics()
+    }
+
+    pub fn enable_output_capture(&self, enabled: bool) {
+        self.inner.capture_output.store(enabled, Ordering::Release);
+    }
+
+    pub fn take_captured_output(&self) -> Vec<String> {
+        std::mem::take(&mut *self.inner.captured_output.lock().unwrap())
+    }
 }
 
 impl Drop for ActorSystem {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.reactor.wake();
+        if let Some(handle) = self.reactor_thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
         {
             let _q = self.inner.run_queue.lock().unwrap();
             self.inner.run_cv.notify_all();
@@ -747,6 +1034,61 @@ impl Drop for ActorSystem {
 }
 
 impl ActorSystemInner {
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_output(&self, line: String) {
+        if self.capture_output.load(Ordering::Acquire) {
+            self.captured_output.lock().unwrap().push(line);
+        } else {
+            println!("{line}");
+        }
+    }
+
+    pub(crate) fn send_after_detached(
+        &self,
+        from: ActorId,
+        to: ActorId,
+        delay: Duration,
+        payload: DetachedValue,
+    ) {
+        self.reactor.schedule_timer(from, to, delay, payload);
+    }
+
+    pub(crate) fn tcp_listen_spawn(
+        &self,
+        addr: &str,
+        handler_slot: SlotId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.reactor
+            .tcp_listen(addr, AcceptMode::SpawnPerConn { handler_slot })
+    }
+
+    pub(crate) fn tcp_listen_notify(
+        &self,
+        addr: &str,
+        owner_pid: ActorId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.reactor
+            .tcp_listen(addr, AcceptMode::NotifyOwner { owner_pid })
+    }
+
+    pub(crate) fn tcp_write(&self, sock_id: SocketId, bytes: &[u8]) -> io::Result<usize> {
+        self.reactor.tcp_write(sock_id, bytes)
+    }
+
+    pub(crate) fn tcp_close(&self, sock_id: SocketId) -> bool {
+        self.reactor.tcp_close(sock_id)
+    }
+
+    pub(crate) fn tcp_local_addr(&self, sock_id: SocketId) -> Option<SocketAddr> {
+        self.reactor.tcp_local_addr(sock_id)
+    }
+
+    pub(crate) fn io_metrics(&self) -> IoMetrics {
+        self.reactor.metrics()
+    }
     fn down_message(pid: ActorId) -> i64 {
         -(pid.0 as i64)
     }
@@ -809,7 +1151,7 @@ impl ActorSystemInner {
             .map_err(|e| e.to_string())
     }
 
-    fn spawn(&self, slot_id: SlotId, init_state: i64) -> ActorId {
+    pub(crate) fn spawn(&self, slot_id: SlotId, init_state: i64) -> ActorId {
         self.spawn_internal(slot_id, init_state, None, None)
     }
 
@@ -931,6 +1273,7 @@ impl ActorSystemInner {
             }
         };
 
+        self.reactor.close_for_owner(pid);
         for watcher in monitors_to_notify {
             let _ = self.send(pid, watcher, Self::down_message(pid));
         }
@@ -1080,6 +1423,7 @@ impl ActorSystemInner {
                 self.mark_turn_finished_no_requeue();
             }
             Prep::KilledInQueue(monitors) => {
+                self.reactor.close_for_owner(pid);
                 for watcher in monitors {
                     let _ = self.send(pid, watcher, Self::down_message(pid));
                 }
@@ -1214,6 +1558,7 @@ impl ActorSystemInner {
                         self.mark_turn_finished_no_requeue();
                     }
                     NextStep::Dead(monitors) => {
+                        self.reactor.close_for_owner(pid);
                         for watcher in monitors {
                             let _ = self.send(pid, watcher, Self::down_message(pid));
                         }

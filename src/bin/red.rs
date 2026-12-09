@@ -1,0 +1,216 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use red_compiler::{
+    load_ruby_program, run_ruby_main, ActorId, ActorSystem, CoatQuality, DetachedValue, RED_NIL,
+};
+
+fn print_usage() {
+    eprintln!(
+        "red — Standalone RedActor + red.dust Ruby runtime (zero CRuby dependency)\n\
+         \n\
+         USAGE:\n\
+         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--serve] <file.rb>\n\
+         \tred build [--slab <path>] <file.rb>\n\
+         \n\
+         OPTIONS:\n\
+         \t--slab <path>        Path to red.dust cache (default: <file.rb>.red.dust)\n\
+         \t--workers <n>        Scheduler worker threads (1..=16, default: 4)\n\
+         \t--timeout-ms <ms>    Idle wait timeout for run mode (default: 5000)\n\
+         \t--serve              Keep runtime alive serving async kqueue/epoll I/O\n"
+    );
+}
+
+enum Cmd {
+    Run {
+        file: PathBuf,
+        slab: PathBuf,
+        workers: usize,
+        timeout_ms: u64,
+        serve: bool,
+    },
+    Build {
+        file: PathBuf,
+        slab: PathBuf,
+    },
+}
+
+fn parse_args() -> Result<Cmd, String> {
+    let mut args = env::args().skip(1);
+    let Some(sub) = args.next() else {
+        return Err("missing subcommand".to_string());
+    };
+    if matches!(sub.as_str(), "--help" | "-h" | "help") {
+        print_usage();
+        process::exit(0);
+    }
+
+    let mut slab: Option<PathBuf> = None;
+    let mut workers: usize = 4;
+    let mut timeout_ms: u64 = 5000;
+    let mut serve = false;
+    let mut file: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--slab" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--slab requires a path".to_string())?;
+                slab = Some(PathBuf::from(p));
+            }
+            "--workers" => {
+                let n = args
+                    .next()
+                    .ok_or_else(|| "--workers requires a count".to_string())?;
+                workers = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --workers value '{n}'"))?;
+            }
+            "--timeout-ms" => {
+                let ms = args
+                    .next()
+                    .ok_or_else(|| "--timeout-ms requires milliseconds".to_string())?;
+                timeout_ms = ms
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout-ms value '{ms}'"))?;
+            }
+            "--serve" => {
+                serve = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument '{other}'"));
+                }
+                file = Some(PathBuf::from(other));
+            }
+        }
+    }
+
+    let file = file.ok_or_else(|| "missing <file.rb> argument".to_string())?;
+    let slab = slab.unwrap_or_else(|| {
+        let mut p = file.as_os_str().to_os_string();
+        p.push(".red.dust");
+        PathBuf::from(p)
+    });
+
+    match sub.as_str() {
+        "run" => Ok(Cmd::Run {
+            file,
+            slab,
+            workers,
+            timeout_ms,
+            serve,
+        }),
+        "build" => Ok(Cmd::Build { file, slab }),
+        other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn main() {
+    let cmd = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            process::exit(2);
+        }
+    };
+
+    match cmd {
+        Cmd::Build { file, slab } => {
+            let source = fs::read_to_string(&file).unwrap_or_else(|e| {
+                eprintln!("error reading {}: {e}", file.display());
+                process::exit(1);
+            });
+            let sys = ActorSystem::open(&slab, 512, 4 * 1024 * 1024, 1, 2000).unwrap_or_else(|e| {
+                eprintln!("error opening {}: {e}", slab.display());
+                process::exit(1);
+            });
+            let t0 = Instant::now();
+            let prog = load_ruby_program(&sys, &source, CoatQuality::Sealed).unwrap_or_else(|e| {
+                eprintln!("compile error: {e}");
+                process::exit(1);
+            });
+            let elapsed = t0.elapsed();
+            let bytes = fs::metadata(&slab).map(|m| m.len()).unwrap_or(0);
+            eprintln!(
+                "[red build] slab={} slots={} cold={} warm={} size={}B time={:.2?}",
+                slab.display(),
+                prog.slot_names.len(),
+                prog.cold_compiled,
+                prog.warm_hits,
+                bytes,
+                elapsed
+            );
+        }
+        Cmd::Run {
+            file,
+            slab,
+            workers,
+            timeout_ms,
+            serve,
+        } => {
+            let source = fs::read_to_string(&file).unwrap_or_else(|e| {
+                eprintln!("error reading {}: {e}", file.display());
+                process::exit(1);
+            });
+            let sys =
+                ActorSystem::open(&slab, 512, 4 * 1024 * 1024, workers, 2000).unwrap_or_else(|e| {
+                    eprintln!("error opening {}: {e}", slab.display());
+                    process::exit(1);
+                });
+            let t0 = Instant::now();
+            let prog = load_ruby_program(&sys, &source, CoatQuality::Sealed).unwrap_or_else(|e| {
+                eprintln!("compile error: {e}");
+                process::exit(1);
+            });
+            let load_time = t0.elapsed();
+            eprintln!(
+                "[red run] slab={} cold={} warm={} load={:.2?}",
+                slab.display(),
+                prog.cold_compiled,
+                prog.warm_hits,
+                load_time
+            );
+
+            if serve {
+                let pid = sys.spawn(prog.entry_slot, RED_NIL);
+                if !sys.send_detached(ActorId(0), pid, DetachedValue::Imm(RED_NIL)) {
+                    eprintln!("error starting serve actor");
+                    process::exit(1);
+                }
+                let _ = sys.wait_idle(Duration::from_millis(timeout_ms));
+                eprintln!("[red serve] reactor running (Ctrl-C to stop)");
+                loop {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            } else {
+                let out = run_ruby_main(
+                    &sys,
+                    &prog,
+                    DetachedValue::Imm(RED_NIL),
+                    Duration::from_millis(timeout_ms),
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("runtime error: {e}");
+                    process::exit(1);
+                });
+                if out != DetachedValue::Imm(RED_NIL) {
+                    println!("{}", out.display_string());
+                }
+            }
+        }
+    }
+}

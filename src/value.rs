@@ -215,6 +215,32 @@ pub enum DetachedValue {
     },
 }
 
+impl DetachedValue {
+    pub fn display_string(&self) -> String {
+        match self {
+            DetachedValue::Imm(raw) => ActorHeap::new().format_value(RedValue(*raw)),
+            DetachedValue::Float(f) => f.to_string(),
+            DetachedValue::Str(s) => s.clone(),
+            DetachedValue::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
+            DetachedValue::Array(items) => {
+                let parts: Vec<String> = items.iter().map(|i| i.display_string()).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            DetachedValue::Map(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}=>{}", k.display_string(), v.display_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            DetachedValue::Object { class_id, .. } => {
+                let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
+                format!("#<{cname}>")
+            }
+        }
+    }
+}
+
 /// Private share-nothing heap owned exclusively by one actor.
 #[derive(Clone, Debug, Default)]
 pub struct ActorHeap {
@@ -614,6 +640,129 @@ impl ActorHeap {
         let a = to_num(self, lhs)?;
         let b = to_num(self, rhs)?;
         Ok(RedValue::from_int(a.wrapping_add(b)))
+    }
+
+    pub fn str_raw_bytes(&self, v: RedValue) -> Result<&[u8], HeapError> {
+        match self.get(v).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Str(s) => Ok(s.as_bytes()),
+            HeapObject::FrozenBin(b) => Ok(b.as_ref()),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn str_contains(&self, haystack: RedValue, needle: RedValue) -> Result<bool, HeapError> {
+        let h = self.str_raw_bytes(haystack)?;
+        let n = self.str_raw_bytes(needle)?;
+        if n.is_empty() {
+            return Ok(true);
+        }
+        Ok(h.windows(n.len()).any(|w| w == n))
+    }
+
+    pub fn val_len(&self, v: RedValue) -> Result<usize, HeapError> {
+        match self.get(v).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Str(s) => Ok(s.len()),
+            HeapObject::FrozenBin(b) => Ok(b.len()),
+            HeapObject::Array(a) => Ok(a.len()),
+            HeapObject::Map(m) => Ok(m.len()),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn push_item(&mut self, target: RedValue, val: RedValue) -> Result<RedValue, HeapError> {
+        match self.get(target).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(_) => self.arr_push(target, val),
+            HeapObject::Str(_) => self.str_push(target, val),
+            HeapObject::FrozenBin(_) => Err(HeapError::ImmutableObject),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn index_get(&self, target: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
+        match self.get(target).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(_) => {
+                let idx = key.as_int().ok_or(HeapError::TypeMismatch)?;
+                self.arr_get(target, idx)
+            }
+            HeapObject::Map(_) => self.map_get(target, key),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn index_set(
+        &mut self,
+        target: RedValue,
+        key: RedValue,
+        val: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        match self.get(target).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(_) => {
+                let idx = key.as_int().ok_or(HeapError::TypeMismatch)?;
+                self.arr_set(target, idx, val)
+            }
+            HeapObject::Map(_) => self.map_set(target, key, val),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn format_value(&self, v: RedValue) -> String {
+        self.format_value_depth(v, 0)
+    }
+
+    fn format_value_depth(&self, v: RedValue, depth: usize) -> String {
+        if v.is_nil() {
+            return "nil".to_string();
+        }
+        if v.0 == RED_FALSE {
+            return "false".to_string();
+        }
+        if v.0 == RED_TRUE {
+            return "true".to_string();
+        }
+        if let Some(n) = v.as_int() {
+            return n.to_string();
+        }
+        if let Some(sym_id) = v.as_symbol() {
+            return symbol_name(sym_id).unwrap_or_else(|| format!("sym#{sym_id}"));
+        }
+        if let Some(pid) = v.as_pid() {
+            return format!("#<Actor:{pid}>");
+        }
+        if depth >= MAX_VALUE_DEPTH {
+            return "...".to_string();
+        }
+        let Some(obj) = self.get(v) else {
+            return format!("#<Raw:{}>", v.0);
+        };
+        match obj {
+            HeapObject::Str(s) => s.clone(),
+            HeapObject::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
+            HeapObject::Float(f) => f.to_string(),
+            HeapObject::Array(items) => {
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(|&item| self.format_value_depth(item, depth + 1))
+                    .collect();
+                format!("[{}]", parts.join(", "))
+            }
+            HeapObject::Map(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|&(k, val)| {
+                        format!(
+                            "{}=>{}",
+                            self.format_value_depth(k, depth + 1),
+                            self.format_value_depth(val, depth + 1)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            HeapObject::Object { class_id, .. } => {
+                let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
+                format!("#<{cname}>")
+            }
+        }
     }
 
     pub fn detach(&self, v: RedValue) -> Result<DetachedValue, HeapError> {
