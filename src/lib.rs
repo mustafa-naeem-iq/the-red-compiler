@@ -11,14 +11,21 @@ pub mod opt;
 pub mod runtime_lifter;
 pub mod slab;
 mod sys;
+pub mod value;
 pub mod yarv;
 pub mod zend;
 
 pub use actor::{
     ActorId, ActorMessage, ActorMetrics, ActorStatus, ActorSystem, ExitReason, SupervisorPolicy,
-    ACTOR_ABORT_SENTINEL, ACTOR_HELPER_CRASH, ACTOR_HELPER_HEAP_ALLOC, ACTOR_HELPER_HEAP_LOAD,
-    ACTOR_HELPER_HEAP_STORE, ACTOR_HELPER_MRI_TO_ZEND, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND,
-    ACTOR_HELPER_SPAWN, ACTOR_HELPER_ZEND_TO_MRI,
+    ACTOR_ABORT_SENTINEL, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_LEN, ACTOR_HELPER_ARR_NEW,
+    ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_ARR_SET, ACTOR_HELPER_CRASH, ACTOR_HELPER_HEAP_ALLOC,
+    ACTOR_HELPER_HEAP_LOAD, ACTOR_HELPER_HEAP_STORE, ACTOR_HELPER_MAP_GET, ACTOR_HELPER_MAP_LEN,
+    ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MRI_TO_ZEND,
+    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
+    ACTOR_HELPER_PHP_ADD, ACTOR_HELPER_PHP_TRUTHY, ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_SELF_PID,
+    ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_VAL, ACTOR_HELPER_SPAWN, ACTOR_HELPER_STR_CONCAT,
+    ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_LEN,
+    ACTOR_HELPER_STR_PUSH, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_ZEND_TO_MRI,
 };
 pub use dispatch::{SlotFn, VmContext};
 pub use engine::{CodeKvEngine, CompactionStats, PaintOutcome};
@@ -27,6 +34,12 @@ pub use ir::{Inst, IrBuilder, IrError, IrFunction, LabelId, SelectCond, VReg};
 pub use opt::OptResult;
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::CoatQuality;
+pub use value::{
+    intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
+    RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY, RED_TYPE_BOOL, RED_TYPE_FLOAT,
+    RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID,
+    RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
+};
 pub use yarv::{
     compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,
     YarvError, YarvIseq, YarvOp,

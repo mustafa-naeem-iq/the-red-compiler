@@ -14,6 +14,7 @@ use crate::ir::IrFunction;
 use crate::opt::inject_reductions;
 use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
+use crate::value::{symbol_name, ActorHeap, DetachedValue, RedValue, RED_NIL};
 use crate::yarv::{compile_yarv_with_runtime, parse_yarv_text};
 use crate::zend::{compile_zend_with_runtime, parse_zend_text};
 
@@ -26,9 +27,32 @@ pub const ACTOR_HELPER_HEAP_STORE: u16 = 5;
 pub const ACTOR_HELPER_CRASH: u16 = 6;
 pub const ACTOR_HELPER_MRI_TO_ZEND: u16 = 7;
 pub const ACTOR_HELPER_ZEND_TO_MRI: u16 = 8;
+pub const ACTOR_HELPER_SEND_VAL: u16 = 9;
+pub const ACTOR_HELPER_STR_FROM_SYM: u16 = 10;
+pub const ACTOR_HELPER_STR_CONCAT: u16 = 11;
+pub const ACTOR_HELPER_STR_PUSH: u16 = 12;
+pub const ACTOR_HELPER_STR_LEN: u16 = 13;
+pub const ACTOR_HELPER_STR_FREEZE: u16 = 14;
+pub const ACTOR_HELPER_ARR_NEW: u16 = 15;
+pub const ACTOR_HELPER_ARR_PUSH: u16 = 16;
+pub const ACTOR_HELPER_ARR_GET: u16 = 17;
+pub const ACTOR_HELPER_PUSH_ARG: u16 = 18;
+pub const ACTOR_HELPER_ARR_SET: u16 = 19;
+pub const ACTOR_HELPER_ARR_LEN: u16 = 20;
+pub const ACTOR_HELPER_MAP_NEW: u16 = 21;
+pub const ACTOR_HELPER_MAP_GET: u16 = 22;
+pub const ACTOR_HELPER_MAP_SET: u16 = 23;
+pub const ACTOR_HELPER_MAP_LEN: u16 = 24;
+pub const ACTOR_HELPER_OBJ_NEW: u16 = 25;
+pub const ACTOR_HELPER_OBJ_GET_FIELD: u16 = 26;
+pub const ACTOR_HELPER_OBJ_SET_FIELD: u16 = 27;
+pub const ACTOR_HELPER_VAL_EQ: u16 = 28;
+pub const ACTOR_HELPER_TYPE_OF: u16 = 29;
+pub const ACTOR_HELPER_PHP_TRUTHY: u16 = 30;
+pub const ACTOR_HELPER_PHP_ADD: u16 = 31;
 
 pub const ACTOR_ABORT_SENTINEL: i64 = i64::MIN + 0x24;
-const MAX_ACTOR_HEAP_WORDS: usize = 4096;
+const MAX_ARG_STACK: usize = 64;
 const MAX_PREEMPT_YIELD_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,10 +74,10 @@ pub enum ActorStatus {
     Dead(ExitReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActorMessage {
     pub from: ActorId,
-    pub value: i64,
+    pub payload: DetachedValue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +101,7 @@ pub struct ActorMetrics {
 struct Actor {
     slot_id: SlotId,
     state: i64,
-    heap: Vec<i64>,
+    heap: ActorHeap,
     mailbox: VecDeque<ActorMessage>,
     status: ActorStatus,
     killed: Arc<AtomicBool>,
@@ -123,7 +147,8 @@ impl AtomicActorMetrics {
 struct ActorExecCtx<'a> {
     system: &'a ActorSystemInner,
     pid: ActorId,
-    heap: Vec<i64>,
+    heap: ActorHeap,
+    arg_stack: Vec<i64>,
     killed: Arc<AtomicBool>,
     max_total_reductions: Option<u64>,
     used_reductions: u64,
@@ -157,16 +182,43 @@ unsafe fn exec_ctx<'a>(ctx: *mut VmContext) -> &'a mut ActorExecCtx<'a> {
     &mut *((*ctx).runtime_data as *mut ActorExecCtx<'a>)
 }
 
+#[inline(always)]
+unsafe fn fail_actor(ctx: *mut VmContext, e: &mut ActorExecCtx, code: i64) -> i64 {
+    e.crashed = Some(ExitReason::Crashed(code));
+    (*ctx).reductions = 0;
+    ACTOR_ABORT_SENTINEL
+}
+
+fn decode_sym_or_id(raw: i64) -> u32 {
+    RedValue(raw).as_symbol().unwrap_or(raw as u32)
+}
+
 unsafe extern "C" fn helper_self_pid(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     exec_ctx(ctx).pid.0 as i64
 }
 
 unsafe extern "C" fn helper_send(ctx: *mut VmContext, target_pid: i64, value: i64) -> i64 {
     let e = exec_ctx(ctx);
-    if target_pid <= 0 {
+    let target = if let Some(p) = RedValue(target_pid).as_pid() {
+        p
+    } else if target_pid > 0 {
+        target_pid as u64
+    } else {
         return 0;
-    }
-    if e.system.send(e.pid, ActorId(target_pid as u64), value) {
+    };
+    let rv = RedValue(value);
+    let payload = if rv.is_heap_handle() && e.heap.get(rv).is_some() {
+        match e.heap.detach(rv) {
+            Ok(d) => d,
+            Err(_) => {
+                let _ = fail_actor(ctx, e, -3);
+                return 0;
+            }
+        }
+    } else {
+        DetachedValue::Imm(value)
+    };
+    if e.system.send_detached(e.pid, ActorId(target), payload) {
         1
     } else {
         0
@@ -186,44 +238,45 @@ unsafe extern "C" fn helper_heap_alloc(ctx: *mut VmContext, words: i64, _b: i64)
     if words < 0 {
         return -1;
     }
-    let w = words as usize;
-    let cur = e.heap.len();
-    let Some(new_len) = cur.checked_add(w) else {
-        return -1;
-    };
-    if new_len > MAX_ACTOR_HEAP_WORDS {
-        return -1;
-    }
-    e.heap.resize(new_len, 0);
-    cur as i64
+    e.heap
+        .alloc_words(words as usize)
+        .map(|o| o as i64)
+        .unwrap_or(-1)
 }
 
 unsafe extern "C" fn helper_heap_load(ctx: *mut VmContext, offset: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
-    if offset < 0 || (offset as usize) >= e.heap.len() {
-        e.crashed = Some(ExitReason::Crashed(-2));
-        (*ctx).reductions = 0;
+    if offset < 0 {
+        let _ = fail_actor(ctx, e, -2);
         return 0;
     }
-    e.heap[offset as usize]
+    match e.heap.load_word(offset as usize) {
+        Some(v) => v,
+        None => {
+            let _ = fail_actor(ctx, e, -2);
+            0
+        }
+    }
 }
 
 unsafe extern "C" fn helper_heap_store(ctx: *mut VmContext, offset: i64, val: i64) -> i64 {
     let e = exec_ctx(ctx);
-    if offset < 0 || (offset as usize) >= e.heap.len() {
-        e.crashed = Some(ExitReason::Crashed(-2));
-        (*ctx).reductions = 0;
+    if offset < 0 {
+        let _ = fail_actor(ctx, e, -2);
         return 0;
     }
-    e.heap[offset as usize] = val;
-    val
+    match e.heap.store_word(offset as usize, val) {
+        Some(v) => v,
+        None => {
+            let _ = fail_actor(ctx, e, -2);
+            0
+        }
+    }
 }
 
 unsafe extern "C" fn helper_crash(ctx: *mut VmContext, reason: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
-    e.crashed = Some(ExitReason::Crashed(reason));
-    (*ctx).reductions = 0;
-    ACTOR_ABORT_SENTINEL
+    fail_actor(ctx, e, reason)
 }
 
 unsafe extern "C" fn helper_mri_to_zend(_ctx: *mut VmContext, v: i64, _b: i64) -> i64 {
@@ -234,6 +287,196 @@ unsafe extern "C" fn helper_mri_to_zend(_ctx: *mut VmContext, v: i64, _b: i64) -
 unsafe extern "C" fn helper_zend_to_mri(_ctx: *mut VmContext, v: i64, _b: i64) -> i64 {
     let n = v >> 4;
     (((n as u64) << 1) | 1) as i64
+}
+
+unsafe extern "C" fn helper_str_from_sym(ctx: *mut VmContext, sym_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let sym_id = decode_sym_or_id(sym_raw);
+    let Some(name) = symbol_name(sym_id) else {
+        return fail_actor(ctx, e, -4);
+    };
+    e.heap
+        .alloc_str(name)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_concat(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_concat(RedValue(a), RedValue(b))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_push(ctx: *mut VmContext, target: i64, suffix: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_push(RedValue(target), RedValue(suffix))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -5))
+}
+
+unsafe extern "C" fn helper_str_len(ctx: *mut VmContext, target: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_len(RedValue(target))
+        .map(|len| RedValue::from_int(len as i64).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_freeze(ctx: *mut VmContext, target: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .str_freeze(RedValue(target))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_arr_new(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .alloc_array(Vec::new())
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_arr_push(ctx: *mut VmContext, arr: i64, val: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .arr_push(RedValue(arr), RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_arr_get(ctx: *mut VmContext, arr: i64, idx_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(idx) = RedValue(idx_raw).as_int() else {
+        return fail_actor(ctx, e, -6);
+    };
+    e.heap
+        .arr_get(RedValue(arr), idx)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_push_arg(ctx: *mut VmContext, val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    if e.arg_stack.len() >= MAX_ARG_STACK {
+        return fail_actor(ctx, e, -7);
+    }
+    e.arg_stack.push(val);
+    0
+}
+
+unsafe extern "C" fn helper_arr_set(ctx: *mut VmContext, arr: i64, idx_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(idx) = RedValue(idx_raw).as_int() else {
+        return fail_actor(ctx, e, -6);
+    };
+    e.heap
+        .arr_set(RedValue(arr), idx, RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_arr_len(ctx: *mut VmContext, arr: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .arr_len(RedValue(arr))
+        .map(|len| RedValue::from_int(len as i64).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_map_new(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .alloc_map(Vec::new())
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_get(ctx: *mut VmContext, map: i64, key: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_get(RedValue(map), RedValue(key))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_set(ctx: *mut VmContext, map: i64, key: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    e.heap
+        .map_set(RedValue(map), RedValue(key), RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_len(ctx: *mut VmContext, map: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_len(RedValue(map))
+        .map(|len| RedValue::from_int(len as i64).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_obj_new(ctx: *mut VmContext, class_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let class_id = decode_sym_or_id(class_raw);
+    e.heap
+        .alloc_object(class_id)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_obj_get_field(ctx: *mut VmContext, obj: i64, field_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let field_id = decode_sym_or_id(field_raw);
+    e.heap
+        .obj_get_field(RedValue(obj), field_id)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_obj_set_field(ctx: *mut VmContext, obj: i64, field_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let field_id = decode_sym_or_id(field_raw);
+    e.heap
+        .obj_set_field(RedValue(obj), field_id, RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_val_eq(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    RedValue::from_bool(e.heap.values_equal(RedValue(a), RedValue(b))).0
+}
+
+unsafe extern "C" fn helper_type_of(ctx: *mut VmContext, a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    RedValue::from_int(e.heap.type_of(RedValue(a))).0
+}
+
+unsafe extern "C" fn helper_php_truthy(ctx: *mut VmContext, a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    RedValue::from_bool(e.heap.php_is_truthy(RedValue(a))).0
+}
+
+unsafe extern "C" fn helper_php_add(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .php_add(RedValue(a), RedValue(b))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -10))
 }
 
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
@@ -308,7 +551,7 @@ impl ActorSystem {
         reductions_per_slice: u64,
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
-        let helpers: [SlotFn; 9] = [
+        let helpers: [SlotFn; 32] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -318,6 +561,29 @@ impl ActorSystem {
             helper_crash,
             helper_mri_to_zend,
             helper_zend_to_mri,
+            helper_send,
+            helper_str_from_sym,
+            helper_str_concat,
+            helper_str_push,
+            helper_str_len,
+            helper_str_freeze,
+            helper_arr_new,
+            helper_arr_push,
+            helper_arr_get,
+            helper_push_arg,
+            helper_arr_set,
+            helper_arr_len,
+            helper_map_new,
+            helper_map_get,
+            helper_map_set,
+            helper_map_len,
+            helper_obj_new,
+            helper_obj_get_field,
+            helper_obj_set_field,
+            helper_val_eq,
+            helper_type_of,
+            helper_php_truthy,
+            helper_php_add,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -429,12 +695,24 @@ impl ActorSystem {
         self.inner.send(from, to, value)
     }
 
+    pub fn send_detached(&self, from: ActorId, to: ActorId, payload: DetachedValue) -> bool {
+        self.inner.send_detached(from, to, payload)
+    }
+
     pub fn kill(&self, pid: ActorId) -> bool {
         self.inner.kill(pid)
     }
 
     pub fn actor_state(&self, pid: ActorId) -> Option<i64> {
         self.inner.actor_state(pid)
+    }
+
+    pub fn actor_detached_state(&self, pid: ActorId) -> Option<DetachedValue> {
+        self.inner.actor_detached_state(pid)
+    }
+
+    pub fn actor_heap_object_count(&self, pid: ActorId) -> Option<usize> {
+        self.inner.actor_heap_object_count(pid)
     }
 
     pub fn actor_status(&self, pid: ActorId) -> Option<ActorStatus> {
@@ -569,7 +847,7 @@ impl ActorSystemInner {
         let actor = Arc::new(Mutex::new(Actor {
             slot_id,
             state: init_state,
-            heap: Vec::new(),
+            heap: ActorHeap::new(),
             mailbox: VecDeque::new(),
             status: ActorStatus::Waiting,
             killed: Arc::new(AtomicBool::new(false)),
@@ -600,6 +878,10 @@ impl ActorSystemInner {
     }
 
     pub fn send(&self, from: ActorId, to: ActorId, value: i64) -> bool {
+        self.send_detached(from, to, DetachedValue::Imm(value))
+    }
+
+    pub fn send_detached(&self, from: ActorId, to: ActorId, payload: DetachedValue) -> bool {
         let target_arc = self.actors.lock().unwrap().get(&to).cloned();
         let Some(arc) = target_arc else {
             return false;
@@ -611,7 +893,7 @@ impl ActorSystemInner {
             {
                 return false;
             }
-            actor.mailbox.push_back(ActorMessage { from, value });
+            actor.mailbox.push_back(ActorMessage { from, payload });
             if actor.status == ActorStatus::Waiting {
                 actor.status = ActorStatus::Runnable;
                 true
@@ -641,7 +923,7 @@ impl ActorSystemInner {
             actor.killed.store(true, Ordering::Release);
             if actor.status == ActorStatus::Waiting {
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
-                actor.heap = Vec::new();
+                actor.heap.clear();
                 actor.mailbox.clear();
                 std::mem::take(&mut actor.monitors)
             } else {
@@ -659,6 +941,23 @@ impl ActorSystemInner {
         let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
         let val = arc.lock().unwrap().state;
         Some(val)
+    }
+
+    pub fn actor_detached_state(&self, pid: ActorId) -> Option<DetachedValue> {
+        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let actor = arc.lock().unwrap();
+        let val = RedValue(actor.state);
+        actor
+            .heap
+            .detach(val)
+            .ok()
+            .or(Some(DetachedValue::Imm(RED_NIL)))
+    }
+
+    pub fn actor_heap_object_count(&self, pid: ActorId) -> Option<usize> {
+        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let cnt = arc.lock().unwrap().heap.object_count();
+        Some(cnt)
     }
 
     pub fn actor_status(&self, pid: ActorId) -> Option<ActorStatus> {
@@ -743,7 +1042,7 @@ impl ActorSystemInner {
                 slot_id: SlotId,
                 state: i64,
                 msg: ActorMessage,
-                heap: Vec<i64>,
+                heap: ActorHeap,
                 killed: Arc<AtomicBool>,
                 max_total_reductions: Option<u64>,
                 used_reductions: u64,
@@ -756,7 +1055,7 @@ impl ActorSystemInner {
             let mut actor = arc.lock().unwrap();
             if actor.killed.load(Ordering::Acquire) {
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
-                actor.heap = Vec::new();
+                actor.heap.clear();
                 actor.mailbox.clear();
                 Prep::KilledInQueue(std::mem::take(&mut actor.monitors))
             } else if let Some(msg) = actor.mailbox.pop_front() {
@@ -799,6 +1098,7 @@ impl ActorSystemInner {
                     system: self,
                     pid,
                     heap,
+                    arg_stack: Vec::new(),
                     killed: Arc::clone(&killed),
                     max_total_reductions,
                     used_reductions,
@@ -818,15 +1118,19 @@ impl ActorSystemInner {
                     reductions: slice_budget,
                     yield_trampoline: actor_yield_trampoline as *const () as usize,
                 };
-                let res = if (slot_id as usize) < self.max_slots {
-                    unsafe {
+                let attach_res = ectx.heap.attach(msg.payload);
+                let res = match attach_res {
+                    Ok(msg_rv) if (slot_id as usize) < self.max_slots => unsafe {
                         let base = self.dispatch_base as *const AtomicUsize;
                         let addr = (*base.add(slot_id as usize)).load(Ordering::Acquire);
                         let fn_ptr = core::mem::transmute::<usize, SlotFn>(addr);
-                        fn_ptr(&mut ctx as *mut VmContext, state, msg.value)
+                        fn_ptr(&mut ctx as *mut VmContext, state, msg_rv.0)
+                    },
+                    Err(_) => {
+                        ectx.crashed = Some(ExitReason::Crashed(-3));
+                        ACTOR_ABORT_SENTINEL
                     }
-                } else {
-                    ACTOR_ABORT_SENTINEL
+                    _ => ACTOR_ABORT_SENTINEL,
                 };
 
                 let tail_spent = slice_budget.saturating_sub(ctx.reductions).max(0) as u64;
@@ -858,7 +1162,7 @@ impl ActorSystemInner {
 
                     if let Some(reason) = fail_reason {
                         self.metrics.crashes.fetch_add(1, Ordering::Relaxed);
-                        actor.heap = Vec::new();
+                        actor.heap.clear();
                         let can_restart = reason != ExitReason::Killed
                             && actor
                                 .supervisor
