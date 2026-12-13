@@ -1114,4 +1114,81 @@ impl ActorHeap {
             }
         }
     }
+
+    /// Reclaims unreachable heap objects using fast $O(1)$ clear when `root` is
+    /// an immediate or Cheney copying/compacting GC preserving cycles when `root`
+    /// is a heap handle. Returns `(remapped_root, reclaimed_count)`.
+    pub fn collect_garbage(&mut self, root: RedValue) -> (RedValue, usize) {
+        let old_len = self.objects.len();
+        if old_len == 0 {
+            return (root, 0);
+        }
+        if !root.is_heap_handle() {
+            self.objects.clear();
+            if self.objects.capacity() > 1024 {
+                self.objects.shrink_to(256);
+            }
+            return (root, old_len);
+        }
+
+        fn copy_val(
+            v: RedValue,
+            old_objs: &mut [Option<HeapObject>],
+            fwd: &mut [u32],
+            new_objs: &mut Vec<HeapObject>,
+        ) -> RedValue {
+            let Some(idx) = v.as_heap_handle() else {
+                return v;
+            };
+            if idx >= old_objs.len() {
+                return v;
+            }
+            if fwd[idx] != u32::MAX {
+                return RedValue::from_heap_handle(fwd[idx]);
+            }
+            let Some(obj) = old_objs[idx].take() else {
+                return v;
+            };
+            let new_idx = new_objs.len() as u32;
+            fwd[idx] = new_idx;
+            new_objs.push(obj);
+            RedValue::from_heap_handle(new_idx)
+        }
+
+        let taken = std::mem::take(&mut self.objects);
+        let mut old_objs: Vec<Option<HeapObject>> = taken.into_iter().map(Some).collect();
+        let mut fwd = vec![u32::MAX; old_len];
+        let mut new_objs = Vec::with_capacity(old_len.min(256));
+
+        let new_root = copy_val(root, &mut old_objs, &mut fwd, &mut new_objs);
+        let mut scan = 0usize;
+        while scan < new_objs.len() {
+            let mut obj = std::mem::replace(&mut new_objs[scan], HeapObject::Float(0.0));
+            match &mut obj {
+                HeapObject::Array(items) => {
+                    for item in items.iter_mut() {
+                        *item = copy_val(*item, &mut old_objs, &mut fwd, &mut new_objs);
+                    }
+                }
+                HeapObject::Map(entries) => {
+                    for (k, v) in entries.iter_mut() {
+                        *k = copy_val(*k, &mut old_objs, &mut fwd, &mut new_objs);
+                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
+                    }
+                }
+                HeapObject::Object { fields, .. } => {
+                    for (_, v) in fields.iter_mut() {
+                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
+                    }
+                }
+                HeapObject::Str(_) | HeapObject::FrozenBin(_) | HeapObject::Float(_) => {}
+            }
+            new_objs[scan] = obj;
+            scan += 1;
+        }
+
+        let reclaimed = old_len.saturating_sub(new_objs.len());
+        self.objects = new_objs;
+        (new_root, reclaimed)
+    }
 }

@@ -28,6 +28,22 @@ pub mod os {
     pub const F_SETFL: i32 = 4;
     pub const O_NONBLOCK: i32 = 0x0004;
 
+    pub const POLLIN: i16 = 0x0001;
+    #[allow(dead_code)]
+    pub const POLLERR: i16 = 0x0008;
+    #[allow(dead_code)]
+    pub const POLLHUP: i16 = 0x0010;
+    pub const SIGINT: i32 = 2;
+    pub const SIGTERM: i32 = 15;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+
     pub const RTLD_LAZY: i32 = 1;
     #[allow(dead_code)]
     pub const RTLD_LOCAL: i32 = 4;
@@ -95,6 +111,8 @@ pub mod os {
         pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
         #[allow(dead_code)]
         pub fn dlclose(handle: *mut c_void) -> i32;
+        pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_uint, timeout: i32) -> i32;
+        pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
 }
 
@@ -123,6 +141,22 @@ pub mod os {
     pub const F_GETFL: i32 = 3;
     pub const F_SETFL: i32 = 4;
     pub const O_NONBLOCK: i32 = 0x0800;
+
+    pub const POLLIN: i16 = 0x0001;
+    #[allow(dead_code)]
+    pub const POLLERR: i16 = 0x0008;
+    #[allow(dead_code)]
+    pub const POLLHUP: i16 = 0x0010;
+    pub const SIGINT: i32 = 2;
+    pub const SIGTERM: i32 = 15;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
 
     pub const RTLD_LAZY: i32 = 1;
     #[allow(dead_code)]
@@ -161,5 +195,27 @@ pub mod os {
         pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
         #[allow(dead_code)]
         pub fn dlclose(handle: *mut c_void) -> i32;
+        pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_ulong, timeout: i32) -> i32;
+        pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+}
+
+static mut SHUTDOWN_FLAG_PTR: Option<&'static std::sync::atomic::AtomicBool> = None;
+
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    #[allow(static_mut_refs)]
+    unsafe {
+        if let Some(flag) = SHUTDOWN_FLAG_PTR {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Registers `SIGINT` and `SIGTERM` handlers that flip `flag` atomically to `true`.
+pub fn install_shutdown_signal_flag(flag: &'static std::sync::atomic::AtomicBool) {
+    unsafe {
+        SHUTDOWN_FLAG_PTR = Some(flag);
+        os::signal(os::SIGINT, handle_shutdown_signal);
+        os::signal(os::SIGTERM, handle_shutdown_signal);
     }
 }

@@ -13,8 +13,9 @@ use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
 use crate::io_reactor::{AcceptMode, IoMetrics, IoReactor, SocketId};
 use crate::ir::IrFunction;
-use crate::nif::{DirtyJob, NifFn, NifKind, NifRegistry};
+use crate::nif::{DirtyJob, DirtyJobKind, NifFn, NifKind, NifRegistry};
 use crate::opt::inject_reductions;
+use crate::port::{PortMetrics, PortPoolConfig, PortRegistry};
 use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::CoatQuality;
 use crate::value::{
@@ -104,6 +105,9 @@ pub const ACTOR_HELPER_EMPTY: u16 = 76;
 pub const ACTOR_HELPER_HAS_KEY: u16 = 77;
 pub const ACTOR_HELPER_LINK: u16 = 78;
 pub const ACTOR_HELPER_TRAP_EXIT: u16 = 79;
+pub const ACTOR_HELPER_PORT_CALL: u16 = 80;
+pub const ACTOR_HELPER_PORT_CALL_ASYNC: u16 = 81;
+pub const ACTOR_HELPER_TLS_LISTEN: u16 = 82;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -174,12 +178,15 @@ pub struct ActorMetrics {
     pub nif_sync_calls: u64,
     pub nif_async_calls: u64,
     pub mailbox_drops: u64,
+    pub gc_collections: u64,
+    pub gc_objects_reclaimed: u64,
 }
 
 struct Actor {
     slot_id: SlotId,
     state: i64,
     heap: ActorHeap,
+    gc_threshold: usize,
     mailbox: VecDeque<ActorMessage>,
     max_mailbox_size: usize,
     status: ActorStatus,
@@ -203,6 +210,8 @@ struct AtomicActorMetrics {
     nif_sync_calls: AtomicU64,
     nif_async_calls: AtomicU64,
     mailbox_drops: AtomicU64,
+    gc_collections: AtomicU64,
+    gc_objects_reclaimed: AtomicU64,
 }
 
 impl AtomicActorMetrics {
@@ -217,6 +226,8 @@ impl AtomicActorMetrics {
             nif_sync_calls: AtomicU64::new(0),
             nif_async_calls: AtomicU64::new(0),
             mailbox_drops: AtomicU64::new(0),
+            gc_collections: AtomicU64::new(0),
+            gc_objects_reclaimed: AtomicU64::new(0),
         }
     }
 
@@ -231,6 +242,8 @@ impl AtomicActorMetrics {
             nif_sync_calls: self.nif_sync_calls.load(Ordering::Relaxed),
             nif_async_calls: self.nif_async_calls.load(Ordering::Relaxed),
             mailbox_drops: self.mailbox_drops.load(Ordering::Relaxed),
+            gc_collections: self.gc_collections.load(Ordering::Relaxed),
+            gc_objects_reclaimed: self.gc_objects_reclaimed.load(Ordering::Relaxed),
         }
     }
 }
@@ -1119,6 +1132,112 @@ unsafe extern "C" fn helper_trap_exit(ctx: *mut VmContext, flag: i64, _b: i64) -
     RedValue::from_bool(ok).0
 }
 
+unsafe extern "C" fn helper_port_call(ctx: *mut VmContext, pool_val: i64, op_val: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(payload_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(timeout_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(pool) = extract_nif_name(e, pool_val) else {
+        return fail_actor(ctx, e, -13);
+    };
+    let Some(op) = extract_nif_name(e, op_val) else {
+        return fail_actor(ctx, e, -13);
+    };
+    let Ok(payload) = detach_value_for_send(e, payload_raw) else {
+        return fail_actor(ctx, e, -3);
+    };
+    let timeout_ms =
+        RedValue(timeout_raw)
+            .as_int()
+            .and_then(|v| if v > 0 { Some(v as u64) } else { None });
+    let detached = match e.system.port_call_sync(&pool, &op, &payload, timeout_ms) {
+        Ok(d) => d,
+        Err(msg) => nif_error_map(msg),
+    };
+    e.heap
+        .attach(detached)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -3))
+}
+
+unsafe extern "C" fn helper_port_call_async(
+    ctx: *mut VmContext,
+    pool_val: i64,
+    op_val: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(payload_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(tag_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(timeout_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(pool) = extract_nif_name(e, pool_val) else {
+        return fail_actor(ctx, e, -13);
+    };
+    let Some(op) = extract_nif_name(e, op_val) else {
+        return fail_actor(ctx, e, -13);
+    };
+    let Ok(payload) = detach_value_for_send(e, payload_raw) else {
+        return fail_actor(ctx, e, -3);
+    };
+    let reply_tag = if tag_raw == RED_NIL {
+        None
+    } else {
+        let Ok(t) = detach_value_for_send(e, tag_raw) else {
+            return fail_actor(ctx, e, -3);
+        };
+        Some(t)
+    };
+    let timeout_ms =
+        RedValue(timeout_raw)
+            .as_int()
+            .and_then(|v| if v > 0 { Some(v as u64) } else { None });
+    let ok = e
+        .system
+        .port_call_async(&pool, &op, payload, timeout_ms, e.pid, reply_tag);
+    RedValue::from_bool(ok).0
+}
+
+unsafe extern "C" fn helper_tls_listen(
+    ctx: *mut VmContext,
+    port_raw: i64,
+    handler_slot_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(key_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(cert_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let (Some(port), Some(slot), Some(cert_path), Some(key_path)) = (
+        RedValue(port_raw).as_int(),
+        RedValue(handler_slot_raw).as_int(),
+        extract_nif_name(e, cert_raw),
+        extract_nif_name(e, key_raw),
+    ) else {
+        return RedValue::from_int(-1).0;
+    };
+    if !(0..=65535).contains(&port) || slot < 0 || slot > u32::MAX as i64 {
+        return RedValue::from_int(-1).0;
+    }
+    let addr = format!("127.0.0.1:{port}");
+    match e
+        .system
+        .tls_listen_spawn(&addr, &cert_path, &key_path, slot as SlotId)
+    {
+        Ok((sock_id, _)) => RedValue::from_int(sock_id.0 as i64).0,
+        Err(_) => RedValue::from_int(-1).0,
+    }
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -1176,6 +1295,7 @@ pub(crate) struct ActorSystemInner {
     metrics: AtomicActorMetrics,
     reactor: Arc<IoReactor>,
     nifs: NifRegistry,
+    ports: PortRegistry,
     dirty_queue: Mutex<VecDeque<DirtyJob>>,
     dirty_cv: Condvar,
     registry: Mutex<HashMap<u32, ActorId>>,
@@ -1203,7 +1323,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 80] = [
+        let helpers: [SlotFn; 83] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1284,6 +1404,9 @@ impl ActorSystem {
             helper_has_key,
             helper_link,
             helper_trap_exit,
+            helper_port_call,
+            helper_port_call_async,
+            helper_tls_listen,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -1310,6 +1433,7 @@ impl ActorSystem {
             metrics: AtomicActorMetrics::new(),
             reactor,
             nifs: NifRegistry::new_with_builtins(),
+            ports: PortRegistry::new(),
             dirty_queue: Mutex::new(VecDeque::new()),
             dirty_cv: Condvar::new(),
             registry: Mutex::new(HashMap::new()),
@@ -1489,6 +1613,35 @@ impl ActorSystem {
         self.inner.tcp_listen_spawn(addr, handler_slot)
     }
 
+    pub fn tls_listen_spawn(
+        &self,
+        addr: &str,
+        cert_path: &str,
+        key_path: &str,
+        handler_slot: SlotId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.inner
+            .tls_listen_spawn(addr, cert_path, key_path, handler_slot)
+    }
+
+    /// Stops accepting new connections on all listeners and waits up to
+    /// `drain_timeout` for active connections and pending actor turns to drain.
+    pub fn graceful_shutdown(&self, drain_timeout: Duration) -> bool {
+        self.inner.reactor.close_all_listeners();
+        let deadline = std::time::Instant::now() + drain_timeout;
+        loop {
+            let io_m = self.inner.reactor.metrics();
+            let pending = self.inner.pending_turns.load(Ordering::Acquire);
+            if io_m.active_conns == 0 && pending == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn tcp_listen_notify(
         &self,
         addr: &str,
@@ -1523,6 +1676,37 @@ impl ActorSystem {
 
     pub fn register_nif(&self, name: &str, kind: NifKind, func: NifFn) {
         self.inner.nifs.register(name, kind, func);
+    }
+
+    pub fn register_port_pool(&self, cfg: PortPoolConfig) -> io::Result<()> {
+        self.inner.ports.register(cfg)
+    }
+
+    pub fn port_metrics(&self, pool: &str) -> Option<PortMetrics> {
+        self.inner.ports.get(pool).map(|p| p.metrics())
+    }
+
+    pub fn port_call_sync(
+        &self,
+        pool: &str,
+        op: &str,
+        payload: &DetachedValue,
+        timeout_ms: Option<u64>,
+    ) -> Result<DetachedValue, String> {
+        self.inner.port_call_sync(pool, op, payload, timeout_ms)
+    }
+
+    pub fn port_call_async(
+        &self,
+        pool: &str,
+        op: &str,
+        payload: DetachedValue,
+        timeout_ms: Option<u64>,
+        reply_to: ActorId,
+        reply_tag: Option<DetachedValue>,
+    ) -> bool {
+        self.inner
+            .port_call_async(pool, op, payload, timeout_ms, reply_to, reply_tag)
     }
 
     pub fn nif_call_sync(
@@ -1593,6 +1777,7 @@ impl Drop for ActorSystem {
         for h in handles {
             let _ = h.join();
         }
+        self.inner.ports.shutdown_all();
     }
 }
 
@@ -1626,6 +1811,21 @@ impl ActorSystemInner {
     ) -> io::Result<(SocketId, SocketAddr)> {
         self.reactor
             .tcp_listen(addr, AcceptMode::SpawnPerConn { handler_slot })
+    }
+
+    pub(crate) fn tls_listen_spawn(
+        &self,
+        addr: &str,
+        cert_path: &str,
+        key_path: &str,
+        handler_slot: SlotId,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        self.reactor.tls_listen(
+            addr,
+            cert_path,
+            key_path,
+            AcceptMode::SpawnPerConn { handler_slot },
+        )
     }
 
     pub(crate) fn tcp_listen_notify(
@@ -1693,8 +1893,54 @@ impl ActorSystemInner {
         {
             let mut dq = self.dirty_queue.lock().unwrap();
             dq.push_back(DirtyJob {
-                nif_name: name.to_string(),
-                args,
+                kind: DirtyJobKind::Nif {
+                    nif_name: name.to_string(),
+                    args,
+                },
+                reply_to,
+                reply_tag,
+            });
+            self.dirty_cv.notify_one();
+        }
+        true
+    }
+
+    pub(crate) fn port_call_sync(
+        &self,
+        pool_name: &str,
+        op: &str,
+        payload: &DetachedValue,
+        timeout_ms: Option<u64>,
+    ) -> Result<DetachedValue, String> {
+        let pool = self
+            .ports
+            .get(pool_name)
+            .ok_or_else(|| format!("unknown port pool '{pool_name}'"))?;
+        pool.call(op, payload, timeout_ms)
+    }
+
+    pub(crate) fn port_call_async(
+        &self,
+        pool_name: &str,
+        op: &str,
+        payload: DetachedValue,
+        timeout_ms: Option<u64>,
+        reply_to: ActorId,
+        reply_tag: Option<DetachedValue>,
+    ) -> bool {
+        if self.ports.get(pool_name).is_none() {
+            return false;
+        }
+        self.pending_turns.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut dq = self.dirty_queue.lock().unwrap();
+            dq.push_back(DirtyJob {
+                kind: DirtyJobKind::Port {
+                    pool: pool_name.to_string(),
+                    op: op.to_string(),
+                    payload,
+                    timeout_ms: timeout_ms.unwrap_or(0),
+                },
                 reply_to,
                 reply_tag,
             });
@@ -1885,6 +2131,7 @@ impl ActorSystemInner {
             slot_id,
             state: init_state,
             heap: ActorHeap::new(),
+            gc_threshold: 128,
             mailbox: VecDeque::new(),
             max_mailbox_size: DEFAULT_MAX_MAILBOX_SIZE,
             status: ActorStatus::Waiting,
@@ -2238,7 +2485,25 @@ impl ActorSystemInner {
                 return;
             };
 
-            let out = match self.nifs.call_sync(&job.nif_name, &job.args) {
+            let out = match job.kind {
+                DirtyJobKind::Nif { nif_name, args } => self.nifs.call_sync(&nif_name, &args),
+                DirtyJobKind::Port {
+                    pool,
+                    op,
+                    payload,
+                    timeout_ms,
+                } => self.port_call_sync(
+                    &pool,
+                    &op,
+                    &payload,
+                    if timeout_ms == 0 {
+                        None
+                    } else {
+                        Some(timeout_ms)
+                    },
+                ),
+            };
+            let out = match out {
                 Ok(d) => d,
                 Err(msg) => nif_error_map(msg),
             };
@@ -2264,6 +2529,7 @@ impl ActorSystemInner {
                 state: i64,
                 msg: ActorMessage,
                 heap: ActorHeap,
+                gc_threshold: usize,
                 killed: Arc<AtomicBool>,
                 max_total_reductions: Option<u64>,
                 used_reductions: u64,
@@ -2286,6 +2552,7 @@ impl ActorSystemInner {
                     state: actor.state,
                     msg,
                     heap: std::mem::take(&mut actor.heap),
+                    gc_threshold: actor.gc_threshold,
                     killed: Arc::clone(&actor.killed),
                     max_total_reductions: actor.max_total_reductions,
                     used_reductions: actor.used_reductions,
@@ -2313,6 +2580,7 @@ impl ActorSystemInner {
                 state,
                 msg,
                 heap,
+                gc_threshold,
                 killed,
                 max_total_reductions,
                 used_reductions,
@@ -2361,17 +2629,46 @@ impl ActorSystemInner {
                 let tail_spent = slice_budget.saturating_sub(ctx.reductions).max(0) as u64;
                 let total_used = ectx.used_reductions.saturating_add(tail_spent);
 
-                let fail_reason = if let Some(r) = ectx.crashed {
-                    Some(r)
+                let (mut fail_reason, mut res) = if let Some(r) = ectx.crashed {
+                    (Some(r), ACTOR_ABORT_SENTINEL)
                 } else if ectx.killed.load(Ordering::Acquire) {
-                    Some(ExitReason::Killed)
+                    (Some(ExitReason::Killed), ACTOR_ABORT_SENTINEL)
                 } else if res == ACTOR_ABORT_SENTINEL {
-                    Some(ExitReason::Crashed(-1))
+                    (Some(ExitReason::Crashed(-1)), ACTOR_ABORT_SENTINEL)
                 } else if ectx.exception_pending.is_some() {
-                    Some(ExitReason::Crashed(-20))
+                    (Some(ExitReason::Crashed(-20)), ACTOR_ABORT_SENTINEL)
                 } else {
-                    None
+                    (None, res)
                 };
+                let _ = &mut fail_reason;
+
+                let mut next_gc_threshold = gc_threshold;
+                if fail_reason.is_none() {
+                    let obj_cnt = ectx.heap.object_count();
+                    if !RedValue(res).is_heap_handle() {
+                        if obj_cnt > 0 {
+                            let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
+                            res = nr.0;
+                            self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
+                            self.metrics
+                                .gc_objects_reclaimed
+                                .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                        }
+                        next_gc_threshold = 128;
+                    } else if obj_cnt >= gc_threshold {
+                        let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
+                        res = nr.0;
+                        next_gc_threshold = ectx
+                            .heap
+                            .object_count()
+                            .saturating_mul(2)
+                            .clamp(128, 32_768);
+                        self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .gc_objects_reclaimed
+                            .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                    }
+                }
 
                 self.metrics
                     .messages_processed
@@ -2445,6 +2742,7 @@ impl ActorSystemInner {
                     } else {
                         actor.state = res;
                         actor.heap = ectx.heap;
+                        actor.gc_threshold = next_gc_threshold;
                         if !actor.mailbox.is_empty() {
                             actor.status = ActorStatus::Runnable;
                             NextStep::RequeueSameTurn
@@ -2520,6 +2818,7 @@ impl ActorSystemInner {
                 if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
                     actor.heap.clear();
+                    actor.gc_threshold = 128;
                     actor.mailbox.clear();
                     actor.slot_id = spec_slot;
                     actor.state = spec_init;

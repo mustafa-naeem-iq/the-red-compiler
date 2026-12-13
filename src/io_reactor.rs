@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::actor::{ActorId, ActorSystemInner};
 use crate::hash::SlotId;
 use crate::sys::os;
+use crate::tls::{TlsConn, TlsHandshakeState, TlsIoResult, TlsServerCtx};
 use crate::value::{DetachedValue, RedValue, RED_NIL};
 
 /// Unique handle for an async TCP listener or connection managed by `IoReactor`.
@@ -72,6 +73,7 @@ struct ListenerEntry {
     fd: RawFd,
     local_addr: SocketAddr,
     mode: AcceptMode,
+    tls_ctx: Option<Arc<TlsServerCtx>>,
 }
 
 struct ConnEntry {
@@ -82,6 +84,7 @@ struct ConnEntry {
     write_buf: VecDeque<u8>,
     write_armed: bool,
     close_after_write: bool,
+    tls: Option<TlsConn>,
 }
 
 struct ReactorState {
@@ -481,6 +484,26 @@ impl IoReactor {
     }
 
     pub fn tcp_listen(&self, addr: &str, mode: AcceptMode) -> io::Result<(SocketId, SocketAddr)> {
+        self.listen_inner(addr, mode, None)
+    }
+
+    pub fn tls_listen(
+        &self,
+        addr: &str,
+        cert_path: &str,
+        key_path: &str,
+        mode: AcceptMode,
+    ) -> io::Result<(SocketId, SocketAddr)> {
+        let ctx = Arc::new(TlsServerCtx::from_pem_files(cert_path, key_path)?);
+        self.listen_inner(addr, mode, Some(ctx))
+    }
+
+    fn listen_inner(
+        &self,
+        addr: &str,
+        mode: AcceptMode,
+        tls_ctx: Option<Arc<TlsServerCtx>>,
+    ) -> io::Result<(SocketId, SocketAddr)> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
@@ -498,11 +521,24 @@ impl IoReactor {
                     fd,
                     local_addr,
                     mode,
+                    tls_ctx,
                 },
             );
         }
         self.wake();
         Ok((sock_id, local_addr))
+    }
+
+    pub fn close_all_listeners(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let all: Vec<ListenerEntry> = st.listeners.drain().map(|(_, v)| v).collect();
+            for l in all {
+                st.fd_map.remove(&l.fd);
+                poller::deregister(self.poller_fd, l.fd, false);
+            }
+        }
+        self.wake();
     }
 
     pub fn tcp_connect(&self, addr: &str, owner_pid: ActorId) -> io::Result<SocketId> {
@@ -526,6 +562,7 @@ impl IoReactor {
                     write_buf: VecDeque::new(),
                     write_armed: false,
                     close_after_write: false,
+                    tls: None,
                 },
             );
         }
@@ -557,27 +594,49 @@ impl IoReactor {
 
             let mut written = 0usize;
             let mut fatal_err: Option<io::Error> = None;
-            if conn.write_buf.is_empty() {
-                while written < bytes.len() {
-                    match conn.stream.write(&bytes[written..]) {
-                        Ok(0) => {
-                            fatal_err = Some(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "tcp write returned 0",
-                            ));
-                            break;
+            let tls_ready = conn.tls.as_ref().map_or(true, |t| t.is_handshake_done());
+            if conn.write_buf.is_empty() && tls_ready {
+                if let Some(tls) = conn.tls.as_mut() {
+                    while written < bytes.len() {
+                        match tls.write(&bytes[written..]) {
+                            TlsIoResult::Ok(n) => {
+                                written += n;
+                                self.metrics
+                                    .tcp_bytes_written
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            TlsIoResult::WantRead | TlsIoResult::WantWrite => break,
+                            TlsIoResult::Eof | TlsIoResult::Error => {
+                                fatal_err = Some(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "tls write failed",
+                                ));
+                                break;
+                            }
                         }
-                        Ok(n) => {
-                            written += n;
-                            self.metrics
-                                .tcp_bytes_written
-                                .fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => {
-                            fatal_err = Some(e);
-                            break;
+                    }
+                } else {
+                    while written < bytes.len() {
+                        match conn.stream.write(&bytes[written..]) {
+                            Ok(0) => {
+                                fatal_err = Some(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "tcp write returned 0",
+                                ));
+                                break;
+                            }
+                            Ok(n) => {
+                                written += n;
+                                self.metrics
+                                    .tcp_bytes_written
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                fatal_err = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
@@ -764,19 +823,28 @@ impl IoReactor {
             };
             loop {
                 match entry.listener.accept() {
-                    Ok((stream, _peer)) => accepted.push((stream, entry.mode)),
+                    Ok((stream, _peer)) => {
+                        accepted.push((stream, entry.mode, entry.tls_ctx.clone()))
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
             }
         }
 
-        for (stream, mode) in accepted {
+        for (stream, mode, tls_ctx) in accepted {
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
             let local_addr = stream.local_addr().ok();
             let fd = stream.as_raw_fd();
+            let tls_conn = match tls_ctx {
+                Some(ref ctx) => match TlsConn::new_server(ctx, fd) {
+                    Ok(t) => Some(t),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
             let sock_id = SocketId(self.next_sock_id.fetch_add(1, Ordering::Relaxed));
             let owner_pid = match mode {
                 AcceptMode::SpawnPerConn { handler_slot } => {
@@ -799,6 +867,7 @@ impl IoReactor {
                             write_buf: VecDeque::new(),
                             write_armed: false,
                             close_after_write: false,
+                            tls: tls_conn,
                         },
                     );
                     true
@@ -834,36 +903,108 @@ impl IoReactor {
         let mut eof_closed = false;
         let owner_pid: ActorId;
 
+        let mut tls_handshake_failed = false;
+
         {
             let mut st = self.state.lock().unwrap();
+            let mut failed_fd: Option<(i32, bool)> = None;
+            {
+                let Some(conn) = st.conns.get_mut(&cid) else {
+                    return;
+                };
+                owner_pid = conn.owner_pid;
+
+                if let Some(tls) = conn.tls.as_mut() {
+                    if !tls.is_handshake_done() {
+                        match tls.drive_handshake() {
+                            TlsHandshakeState::Done => {}
+                            TlsHandshakeState::WantWrite => {
+                                if !conn.write_armed {
+                                    let _ = poller::set_write(self.poller_fd, conn.fd, true);
+                                    conn.write_armed = true;
+                                }
+                                return;
+                            }
+                            TlsHandshakeState::WantRead => {
+                                if conn.write_armed && conn.write_buf.is_empty() {
+                                    let _ = poller::set_write(self.poller_fd, conn.fd, false);
+                                    conn.write_armed = false;
+                                }
+                                return;
+                            }
+                            TlsHandshakeState::Error => {
+                                failed_fd = Some((conn.fd, conn.write_armed));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((fd, armed)) = failed_fd {
+                st.conns.remove(&cid);
+                st.fd_map.remove(&fd);
+                poller::deregister(self.poller_fd, fd, armed);
+                tls_handshake_failed = true;
+            }
+
+            if tls_handshake_failed {
+                drop(st);
+                let _ =
+                    system.send_detached(ActorId(cid.0), owner_pid, DetachedValue::Imm(RED_NIL));
+                return;
+            }
+
             let Some(conn) = st.conns.get_mut(&cid) else {
                 return;
             };
-            owner_pid = conn.owner_pid;
 
-            if writable {
+            if writable || (conn.tls.is_some() && !conn.write_buf.is_empty()) {
                 let mut write_failed = false;
+                let mut want_write_again = false;
                 while !conn.write_buf.is_empty() {
                     let front = conn.write_buf.as_slices().0;
                     if front.is_empty() {
                         break;
                     }
-                    match conn.stream.write(front) {
-                        Ok(0) => {
-                            write_failed = true;
-                            break;
+                    if let Some(tls) = conn.tls.as_mut() {
+                        match tls.write(front) {
+                            TlsIoResult::Ok(n) => {
+                                conn.write_buf.drain(..n);
+                                self.metrics
+                                    .tcp_bytes_written
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            TlsIoResult::WantWrite => {
+                                want_write_again = true;
+                                break;
+                            }
+                            TlsIoResult::WantRead => break,
+                            TlsIoResult::Eof | TlsIoResult::Error => {
+                                write_failed = true;
+                                break;
+                            }
                         }
-                        Ok(n) => {
-                            conn.write_buf.drain(..n);
-                            self.metrics
-                                .tcp_bytes_written
-                                .fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            write_failed = true;
-                            break;
+                    } else {
+                        match conn.stream.write(front) {
+                            Ok(0) => {
+                                write_failed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                conn.write_buf.drain(..n);
+                                self.metrics
+                                    .tcp_bytes_written
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                want_write_again = true;
+                                break;
+                            }
+                            Err(_) => {
+                                write_failed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -876,30 +1017,58 @@ impl IoReactor {
                     poller::deregister(self.poller_fd, fd, armed);
                     return;
                 }
-                if conn.write_buf.is_empty() && conn.write_armed {
+                if !conn.write_buf.is_empty() && want_write_again && !conn.write_armed {
+                    let _ = poller::set_write(self.poller_fd, conn.fd, true);
+                    conn.write_armed = true;
+                } else if conn.write_buf.is_empty() && conn.write_armed {
                     let _ = poller::set_write(self.poller_fd, conn.fd, false);
                     conn.write_armed = false;
                 }
             }
 
             if readable {
-                loop {
-                    match conn.stream.read(read_buf) {
-                        Ok(0) => {
-                            eof_closed = true;
-                            break;
+                if let Some(tls) = conn.tls.as_mut() {
+                    loop {
+                        match tls.read(read_buf) {
+                            TlsIoResult::Ok(n) => {
+                                self.metrics
+                                    .tcp_bytes_read
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                                chunks.push(Arc::<[u8]>::from(&read_buf[..n]));
+                            }
+                            TlsIoResult::WantRead => break,
+                            TlsIoResult::WantWrite => {
+                                if !conn.write_armed {
+                                    let _ = poller::set_write(self.poller_fd, conn.fd, true);
+                                    conn.write_armed = true;
+                                }
+                                break;
+                            }
+                            TlsIoResult::Eof | TlsIoResult::Error => {
+                                eof_closed = true;
+                                break;
+                            }
                         }
-                        Ok(n) => {
-                            self.metrics
-                                .tcp_bytes_read
-                                .fetch_add(n as u64, Ordering::Relaxed);
-                            chunks.push(Arc::<[u8]>::from(&read_buf[..n]));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            eof_closed = true;
-                            break;
+                    }
+                } else {
+                    loop {
+                        match conn.stream.read(read_buf) {
+                            Ok(0) => {
+                                eof_closed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                self.metrics
+                                    .tcp_bytes_read
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                                chunks.push(Arc::<[u8]>::from(&read_buf[..n]));
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                eof_closed = true;
+                                break;
+                            }
                         }
                     }
                 }

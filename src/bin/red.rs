@@ -2,12 +2,16 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use red_compiler::{
-    load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality, DetachedValue, RED_NIL,
+    install_shutdown_signal_flag, load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality,
+    DetachedValue, RED_NIL,
 };
+
+static SERVE_STOP: AtomicBool = AtomicBool::new(false);
 
 fn print_usage() {
     eprintln!(
@@ -178,16 +182,22 @@ fn main() {
             );
 
             if serve {
+                install_shutdown_signal_flag(&SERVE_STOP);
                 let pid = sys.spawn(prog.entry_slot, RED_NIL);
                 if !sys.send_detached(ActorId(0), pid, DetachedValue::Imm(RED_NIL)) {
                     eprintln!("error starting serve actor");
                     process::exit(1);
                 }
                 let _ = sys.wait_idle(Duration::from_millis(timeout_ms));
-                eprintln!("[red serve] reactor running (Ctrl-C to stop)");
-                loop {
-                    thread::sleep(Duration::from_millis(200));
+                eprintln!("[red serve] reactor running (Ctrl-C or SIGTERM to drain)");
+                while !SERVE_STOP.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(20));
                 }
+                eprintln!("[red serve] shutdown signal received, draining...");
+                let drained = sys.graceful_shutdown(Duration::from_secs(5));
+                eprintln!("[red serve] drained cleanly={drained}");
+                drop(sys);
+                process::exit(0);
             } else {
                 let out = run_ruby_main(
                     &sys,

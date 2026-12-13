@@ -447,3 +447,91 @@ fn actor_divergent_ruby_vs_php_rich_value_physics_on_same_heap() {
         ]))
     );
 }
+
+#[test]
+fn test_per_actor_gc_reclaims_transient_garbage_and_preserves_cyclic_state() {
+    let tmp = TempSlab::new("per_actor_gc");
+    let sys = ActorSystem::open(&tmp.0, 16, 128 * 1024, 2, 2000).expect("open");
+
+    // Verify cyclic/aliased references survive Cheney GC directly at the heap level.
+    {
+        let mut h = red_compiler::value::ActorHeap::new();
+        let arr_a = h.alloc_array(Vec::new()).unwrap();
+        let arr_b = h.alloc_array(vec![arr_a]).unwrap();
+        h.arr_push(arr_a, arr_b).unwrap();
+        let keep_str = h.alloc_str("alive").unwrap();
+        h.arr_push(arr_a, keep_str).unwrap();
+        // Allocate 200 unreachable garbage strings before collecting.
+        for i in 0..200 {
+            let _ = h.alloc_str(format!("garbage_{i}")).unwrap();
+        }
+        assert_eq!(h.object_count(), 203);
+        let (new_root, reclaimed) = h.collect_garbage(arr_a);
+        assert_eq!(reclaimed, 200);
+        assert_eq!(h.object_count(), 3);
+        // Check cycle integrity: new_root[0][0] points to new_root, new_root[1] == "alive".
+        let child_b = h.arr_get(new_root, 0).unwrap();
+        assert_eq!(h.arr_get(child_b, 0).unwrap(), new_root);
+        let alive = h.arr_get(new_root, 1).unwrap();
+        assert_eq!(h.format_value(alive), "alive");
+    }
+
+    // Actor run 5,000 turns allocating transient strings + arrays while retaining a Map counter.
+    let pid2_src = r#"
+class Box
+  def initialize(n)
+    @n = n
+  end
+end
+
+def worker(state, msg)
+  cur = if state.nil?
+    0
+  else
+    state[:count]
+  end
+  tmp1 = "garbage_a_" + msg.to_s
+  tmp2 = "garbage_b_" + msg.to_s
+  tmp_arr = [tmp1, tmp2, "garbage_c"]
+  b = Box.new(tmp_arr.length + msg)
+  { count: cur + 1, last: b }
+end
+"#;
+    let sym_cnt = DetachedValue::Imm(RedValue::from_symbol(intern_symbol("count")).0);
+    let prog2 =
+        red_compiler::load_ruby_program(&sys, pid2_src, CoatQuality::Sealed).expect("load2");
+    let w2 = prog2.slot_names.iter().position(|n| n == "worker").unwrap() as u32;
+    let p2 = sys.spawn(w2, RED_NIL);
+
+    for i in 0..5_000i64 {
+        assert!(sys.send(ActorId(0), p2, RedValue::from_int(i).0));
+    }
+    assert!(sys.wait_idle(Duration::from_secs(5)));
+
+    assert_eq!(sys.actor_status(p2), Some(ActorStatus::Waiting));
+    let obj_count = sys.actor_heap_object_count(p2).expect("obj count");
+    assert!(
+        obj_count <= 128,
+        "expected bounded heap <= 128, got {obj_count}"
+    );
+
+    let m = sys.metrics();
+    assert!(m.gc_collections > 0, "expected gc_collections > 0");
+    assert!(
+        m.gc_objects_reclaimed > 10_000,
+        "expected > 10,000 reclaimed objects, got {}",
+        m.gc_objects_reclaimed
+    );
+
+    let DetachedValue::Map(final_map) = sys.actor_detached_state(p2).unwrap() else {
+        panic!("expected Map state");
+    };
+    let final_cnt = final_map
+        .iter()
+        .find(|(k, _)| *k == sym_cnt)
+        .map(|(_, v)| v.clone());
+    assert_eq!(
+        final_cnt,
+        Some(DetachedValue::Imm(RedValue::from_int(5_000).0))
+    );
+}

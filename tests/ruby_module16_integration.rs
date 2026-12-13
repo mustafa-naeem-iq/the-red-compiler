@@ -498,3 +498,53 @@ end
         "unexpected GET response: {get_resp}"
     );
 }
+
+#[test]
+fn test_cross_process_red_build_warm_reload_with_json_and_http() {
+    let dir = TempDir::new("warm_cli");
+    let script = dir.0.join("app.rb");
+    let slab = dir.0.join("app.red.dust");
+    let src = r#"
+def handle(raw)
+  req = http_parse_request(raw)
+  parts = " a, b ".strip.split(",")
+  JSON.generate({ path: req["path"], item: parts.join("|") })
+end
+
+def main(state, msg)
+  handle("GET /ping?ok=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+end
+"#;
+    std::fs::write(&script, src).expect("write script");
+
+    let red_bin = env!("CARGO_BIN_EXE_red");
+    let out1 = std::process::Command::new(red_bin)
+        .args(["build", "--slab"])
+        .arg(&slab)
+        .arg(&script)
+        .output()
+        .expect("run red build");
+    assert!(
+        out1.status.success(),
+        "red build failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(stderr1.contains("cold=2 warm=0"), "stderr1={stderr1}");
+
+    let out2 = std::process::Command::new(red_bin)
+        .args(["run", "--slab"])
+        .arg(&slab)
+        .arg(&script)
+        .output()
+        .expect("run red run warm");
+    assert!(
+        out2.status.success(),
+        "red run failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stderr2.contains("cold=0 warm=2"), "stderr2={stderr2}");
+    assert_eq!(stdout2.trim(), r#"{"path":"/ping","item":"a| b"}"#);
+}

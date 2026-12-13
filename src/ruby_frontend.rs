@@ -12,16 +12,17 @@ use crate::actor::{
     ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
     ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_CLASS,
     ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
-    ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS,
-    ACTOR_HELPER_RAISE, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
-    ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL,
-    ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
-    ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS,
-    ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
-    ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH,
-    ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE,
-    ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT,
-    ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
+    ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
+    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_REGISTER,
+    ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT, ACTOR_HELPER_RUBY_ADD,
+    ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB,
+    ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN,
+    ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS, ACTOR_HELPER_STR_ENDS_WITH,
+    ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_REPLACE,
+    ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP,
+    ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT,
+    ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE,
+    ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
     ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
 };
 use crate::hash::{SlotId, SlotKey};
@@ -1874,17 +1875,66 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             collect_symbols_in_expr(l, acc);
             collect_symbols_in_expr(r, acc);
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { name, args } => {
+            if matches!(name.as_str(), "http_parse_request" | "http_parse_stream") {
+                acc.push((name.clone(), intern_symbol(name)));
+            }
             for a in args {
                 collect_symbols_in_expr(a, acc);
             }
         }
         Expr::MethodCall {
             receiver,
+            method,
             args,
             block,
-            ..
         } => {
+            if let Expr::Const(cls) = receiver.as_ref() {
+                if cls == "JSON" && args.len() == 1 {
+                    if method == "parse" {
+                        acc.push(("json_parse".to_string(), intern_symbol("json_parse")));
+                    } else if method == "generate" {
+                        acc.push(("json_generate".to_string(), intern_symbol("json_generate")));
+                    }
+                }
+            }
+            if method == "split" && args.is_empty() {
+                acc.push((" ".to_string(), intern_symbol(" ")));
+            } else if method == "join" && args.is_empty() {
+                acc.push((String::new(), intern_symbol("")));
+            }
+            if !matches!(
+                method.as_str(),
+                "nil?"
+                    | "to_s"
+                    | "freeze"
+                    | "length"
+                    | "size"
+                    | "push"
+                    | "include?"
+                    | "split"
+                    | "strip"
+                    | "join"
+                    | "start_with?"
+                    | "end_with?"
+                    | "gsub"
+                    | "to_i"
+                    | "to_f"
+                    | "keys"
+                    | "values"
+                    | "delete"
+                    | "has_key?"
+                    | "key?"
+                    | "empty?"
+                    | "each"
+                    | "map"
+                    | "select"
+                    | "times"
+            ) {
+                let err_s = format!("NoMethodError: undefined method '{method}'");
+                let err_id = intern_symbol(&err_s);
+                acc.push((err_s, err_id));
+            }
             collect_symbols_in_expr(receiver, acc);
             for a in args {
                 collect_symbols_in_expr(a, acc);
@@ -3150,6 +3200,32 @@ impl<'a> FnLowerer<'a> {
                 let slot_v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
                 Ok(self.b.call_helper(ACTOR_HELPER_TCP_LISTEN, port, slot_v))
             }
+            "tls_listen" => {
+                if args.len() != 4 {
+                    return Err(RubyFrontendError::new(
+                        "tls_listen expects (port, cert_path, key_path, :handler_fn)",
+                    ));
+                }
+                let port = self.lower_expr(&args[0])?;
+                let cert_path = self.lower_expr(&args[1])?;
+                let key_path = self.lower_expr(&args[2])?;
+                let slot_id = match &args[3] {
+                    Expr::Sym(s) => self.resolve_slot_target(s)?,
+                    _ => {
+                        return Err(RubyFrontendError::new(
+                            "tls_listen fourth argument must be a handler symbol like :on_conn",
+                        ))
+                    }
+                };
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, cert_path, self.zero);
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, key_path, self.zero);
+                let slot_v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_TLS_LISTEN, port, slot_v))
+            }
             "tcp_local_port" => {
                 if args.len() != 1 {
                     return Err(RubyFrontendError::new("tcp_local_port expects (sock_id)"));
@@ -3215,6 +3291,56 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, tag, self.zero);
                 Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_ASYNC, n, a))
             }
+            "port_call" => {
+                if args.len() < 2 || args.len() > 4 {
+                    return Err(RubyFrontendError::new(
+                        "port_call expects (pool, op, payload?, timeout_ms?)",
+                    ));
+                }
+                let pool = self.lower_expr(&args[0])?;
+                let op = self.lower_expr(&args[1])?;
+                let payload = if args.len() >= 3 {
+                    self.lower_expr(&args[2])?
+                } else {
+                    self.nil
+                };
+                let timeout = if args.len() == 4 {
+                    self.lower_expr(&args[3])?
+                } else {
+                    self.nil
+                };
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, timeout, self.zero);
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, payload, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_PORT_CALL, pool, op))
+            }
+            "port_call_async" => {
+                if args.len() < 4 || args.len() > 5 {
+                    return Err(RubyFrontendError::new(
+                        "port_call_async expects (pool, op, payload, tag, timeout_ms?)",
+                    ));
+                }
+                let pool = self.lower_expr(&args[0])?;
+                let op = self.lower_expr(&args[1])?;
+                let payload = self.lower_expr(&args[2])?;
+                let tag = self.lower_expr(&args[3])?;
+                let timeout = if args.len() == 5 {
+                    self.lower_expr(&args[4])?
+                } else {
+                    self.nil
+                };
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, timeout, self.zero);
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, tag, self.zero);
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, payload, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_PORT_CALL_ASYNC, pool, op))
+            }
             "register" => {
                 if args.len() != 2 {
                     return Err(RubyFrontendError::new("register expects (:name, pid)"));
@@ -3265,14 +3391,12 @@ impl<'a> FnLowerer<'a> {
                 };
                 Ok(self.b.call_helper(ACTOR_HELPER_CRASH, code, self.zero))
             }
-            "http_parse_request" => {
+            "http_parse_request" | "http_parse_stream" => {
                 if args.len() != 1 {
-                    return Err(RubyFrontendError::new(
-                        "http_parse_request expects (raw_str)",
-                    ));
+                    return Err(RubyFrontendError::new(format!("{name} expects (raw_str)")));
                 }
                 let raw = self.lower_expr(&args[0])?;
-                let nif_name = self.emit_sym_str("http_parse_request");
+                let nif_name = self.emit_sym_str(name);
                 let arr = self
                     .b
                     .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
@@ -3318,17 +3442,21 @@ impl<'a> FnLowerer<'a> {
                 | "self_pid"
                 | "sender_pid"
                 | "tcp_listen"
+                | "tls_listen"
                 | "tcp_local_port"
                 | "tcp_write"
                 | "tcp_close"
                 | "tcp_connect"
                 | "nif_call"
                 | "nif_call_async"
+                | "port_call"
+                | "port_call_async"
                 | "register"
                 | "whereis"
                 | "spawn_supervised"
                 | "crash"
                 | "http_parse_request"
+                | "http_parse_stream"
                 | "link"
                 | "trap_exit"
                 | "puts"

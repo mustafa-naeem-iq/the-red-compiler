@@ -22,9 +22,22 @@ pub type NifFn =
     Arc<dyn Fn(&[DetachedValue]) -> Result<DetachedValue, String> + Send + Sync + 'static>;
 
 #[derive(Clone, Debug)]
+pub(crate) enum DirtyJobKind {
+    Nif {
+        nif_name: String,
+        args: Vec<DetachedValue>,
+    },
+    Port {
+        pool: String,
+        op: String,
+        payload: DetachedValue,
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct DirtyJob {
-    pub nif_name: String,
-    pub args: Vec<DetachedValue>,
+    pub kind: DirtyJobKind,
     pub reply_to: ActorId,
     pub reply_tag: Option<DetachedValue>,
 }
@@ -815,12 +828,8 @@ fn json_write_val(val: &DetachedValue, out: &mut String, depth: usize) -> Result
     Ok(())
 }
 
-fn nif_json_parse(args: &[DetachedValue]) -> Result<DetachedValue, String> {
-    if args.len() != 1 {
-        return Err("json_parse expects (str)".to_string());
-    }
-    let src = detached_to_str(&args[0], "json_parse")?;
-    let mut p = JsonParser::new(&src);
+pub(crate) fn json_parse_str(src: &str) -> Result<DetachedValue, String> {
+    let mut p = JsonParser::new(src);
     let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
@@ -829,12 +838,25 @@ fn nif_json_parse(args: &[DetachedValue]) -> Result<DetachedValue, String> {
     Ok(val)
 }
 
+pub(crate) fn json_generate_val(val: &DetachedValue) -> Result<String, String> {
+    let mut out = String::new();
+    json_write_val(val, &mut out, 0)?;
+    Ok(out)
+}
+
+fn nif_json_parse(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("json_parse expects (str)".to_string());
+    }
+    let src = detached_to_str(&args[0], "json_parse")?;
+    json_parse_str(&src)
+}
+
 fn nif_json_generate(args: &[DetachedValue]) -> Result<DetachedValue, String> {
     if args.len() != 1 {
         return Err("json_generate expects (value)".to_string());
     }
-    let mut out = String::new();
-    json_write_val(&args[0], &mut out, 0)?;
+    let out = json_generate_val(&args[0])?;
     Ok(DetachedValue::Str(out))
 }
 
@@ -864,22 +886,76 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, String> {
-    if args.len() != 1 {
-        return Err("http_parse_request expects (raw_bytes)".to_string());
+fn decode_chunked_body(rest: &[u8], max_body: usize) -> Result<Option<(usize, Vec<u8>)>, String> {
+    let mut pos = 0usize;
+    let mut decoded = Vec::new();
+    loop {
+        let Some(crlf_rel) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = core::str::from_utf8(&rest[pos..pos + crlf_rel])
+            .map_err(|_| "invalid chunked size header".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid hex chunk size '{hex_part}'"))?;
+        pos += crlf_rel + 2;
+
+        if chunk_len == 0 {
+            if pos + 2 <= rest.len() && &rest[pos..pos + 2] == b"\r\n" {
+                return Ok(Some((pos + 2, decoded)));
+            }
+            if let Some(tr_rel) = rest[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some((pos + tr_rel + 4, decoded)));
+            }
+            return Ok(None);
+        }
+
+        if decoded.len().saturating_add(chunk_len) > max_body {
+            return Err("chunked HTTP body exceeds 16 MiB limit".to_string());
+        }
+        if pos + chunk_len + 2 > rest.len() {
+            return Ok(None);
+        }
+        if &rest[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err("malformed CRLF after HTTP chunk".to_string());
+        }
+        decoded.extend_from_slice(&rest[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
     }
-    let raw = match &args[0] {
-        DetachedValue::Str(s) => s.as_bytes(),
-        DetachedValue::FrozenBin(b) => b.as_ref(),
-        _ => return Err("http_parse_request expects string or FrozenBin".to_string()),
-    };
+}
+
+fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, String> {
+    const MAX_HTTP_HDR: usize = 64 * 1024;
+    const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 
     let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if raw.len() > MAX_HTTP_HDR {
+            return Err("HTTP headers exceed 64 KiB limit".to_string());
+        }
+        if stream_mode {
+            return Ok(DetachedValue::Map(vec![
+                (
+                    DetachedValue::Str("complete".to_string()),
+                    DetachedValue::Imm(RED_FALSE),
+                ),
+                (
+                    DetachedValue::Str("consumed".to_string()),
+                    DetachedValue::Imm(RedValue::from_int(0).0),
+                ),
+                (
+                    DetachedValue::Str("remainder".to_string()),
+                    DetachedValue::Str(String::from_utf8_lossy(raw).into_owned()),
+                ),
+            ]));
+        }
         return Ok(DetachedValue::Map(vec![(
             DetachedValue::Str("complete".to_string()),
             DetachedValue::Imm(RED_FALSE),
         )]));
     };
+    if hdr_end > MAX_HTTP_HDR {
+        return Err("HTTP headers exceed 64 KiB limit".to_string());
+    }
 
     let head = String::from_utf8_lossy(&raw[..hdr_end]);
     let mut lines = head.split("\r\n");
@@ -909,6 +985,7 @@ fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, Strin
 
     let mut header_entries = Vec::new();
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
     let mut conn_hdr: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -916,17 +993,59 @@ fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, Strin
             let vt = v.trim().to_string();
             if kl == "content-length" {
                 content_length = vt.parse::<usize>().unwrap_or(0);
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             } else if kl == "connection" {
                 conn_hdr = Some(vt.to_ascii_lowercase());
             }
             header_entries.push((DetachedValue::Str(kl), DetachedValue::Str(vt)));
         }
     }
+    if content_length > MAX_HTTP_BODY {
+        return Err("HTTP Content-Length exceeds 16 MiB limit".to_string());
+    }
 
     let rest = &raw[hdr_end + 4..];
-    let complete = rest.len() >= content_length;
-    let body_slice = &rest[..rest.len().min(content_length)];
-    let body = String::from_utf8_lossy(body_slice).into_owned();
+    let (complete, consumed, body) = if is_chunked {
+        match decode_chunked_body(rest, MAX_HTTP_BODY)? {
+            Some((body_consumed, decoded)) => (
+                true,
+                hdr_end + 4 + body_consumed,
+                String::from_utf8_lossy(&decoded).into_owned(),
+            ),
+            None => (false, 0, String::new()),
+        }
+    } else {
+        let complete = rest.len() >= content_length;
+        let consumed = if complete {
+            hdr_end + 4 + content_length
+        } else {
+            0
+        };
+        let body_slice = &rest[..rest.len().min(content_length)];
+        (
+            complete,
+            consumed,
+            String::from_utf8_lossy(body_slice).into_owned(),
+        )
+    };
+
+    if stream_mode && !complete {
+        return Ok(DetachedValue::Map(vec![
+            (
+                DetachedValue::Str("complete".to_string()),
+                DetachedValue::Imm(RED_FALSE),
+            ),
+            (
+                DetachedValue::Str("consumed".to_string()),
+                DetachedValue::Imm(RedValue::from_int(0).0),
+            ),
+            (
+                DetachedValue::Str("remainder".to_string()),
+                DetachedValue::Str(String::from_utf8_lossy(raw).into_owned()),
+            ),
+        ]));
+    }
 
     let keep_alive = if version == "HTTP/1.0" {
         conn_hdr
@@ -936,7 +1055,7 @@ fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, Strin
         !conn_hdr.as_deref().is_some_and(|c| c.contains("close"))
     };
 
-    Ok(DetachedValue::Map(vec![
+    let mut map = vec![
         (
             DetachedValue::Str("method".into()),
             DetachedValue::Str(method),
@@ -962,7 +1081,44 @@ fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, Strin
             DetachedValue::Str("complete".into()),
             DetachedValue::Imm(if complete { RED_TRUE } else { RED_FALSE }),
         ),
-    ]))
+    ];
+
+    if stream_mode {
+        map.push((
+            DetachedValue::Str("consumed".into()),
+            DetachedValue::Imm(RedValue::from_int(consumed as i64).0),
+        ));
+        map.push((
+            DetachedValue::Str("remainder".into()),
+            DetachedValue::Str(String::from_utf8_lossy(&raw[consumed..]).into_owned()),
+        ));
+    }
+
+    Ok(DetachedValue::Map(map))
+}
+
+fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("http_parse_request expects (raw_bytes)".to_string());
+    }
+    let raw = match &args[0] {
+        DetachedValue::Str(s) => s.as_bytes(),
+        DetachedValue::FrozenBin(b) => b.as_ref(),
+        _ => return Err("http_parse_request expects string or FrozenBin".to_string()),
+    };
+    parse_http_bytes(raw, false)
+}
+
+fn nif_http_parse_stream(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("http_parse_stream expects (raw_bytes)".to_string());
+    }
+    let raw = match &args[0] {
+        DetachedValue::Str(s) => s.as_bytes(),
+        DetachedValue::FrozenBin(b) => b.as_ref(),
+        _ => return Err("http_parse_stream expects string or FrozenBin".to_string()),
+    };
+    parse_http_bytes(raw, true)
 }
 
 #[cfg(target_os = "macos")]
@@ -1254,6 +1410,11 @@ impl NifRegistry {
             "http_parse_request",
             NifKind::Fast,
             Arc::new(|args| nif_http_parse_request(args)),
+        );
+        reg.register(
+            "http_parse_stream",
+            NifKind::Fast,
+            Arc::new(|args| nif_http_parse_stream(args)),
         );
         reg.register(
             "crypto_sha256",
