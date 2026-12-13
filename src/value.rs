@@ -17,6 +17,7 @@ pub const RED_TYPE_FROZEN_BIN: i64 = 7;
 pub const RED_TYPE_ARRAY: i64 = 8;
 pub const RED_TYPE_MAP: i64 = 9;
 pub const RED_TYPE_OBJECT: i64 = 10;
+pub const RED_TYPE_CLOSURE: i64 = 11;
 
 const MAX_ACTOR_OBJECTS: usize = 65_536;
 const MAX_ACTOR_WORDS: usize = 4096;
@@ -195,6 +196,10 @@ pub enum HeapObject {
         class_id: u32,
         fields: Vec<(u32, RedValue)>,
     },
+    Closure {
+        slot_id: u32,
+        env: Vec<RedValue>,
+    },
 }
 
 /// Share-nothing mailbox transfer representation:
@@ -212,6 +217,10 @@ pub enum DetachedValue {
     Object {
         class_id: u32,
         fields: Vec<(u32, DetachedValue)>,
+    },
+    Closure {
+        slot_id: u32,
+        env: Vec<DetachedValue>,
     },
 }
 
@@ -244,6 +253,9 @@ impl DetachedValue {
             DetachedValue::Object { class_id, .. } => {
                 let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
                 format!("#<{cname}>")
+            }
+            DetachedValue::Closure { slot_id, .. } => {
+                format!("#<Proc:slot#{slot_id}>")
             }
         }
     }
@@ -328,6 +340,30 @@ impl ActorHeap {
             class_id,
             fields: Vec::new(),
         })
+    }
+
+    pub fn alloc_closure(
+        &mut self,
+        slot_id: u32,
+        env: Vec<RedValue>,
+    ) -> Result<RedValue, HeapError> {
+        self.alloc_obj(HeapObject::Closure { slot_id, env })
+    }
+
+    pub fn closure_slot(&self, v: RedValue) -> Option<u32> {
+        match self.get(v) {
+            Some(HeapObject::Closure { slot_id, .. }) => Some(*slot_id),
+            _ => None,
+        }
+    }
+
+    pub fn closure_env_get(&self, v: RedValue, idx: usize) -> Result<RedValue, HeapError> {
+        match self.get(v) {
+            Some(HeapObject::Closure { env, .. }) => {
+                Ok(env.get(idx).copied().unwrap_or(RedValue::nil()))
+            }
+            _ => Err(HeapError::TypeMismatch),
+        }
     }
 
     pub fn get(&self, v: RedValue) -> Option<&HeapObject> {
@@ -582,6 +618,23 @@ impl ActorHeap {
                         })
                     })
             }
+            (
+                HeapObject::Closure {
+                    slot_id: sa,
+                    env: ea,
+                },
+                HeapObject::Closure {
+                    slot_id: sb,
+                    env: eb,
+                },
+            ) => {
+                sa == sb
+                    && ea.len() == eb.len()
+                    && ea
+                        .iter()
+                        .zip(eb.iter())
+                        .all(|(&x, &y)| self.values_equal_depth(x, y, depth + 1))
+            }
             _ => false,
         }
     }
@@ -605,6 +658,7 @@ impl ActorHeap {
                 HeapObject::Array(_) => RED_TYPE_ARRAY,
                 HeapObject::Map(_) => RED_TYPE_MAP,
                 HeapObject::Object { .. } => RED_TYPE_OBJECT,
+                HeapObject::Closure { .. } => RED_TYPE_CLOSURE,
             }
         } else {
             RED_TYPE_NIL
@@ -627,6 +681,7 @@ impl ActorHeap {
                 HeapObject::Array(a) => !a.is_empty(),
                 HeapObject::Map(m) => !m.is_empty(),
                 HeapObject::Object { .. } => true,
+                HeapObject::Closure { .. } => true,
             };
         }
         true
@@ -842,6 +897,9 @@ impl ActorHeap {
             HeapObject::Object { class_id, .. } => {
                 let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
                 format!("#<{cname}>")
+            }
+            HeapObject::Closure { slot_id, .. } => {
+                format!("#<Proc:slot#{slot_id}>")
             }
         }
     }
@@ -1079,6 +1137,16 @@ impl ActorHeap {
                     fields: out,
                 })
             }
+            HeapObject::Closure { slot_id, env } => {
+                let mut out = Vec::with_capacity(env.len());
+                for &val in env {
+                    out.push(self.detach_depth(val, depth + 1)?);
+                }
+                Ok(DetachedValue::Closure {
+                    slot_id: *slot_id,
+                    env: out,
+                })
+            }
         }
     }
 
@@ -1111,6 +1179,13 @@ impl ActorHeap {
                     class_id,
                     fields: out,
                 })
+            }
+            DetachedValue::Closure { slot_id, env } => {
+                let mut out = Vec::with_capacity(env.len());
+                for v in env {
+                    out.push(self.attach(v)?);
+                }
+                self.alloc_closure(slot_id, out)
             }
         }
     }
@@ -1178,6 +1253,11 @@ impl ActorHeap {
                 }
                 HeapObject::Object { fields, .. } => {
                     for (_, v) in fields.iter_mut() {
+                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
+                    }
+                }
+                HeapObject::Closure { env, .. } => {
+                    for v in env.iter_mut() {
                         *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
                     }
                 }

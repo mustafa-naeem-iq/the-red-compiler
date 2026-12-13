@@ -108,11 +108,18 @@ pub const ACTOR_HELPER_TRAP_EXIT: u16 = 79;
 pub const ACTOR_HELPER_PORT_CALL: u16 = 80;
 pub const ACTOR_HELPER_PORT_CALL_ASYNC: u16 = 81;
 pub const ACTOR_HELPER_TLS_LISTEN: u16 = 82;
+pub const ACTOR_HELPER_CLOSURE_NEW: u16 = 83;
+pub const ACTOR_HELPER_CLOSURE_ENV_GET: u16 = 84;
+pub const ACTOR_HELPER_CLOSURE_CALL: u16 = 85;
+pub const ACTOR_HELPER_BLOCK_PUSH: u16 = 86;
+pub const ACTOR_HELPER_BLOCK_POP: u16 = 87;
+pub const ACTOR_HELPER_BLOCK_CURRENT: u16 = 88;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
 pub const ACTOR_ABORT_SENTINEL: i64 = i64::MIN + 0x24;
 const MAX_ARG_STACK: usize = 256;
+const MAX_BLOCK_STACK: usize = 256;
 const MAX_PREEMPT_YIELD_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -253,6 +260,7 @@ struct ActorExecCtx<'a> {
     pid: ActorId,
     heap: ActorHeap,
     arg_stack: Vec<i64>,
+    block_stack: Vec<i64>,
     killed: Arc<AtomicBool>,
     max_total_reductions: Option<u64>,
     used_reductions: u64,
@@ -1238,6 +1246,100 @@ unsafe extern "C" fn helper_tls_listen(
     }
 }
 
+unsafe extern "C" fn helper_closure_new(
+    ctx: *mut VmContext,
+    slot_raw: i64,
+    env_arr_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(slot_id) = RedValue(slot_raw).as_int() else {
+        return fail_actor(ctx, e, -12);
+    };
+    if slot_id < 0 || slot_id > u32::MAX as i64 {
+        return fail_actor(ctx, e, -12);
+    }
+    let env = if RedValue(env_arr_raw).is_nil() {
+        Vec::new()
+    } else if let Some(HeapObject::Array(items)) = e.heap.get(RedValue(env_arr_raw)) {
+        items.clone()
+    } else {
+        return fail_actor(ctx, e, -12);
+    };
+    e.heap
+        .alloc_closure(slot_id as u32, env)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_closure_env_get(
+    ctx: *mut VmContext,
+    closure_raw: i64,
+    idx_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(idx) = RedValue(idx_raw).as_int() else {
+        return fail_actor(ctx, e, -12);
+    };
+    if idx < 0 {
+        return RED_NIL;
+    }
+    e.heap
+        .closure_env_get(RedValue(closure_raw), idx as usize)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_closure_call(
+    ctx: *mut VmContext,
+    closure_raw: i64,
+    argc_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(slot_id) = e.heap.closure_slot(RedValue(closure_raw)) else {
+        if let Some(argc) = RedValue(argc_raw).as_int() {
+            for _ in 0..argc.max(0) {
+                let _ = e.arg_stack.pop();
+            }
+        }
+        if e.rescue_depth > 0 {
+            if let Ok(msg) = e.heap.alloc_str("TypeError: not a callable Proc") {
+                e.exception_pending = Some(msg);
+                return RED_UNDEF;
+            }
+        }
+        return fail_actor(ctx, e, -20);
+    };
+    if (slot_id as usize) >= e.system.max_slots {
+        return fail_actor(ctx, e, -20);
+    }
+    let fn_addr = (*(*ctx).dispatch_base.add(slot_id as usize)).load(Ordering::Acquire);
+    if fn_addr == 0 {
+        return fail_actor(ctx, e, -20);
+    }
+    let slot_fn: SlotFn = core::mem::transmute(fn_addr);
+    slot_fn(ctx, closure_raw, argc_raw)
+}
+
+unsafe extern "C" fn helper_block_push(ctx: *mut VmContext, blk_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    if e.block_stack.len() >= MAX_BLOCK_STACK {
+        return fail_actor(ctx, e, -7);
+    }
+    e.block_stack.push(blk_raw);
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_block_pop(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let _ = e.block_stack.pop();
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_block_current(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    *e.block_stack.last().unwrap_or(&RED_NIL)
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -1323,7 +1425,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 83] = [
+        let helpers: [SlotFn; 89] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1407,6 +1509,12 @@ impl ActorSystem {
             helper_port_call,
             helper_port_call_async,
             helper_tls_listen,
+            helper_closure_new,
+            helper_closure_env_get,
+            helper_closure_call,
+            helper_block_push,
+            helper_block_pop,
+            helper_block_current,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -2590,6 +2698,7 @@ impl ActorSystemInner {
                     pid,
                     heap,
                     arg_stack: Vec::new(),
+                    block_stack: Vec::new(),
                     killed: Arc::clone(&killed),
                     max_total_reductions,
                     used_reductions,

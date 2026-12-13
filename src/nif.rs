@@ -824,6 +824,9 @@ fn json_write_val(val: &DetachedValue, out: &mut String, depth: usize) -> Result
             }
             out.push('}');
         }
+        DetachedValue::Closure { slot_id, .. } => {
+            json_escape_into(&format!("#<Proc:slot#{slot_id}>"), out);
+        }
     }
     Ok(())
 }
