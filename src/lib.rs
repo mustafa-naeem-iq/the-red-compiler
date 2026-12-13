@@ -10,6 +10,7 @@ pub mod io_reactor;
 pub mod ir;
 pub mod nif;
 pub mod opt;
+mod pg;
 pub mod port;
 pub mod ruby_frontend;
 pub mod runtime_lifter;

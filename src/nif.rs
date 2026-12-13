@@ -1142,7 +1142,7 @@ fn nif_env_get(args: &[DetachedValue]) -> Result<DetachedValue, String> {
 }
 
 #[cfg(target_os = "macos")]
-mod crypto_sys {
+pub(crate) mod crypto_sys {
     use core::ffi::c_void;
 
     const KCCHMAC_ALG_SHA256: u32 = 2;
@@ -1210,7 +1210,7 @@ mod crypto_sys {
 }
 
 #[cfg(not(target_os = "macos"))]
-mod crypto_sys {
+pub(crate) mod crypto_sys {
     use core::ffi::{c_char, c_int, c_uint, c_void};
     use std::ffi::CString;
     use std::io::Read;
@@ -1372,14 +1372,17 @@ fn nif_crypto_random_hex(args: &[DetachedValue]) -> Result<DetachedValue, String
 pub(crate) struct NifRegistry {
     entries: Mutex<HashMap<String, (NifKind, NifFn)>>,
     _sqlite_store: Arc<SqliteStore>,
+    _pg_store: Arc<crate::pg::PgStore>,
 }
 
 impl NifRegistry {
     pub fn new_with_builtins() -> Self {
         let store = Arc::new(SqliteStore::new());
+        let pg_store = Arc::new(crate::pg::PgStore::new());
         let reg = Self {
             entries: Mutex::new(HashMap::new()),
             _sqlite_store: Arc::clone(&store),
+            _pg_store: Arc::clone(&pg_store),
         };
 
         reg.register(
@@ -1452,6 +1455,7 @@ impl NifRegistry {
             NifKind::Fast,
             Arc::new(|args| nif_crypto_random_hex(args)),
         );
+        crate::pg::register_pg_nifs(&reg, &pg_store);
 
         reg
     }
