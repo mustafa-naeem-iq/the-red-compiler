@@ -126,6 +126,13 @@ pub const ACTOR_HELPER_NODES: u16 = 96;
 pub const ACTOR_HELPER_OBJ_NEW_SIZED: u16 = 97;
 pub const ACTOR_HELPER_OBJ_GET_SLOT: u16 = 98;
 pub const ACTOR_HELPER_OBJ_SET_SLOT: u16 = 99;
+pub const ACTOR_HELPER_RUBY_CLASS: u16 = 100;
+pub const ACTOR_HELPER_IS_A: u16 = 101;
+pub const ACTOR_HELPER_RANGE_NEW: u16 = 102;
+pub const ACTOR_HELPER_RANGE_NEW_EXCL: u16 = 103;
+pub const ACTOR_HELPER_RANGE_TO_A: u16 = 104;
+pub const ACTOR_HELPER_INCLUDE: u16 = 105;
+pub const ACTOR_HELPER_RANGE_BOUNDS: u16 = 106;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -764,6 +771,74 @@ unsafe extern "C" fn helper_obj_set_slot(ctx: *mut VmContext, obj: i64, slot_raw
         .obj_set_slot(RedValue(obj), slot_idx as usize, RedValue(val))
         .map(|rv| rv.0)
         .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_ruby_class(ctx: *mut VmContext, val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let cls_sym = e.heap.ruby_class_sym(RedValue(val));
+    RedValue::from_symbol(cls_sym).0
+}
+
+unsafe extern "C" fn helper_is_a(ctx: *mut VmContext, val: i64, target_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let target_sym = decode_sym_or_id(target_raw);
+    RedValue::from_bool(e.heap.is_a(RedValue(val), target_sym)).0
+}
+
+unsafe extern "C" fn helper_range_new_common(
+    ctx: *mut VmContext,
+    start_raw: i64,
+    end_raw: i64,
+    exclusive: bool,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let (Some(start), Some(end)) = (RedValue(start_raw).as_int(), RedValue(end_raw).as_int())
+    else {
+        return fail_actor(ctx, e, -12);
+    };
+    e.heap
+        .alloc_range(start, end, exclusive)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_range_new(ctx: *mut VmContext, start_raw: i64, end_raw: i64) -> i64 {
+    helper_range_new_common(ctx, start_raw, end_raw, false)
+}
+
+unsafe extern "C" fn helper_range_new_excl(
+    ctx: *mut VmContext,
+    start_raw: i64,
+    end_raw: i64,
+) -> i64 {
+    helper_range_new_common(ctx, start_raw, end_raw, true)
+}
+
+unsafe extern "C" fn helper_range_to_a(ctx: *mut VmContext, val: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .range_to_a(RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_include(ctx: *mut VmContext, recv: i64, item: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .val_include(RedValue(recv), RedValue(item))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_range_bounds(ctx: *mut VmContext, val: i64, kind_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(kind) = RedValue(kind_raw).as_int() else {
+        return fail_actor(ctx, e, -12);
+    };
+    e.heap
+        .range_bounds(RedValue(val), kind)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
 }
 
 unsafe extern "C" fn helper_val_eq(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
@@ -1757,7 +1832,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 100] = [
+        let helpers: [SlotFn; 107] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1858,6 +1933,13 @@ impl ActorSystem {
             helper_obj_new_sized,
             helper_obj_get_slot,
             helper_obj_set_slot,
+            helper_ruby_class,
+            helper_is_a,
+            helper_range_new,
+            helper_range_new_excl,
+            helper_range_to_a,
+            helper_include,
+            helper_range_bounds,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);

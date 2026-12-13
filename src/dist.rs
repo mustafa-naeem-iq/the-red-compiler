@@ -49,6 +49,7 @@ const VAL_ARRAY: u8 = 9;
 const VAL_MAP: u8 = 10;
 const VAL_OBJECT: u8 = 11;
 const VAL_UNDEF: u8 = 12;
+const VAL_RANGE: u8 = 13;
 
 /// Configuration for enabling BEAM-style multi-node distribution over TLS on an `ActorSystem`.
 #[derive(Clone, Debug)]
@@ -1112,6 +1113,16 @@ impl DistRuntime {
                 }
             }
             DetachedValue::Closure { .. } => return Err(()),
+            DetachedValue::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                out.push(VAL_RANGE);
+                out.extend_from_slice(&start.to_be_bytes());
+                out.extend_from_slice(&end.to_be_bytes());
+                out.push(u8::from(*exclusive));
+            }
         }
         Ok(())
     }
@@ -1195,6 +1206,16 @@ impl DistRuntime {
                     fields.push((fid, v));
                 }
                 Ok(DetachedValue::Object { class_id, fields })
+            }
+            VAL_RANGE => {
+                let start = r.read_i64()?;
+                let end = r.read_i64()?;
+                let excl_b = r.read_bytes(1)?[0];
+                Ok(DetachedValue::Range {
+                    start,
+                    end,
+                    exclusive: excl_b != 0,
+                })
             }
             _ => Err(()),
         }

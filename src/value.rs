@@ -20,6 +20,7 @@ pub const RED_TYPE_ARRAY: i64 = 8;
 pub const RED_TYPE_MAP: i64 = 9;
 pub const RED_TYPE_OBJECT: i64 = 10;
 pub const RED_TYPE_CLOSURE: i64 = 11;
+pub const RED_TYPE_RANGE: i64 = 12;
 
 const MAX_ACTOR_OBJECTS: usize = 65_536;
 const MAX_ACTOR_WORDS: usize = 4096;
@@ -269,6 +270,28 @@ pub fn shape_fields(shape_id: u32) -> Arc<[u32]> {
         .unwrap_or_else(|| Arc::from([]))
 }
 
+static CLASS_ANCESTORS: OnceLock<RwLock<HashMap<u32, Vec<u32>>>> = OnceLock::new();
+
+fn class_ancestors_map() -> &'static RwLock<HashMap<u32, Vec<u32>>> {
+    CLASS_ANCESTORS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn register_class_ancestors(class_sym: u32, ancestor_syms: Vec<u32>) {
+    class_ancestors_map()
+        .write()
+        .unwrap()
+        .insert(class_sym, ancestor_syms);
+}
+
+pub fn class_has_ancestor(class_sym: u32, target_sym: u32) -> bool {
+    if class_sym == target_sym {
+        return true;
+    }
+    let map = class_ancestors_map().read().unwrap();
+    map.get(&class_sym)
+        .is_some_and(|anc| anc.contains(&target_sym))
+}
+
 const RED_MAP_INDEX_THRESHOLD: usize = 8;
 const RED_MAP_TOMBSTONE: u32 = u32::MAX;
 
@@ -366,6 +389,11 @@ pub enum HeapObject {
         slot_id: u32,
         env: Vec<RedValue>,
     },
+    Range {
+        start: i64,
+        end: i64,
+        exclusive: bool,
+    },
 }
 
 /// Share-nothing mailbox transfer representation:
@@ -387,6 +415,11 @@ pub enum DetachedValue {
     Closure {
         slot_id: u32,
         env: Vec<DetachedValue>,
+    },
+    Range {
+        start: i64,
+        end: i64,
+        exclusive: bool,
     },
 }
 
@@ -422,6 +455,17 @@ impl DetachedValue {
             }
             DetachedValue::Closure { slot_id, .. } => {
                 format!("#<Proc:slot#{slot_id}>")
+            }
+            DetachedValue::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                if *exclusive {
+                    format!("{start}...{end}")
+                } else {
+                    format!("{start}..{end}")
+                }
             }
         }
     }
@@ -539,6 +583,198 @@ impl ActorHeap {
         env: Vec<RedValue>,
     ) -> Result<RedValue, HeapError> {
         self.alloc_obj(HeapObject::Closure { slot_id, env })
+    }
+
+    pub fn alloc_range(
+        &mut self,
+        start: i64,
+        end: i64,
+        exclusive: bool,
+    ) -> Result<RedValue, HeapError> {
+        self.alloc_obj(HeapObject::Range {
+            start,
+            end,
+            exclusive,
+        })
+    }
+
+    pub fn range_len(&self, v: RedValue) -> Result<usize, HeapError> {
+        let Some(HeapObject::Range {
+            start,
+            end,
+            exclusive,
+        }) = self.get(v)
+        else {
+            return Err(HeapError::TypeMismatch);
+        };
+        let span = (*end as i128) - (*start as i128);
+        let len = if *exclusive {
+            if span > 0 {
+                span
+            } else {
+                0
+            }
+        } else if span >= 0 {
+            span + 1
+        } else {
+            0
+        };
+        usize::try_from(len).map_err(|_| HeapError::OutOfMemory)
+    }
+
+    pub fn range_to_a(&mut self, v: RedValue) -> Result<RedValue, HeapError> {
+        match self.get(v).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(items) => {
+                let copy = items.clone();
+                self.alloc_array(copy)
+            }
+            HeapObject::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                let s = *start as i128;
+                let e = *end as i128;
+                let excl = *exclusive;
+                let count = if excl {
+                    (e - s).max(0)
+                } else {
+                    (e - s + 1).max(0)
+                };
+                if count > MAX_ACTOR_OBJECTS as i128 {
+                    return Err(HeapError::OutOfMemory);
+                }
+                let n = count as usize;
+                let mut items = Vec::with_capacity(n);
+                for offset in 0..count {
+                    items.push(RedValue::from_int((s + offset) as i64));
+                }
+                self.alloc_array(items)
+            }
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn range_include(&self, range: RedValue, val: RedValue) -> Result<bool, HeapError> {
+        let Some(HeapObject::Range {
+            start,
+            end,
+            exclusive,
+        }) = self.get(range)
+        else {
+            return Err(HeapError::TypeMismatch);
+        };
+        if let Some(n) = val.as_int() {
+            return Ok(n >= *start && if *exclusive { n < *end } else { n <= *end });
+        }
+        if let Some(f) = self.float_value(val) {
+            let s = *start as f64;
+            let e = *end as f64;
+            return Ok(f >= s && if *exclusive { f < e } else { f <= e });
+        }
+        Ok(false)
+    }
+
+    pub fn range_bounds(&self, v: RedValue, kind: i64) -> Result<RedValue, HeapError> {
+        match self.get(v).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Array(items) => match kind {
+                0 => Ok(items.first().copied().unwrap_or_else(RedValue::nil)),
+                1 => Ok(items.last().copied().unwrap_or_else(RedValue::nil)),
+                _ => Err(HeapError::TypeMismatch),
+            },
+            HeapObject::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                let is_empty = if *exclusive {
+                    end <= start
+                } else {
+                    end < start
+                };
+                match kind {
+                    0 => Ok(RedValue::from_int(*start)),
+                    1 => Ok(RedValue::from_int(*end)),
+                    2 => Ok(RedValue::from_bool(*exclusive)),
+                    3 => Ok(if is_empty {
+                        RedValue::nil()
+                    } else {
+                        RedValue::from_int(*start)
+                    }),
+                    4 => Ok(if is_empty {
+                        RedValue::nil()
+                    } else {
+                        RedValue::from_int(if *exclusive {
+                            end.wrapping_sub(1)
+                        } else {
+                            *end
+                        })
+                    }),
+                    _ => Err(HeapError::TypeMismatch),
+                }
+            }
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn val_include(&self, recv: RedValue, item: RedValue) -> Result<bool, HeapError> {
+        match self.get(recv).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Str(_) | HeapObject::FrozenBin(_) => self.str_contains(recv, item),
+            HeapObject::Array(items) => Ok(items.iter().any(|&elem| self.values_equal(elem, item))),
+            HeapObject::Map(_) => self.map_has_key(recv, item),
+            HeapObject::Range { .. } => self.range_include(recv, item),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn ruby_class_sym(&self, v: RedValue) -> u32 {
+        if v.is_nil() {
+            return intern_symbol("NilClass");
+        }
+        if v.0 == RED_TRUE {
+            return intern_symbol("TrueClass");
+        }
+        if v.0 == RED_FALSE {
+            return intern_symbol("FalseClass");
+        }
+        if v.is_int() {
+            return intern_symbol("Integer");
+        }
+        if v.is_flonum() {
+            return intern_symbol("Float");
+        }
+        if v.is_symbol() {
+            return intern_symbol("Symbol");
+        }
+        if v.is_pid() {
+            return intern_symbol("Actor");
+        }
+        match self.get(v) {
+            Some(HeapObject::Float(_)) => intern_symbol("Float"),
+            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => intern_symbol("String"),
+            Some(HeapObject::Array(_)) => intern_symbol("Array"),
+            Some(HeapObject::Map(_)) => intern_symbol("Hash"),
+            Some(HeapObject::Range { .. }) => intern_symbol("Range"),
+            Some(HeapObject::Closure { .. }) => intern_symbol("Proc"),
+            Some(HeapObject::Object { class_id, .. }) => *class_id,
+            None => intern_symbol("NilClass"),
+        }
+    }
+
+    pub fn is_a(&self, v: RedValue, target_sym: u32) -> bool {
+        if target_sym == intern_symbol("Object") {
+            return true;
+        }
+        let cls = self.ruby_class_sym(v);
+        if cls == target_sym {
+            return true;
+        }
+        if target_sym == intern_symbol("Numeric")
+            && (cls == intern_symbol("Integer") || cls == intern_symbol("Float"))
+        {
+            return true;
+        }
+        class_has_ancestor(cls, target_sym)
     }
 
     pub fn closure_slot(&self, v: RedValue) -> Option<u32> {
@@ -738,6 +974,17 @@ impl ActorHeap {
             Some(HeapObject::Map(m)) => Self::mix64((m.len() as u64) ^ 0x8EBC_6AF0_9C88_C6E3),
             Some(HeapObject::Closure { slot_id, env }) => {
                 Self::mix64(((*slot_id as u64) << 32) | (env.len() as u64))
+            }
+            Some(HeapObject::Range {
+                start,
+                end,
+                exclusive,
+            }) => {
+                let h = (*start as u64)
+                    ^ ((*end as u64).rotate_left(21))
+                    ^ (u64::from(*exclusive) << 63)
+                    ^ 0x3C6E_F372_FE94_F82A;
+                Self::mix64(h)
             }
             Some(HeapObject::Object { .. }) | Some(HeapObject::Float(_)) | None => {
                 Self::mix64((v.0 as u64) ^ 0x2D35_8DCC_AA6C_78A5)
@@ -992,6 +1239,18 @@ impl ActorHeap {
                         .zip(eb.iter())
                         .all(|(&x, &y)| self.values_equal_depth(x, y, depth + 1))
             }
+            (
+                HeapObject::Range {
+                    start: sa,
+                    end: ea,
+                    exclusive: xa,
+                },
+                HeapObject::Range {
+                    start: sb,
+                    end: eb,
+                    exclusive: xb,
+                },
+            ) => sa == sb && ea == eb && xa == xb,
             _ => false,
         }
     }
@@ -1018,6 +1277,7 @@ impl ActorHeap {
                 HeapObject::Map(_) => RED_TYPE_MAP,
                 HeapObject::Object { .. } => RED_TYPE_OBJECT,
                 HeapObject::Closure { .. } => RED_TYPE_CLOSURE,
+                HeapObject::Range { .. } => RED_TYPE_RANGE,
             }
         } else {
             RED_TYPE_NIL
@@ -1044,6 +1304,7 @@ impl ActorHeap {
                 HeapObject::Map(m) => !m.is_empty(),
                 HeapObject::Object { .. } => true,
                 HeapObject::Closure { .. } => true,
+                HeapObject::Range { .. } => true,
             };
         }
         true
@@ -1166,6 +1427,7 @@ impl ActorHeap {
             HeapObject::FrozenBin(b) => Ok(b.len()),
             HeapObject::Array(a) => Ok(a.len()),
             HeapObject::Map(m) => Ok(m.len()),
+            HeapObject::Range { .. } => self.range_len(v),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1269,6 +1531,17 @@ impl ActorHeap {
             }
             HeapObject::Closure { slot_id, .. } => {
                 format!("#<Proc:slot#{slot_id}>")
+            }
+            HeapObject::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                if *exclusive {
+                    format!("{start}...{end}")
+                } else {
+                    format!("{start}..{end}")
+                }
             }
         }
     }
@@ -1549,6 +1822,15 @@ impl ActorHeap {
                     env: out,
                 })
             }
+            HeapObject::Range {
+                start,
+                end,
+                exclusive,
+            } => Ok(DetachedValue::Range {
+                start: *start,
+                end: *end,
+                exclusive: *exclusive,
+            }),
         }
     }
 
@@ -1589,6 +1871,11 @@ impl ActorHeap {
                 }
                 self.alloc_closure(slot_id, out)
             }
+            DetachedValue::Range {
+                start,
+                end,
+                exclusive,
+            } => self.alloc_range(start, end, exclusive),
         }
     }
 
@@ -1668,7 +1955,10 @@ impl ActorHeap {
                         *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
                     }
                 }
-                HeapObject::Str(_) | HeapObject::FrozenBin(_) | HeapObject::Float(_) => {}
+                HeapObject::Str(_)
+                | HeapObject::FrozenBin(_)
+                | HeapObject::Float(_)
+                | HeapObject::Range { .. } => {}
             }
             new_objs[scan] = obj;
             scan += 1;

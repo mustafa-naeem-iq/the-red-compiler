@@ -10,33 +10,35 @@ use crate::actor::{
     ACTOR_HELPER_BLOCK_POP, ACTOR_HELPER_BLOCK_PUSH, ACTOR_HELPER_CLOSURE_CALL,
     ACTOR_HELPER_CLOSURE_ENV_GET, ACTOR_HELPER_CLOSURE_NEW, ACTOR_HELPER_CORO_SUSPEND,
     ACTOR_HELPER_CORO_TAKE_FRAME, ACTOR_HELPER_CRASH, ACTOR_HELPER_EMPTY,
-    ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY,
-    ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD, ACTOR_HELPER_LEN,
-    ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_GET, ACTOR_HELPER_MAP_KEYS,
-    ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES, ACTOR_HELPER_MONITOR,
-    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_NODES,
-    ACTOR_HELPER_NODE_CONNECT, ACTOR_HELPER_NODE_SELF, ACTOR_HELPER_OBJ_CLASS,
+    ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY, ACTOR_HELPER_INCLUDE,
+    ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD, ACTOR_HELPER_IS_A,
+    ACTOR_HELPER_LEN, ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_GET,
+    ACTOR_HELPER_MAP_KEYS, ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
+    ACTOR_HELPER_MONITOR, ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC,
+    ACTOR_HELPER_NODES, ACTOR_HELPER_NODE_CONNECT, ACTOR_HELPER_NODE_SELF, ACTOR_HELPER_OBJ_CLASS,
     ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_GET_SLOT, ACTOR_HELPER_OBJ_NEW,
     ACTOR_HELPER_OBJ_NEW_SIZED, ACTOR_HELPER_OBJ_SET_FIELD, ACTOR_HELPER_OBJ_SET_SLOT,
     ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
-    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RECV_TRY,
-    ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
-    ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL,
-    ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
-    ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS,
-    ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
-    ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH,
-    ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE,
-    ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT,
-    ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I,
-    ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ,
-    ACTOR_HELPER_WHEREIS, ACTOR_HELPER_WHEREIS_REMOTE,
+    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS,
+    ACTOR_HELPER_RANGE_NEW, ACTOR_HELPER_RANGE_NEW_EXCL, ACTOR_HELPER_RANGE_TO_A,
+    ACTOR_HELPER_RECV_TRY, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER,
+    ACTOR_HELPER_RESCUE_EXIT, ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_CLASS,
+    ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB,
+    ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN,
+    ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE,
+    ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT,
+    ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC,
+    ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN,
+    ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN,
+    ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT,
+    ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS, ACTOR_HELPER_WHEREIS_REMOTE,
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::slab::CoatQuality;
 use crate::value::{
-    intern_shape, intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
+    intern_shape, intern_symbol, register_class_ancestors, DetachedValue, RedValue, RED_FALSE,
+    RED_NIL, RED_TRUE, RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +92,8 @@ enum TokenKind {
     KwRaise,
     KwReturn,
     KwYield,
+    KwSuper,
+    KwThen,
     KwTrue,
     KwFalse,
     KwNil,
@@ -112,12 +116,17 @@ enum TokenKind {
     Ge,
     AndAnd,
     OrOr,
+    OrOrEq,
+    AndAndEq,
     Amp,
     Pipe,
     Bang,
     Eq,
     PlusEq,
     MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     Shl,
     FatArrow,
     ThinArrow,
@@ -129,6 +138,8 @@ enum TokenKind {
     RBrace,
     Comma,
     Dot,
+    DotDot,
+    DotDotDot,
     Newline,
     Eof,
 }
@@ -137,6 +148,44 @@ enum TokenKind {
 struct Token {
     kind: TokenKind,
     line: usize,
+}
+
+impl TokenKind {
+    fn keyword_str(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::KwDef => "def",
+            Self::KwClass => "class",
+            Self::KwModule => "module",
+            Self::KwInclude => "include",
+            Self::KwEnd => "end",
+            Self::KwDo => "do",
+            Self::KwIf => "if",
+            Self::KwElsif => "elsif",
+            Self::KwElse => "else",
+            Self::KwUnless => "unless",
+            Self::KwWhile => "while",
+            Self::KwCase => "case",
+            Self::KwWhen => "when",
+            Self::KwBreak => "break",
+            Self::KwNext => "next",
+            Self::KwBegin => "begin",
+            Self::KwRescue => "rescue",
+            Self::KwEnsure => "ensure",
+            Self::KwRaise => "raise",
+            Self::KwReturn => "return",
+            Self::KwYield => "yield",
+            Self::KwSuper => "super",
+            Self::KwThen => "then",
+            Self::KwTrue => "true",
+            Self::KwFalse => "false",
+            Self::KwNil => "nil",
+            Self::KwSelf => "self",
+            Self::KwAnd => "and",
+            Self::KwOr => "or",
+            Self::KwNot => "not",
+            _ => return None,
+        })
+    }
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
@@ -181,10 +230,15 @@ fn tokenize_into(
                     | TokenKind::Ge
                     | TokenKind::AndAnd
                     | TokenKind::OrOr
+                    | TokenKind::OrOrEq
+                    | TokenKind::AndAndEq
                     | TokenKind::Pipe
                     | TokenKind::Eq
                     | TokenKind::PlusEq
                     | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::PercentEq
                     | TokenKind::Shl
                     | TokenKind::FatArrow
                     | TokenKind::ThinArrow
@@ -192,6 +246,8 @@ fn tokenize_into(
                     | TokenKind::Question
                     | TokenKind::Comma
                     | TokenKind::Dot
+                    | TokenKind::DotDot
+                    | TokenKind::DotDotDot
                     | TokenKind::LParen
                     | TokenKind::LBracket
                     | TokenKind::LBrace
@@ -281,11 +337,25 @@ fn tokenize_into(
                 i += 1;
             }
             b'.' => {
-                tokens.push(Token {
-                    kind: TokenKind::Dot,
-                    line,
-                });
-                i += 1;
+                if i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+                    tokens.push(Token {
+                        kind: TokenKind::DotDotDot,
+                        line,
+                    });
+                    i += 3;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                    tokens.push(Token {
+                        kind: TokenKind::DotDot,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokenKind::Dot,
+                        line,
+                    });
+                    i += 1;
+                }
             }
             b'"' | b'\'' => {
                 let quote = b;
@@ -570,6 +640,8 @@ fn tokenize_into(
                     "raise" => TokenKind::KwRaise,
                     "return" => TokenKind::KwReturn,
                     "yield" => TokenKind::KwYield,
+                    "super" => TokenKind::KwSuper,
+                    "then" => TokenKind::KwThen,
                     "true" => TokenKind::KwTrue,
                     "false" => TokenKind::KwFalse,
                     "nil" => TokenKind::KwNil,
@@ -619,25 +691,49 @@ fn tokenize_into(
                 }
             }
             b'*' => {
-                tokens.push(Token {
-                    kind: TokenKind::Star,
-                    line,
-                });
-                i += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    tokens.push(Token {
+                        kind: TokenKind::StarEq,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokenKind::Star,
+                        line,
+                    });
+                    i += 1;
+                }
             }
             b'/' => {
-                tokens.push(Token {
-                    kind: TokenKind::Slash,
-                    line,
-                });
-                i += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    tokens.push(Token {
+                        kind: TokenKind::SlashEq,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokenKind::Slash,
+                        line,
+                    });
+                    i += 1;
+                }
             }
             b'%' => {
-                tokens.push(Token {
-                    kind: TokenKind::Percent,
-                    line,
-                });
-                i += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    tokens.push(Token {
+                        kind: TokenKind::PercentEq,
+                        line,
+                    });
+                    i += 2;
+                } else {
+                    tokens.push(Token {
+                        kind: TokenKind::Percent,
+                        line,
+                    });
+                    i += 1;
+                }
             }
             b'=' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
@@ -718,6 +814,13 @@ fn tokenize_into(
                 });
                 i += 1;
             }
+            b'&' if i + 2 < bytes.len() && bytes[i + 1] == b'&' && bytes[i + 2] == b'=' => {
+                tokens.push(Token {
+                    kind: TokenKind::AndAndEq,
+                    line,
+                });
+                i += 3;
+            }
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
                 tokens.push(Token {
                     kind: TokenKind::AndAnd,
@@ -731,6 +834,13 @@ fn tokenize_into(
                     line,
                 });
                 i += 1;
+            }
+            b'|' if i + 2 < bytes.len() && bytes[i + 1] == b'|' && bytes[i + 2] == b'=' => {
+                tokens.push(Token {
+                    kind: TokenKind::OrOrEq,
+                    line,
+                });
+                i += 3;
             }
             b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
                 tokens.push(Token {
@@ -787,11 +897,23 @@ struct ParamSpec {
 }
 
 #[derive(Clone, Debug)]
+struct KwParamSpec {
+    name: String,
+    default: Option<Expr>,
+}
+
+fn is_class_method_name(name: &str) -> bool {
+    name.starts_with("self.") || (name.starts_with("__super_") && name.contains("_self."))
+}
+
+#[derive(Clone, Debug)]
 struct FnDef {
     name: String,
     params: Vec<ParamSpec>,
+    kw_params: Vec<KwParamSpec>,
     block_param: Option<String>,
     body: Vec<Stmt>,
+    super_target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -838,9 +960,45 @@ enum Stmt {
         op: BinOp,
         value: Expr,
     },
+    OrAssign {
+        name: String,
+        value: Expr,
+    },
+    AndAssign {
+        name: String,
+        value: Expr,
+    },
+    IvarOrAssign {
+        name: String,
+        value: Expr,
+    },
+    IvarAndAssign {
+        name: String,
+        value: Expr,
+    },
     IndexAssign {
         target: Expr,
         key: Expr,
+        value: Expr,
+    },
+    IndexOrAssign {
+        target: Expr,
+        key: Expr,
+        value: Expr,
+    },
+    IndexAndAssign {
+        target: Expr,
+        key: Expr,
+        value: Expr,
+    },
+    AttrOrAssign {
+        receiver: Expr,
+        method: String,
+        value: Expr,
+    },
+    AttrAndAssign {
+        receiver: Expr,
+        method: String,
         value: Expr,
     },
     If {
@@ -882,10 +1040,16 @@ enum Expr {
     Hash(Vec<(Expr, Expr)>),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        exclusive: bool,
+    },
     Index(Box<Expr>, Box<Expr>),
     Call {
         name: String,
         args: Vec<Expr>,
+        kw_args: Vec<(String, Expr)>,
         block: Option<Block>,
         block_arg: Option<Box<Expr>>,
     },
@@ -893,6 +1057,13 @@ enum Expr {
         receiver: Box<Expr>,
         method: String,
         args: Vec<Expr>,
+        kw_args: Vec<(String, Expr)>,
+        block: Option<Block>,
+        block_arg: Option<Box<Expr>>,
+    },
+    Super {
+        explicit_args: Option<Vec<Expr>>,
+        kw_args: Vec<(String, Expr)>,
         block: Option<Block>,
         block_arg: Option<Box<Expr>>,
     },
@@ -906,6 +1077,7 @@ enum Expr {
     NewObject {
         class_name: String,
         args: Vec<Expr>,
+        kw_args: Vec<(String, Expr)>,
     },
     If {
         cond: Box<Expr>,
@@ -1009,6 +1181,79 @@ impl Parser {
         })
     }
 
+    fn parse_attr_macro(
+        &mut self,
+        mode: &str,
+        methods: &mut Vec<FnDef>,
+    ) -> Result<(), RubyFrontendError> {
+        let line = self.cur().line;
+        self.advance(); // attr_accessor | attr_reader | attr_writer
+        let has_paren = if matches!(self.cur().kind, TokenKind::LParen) {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let mut names = Vec::new();
+        loop {
+            match self.advance().kind {
+                TokenKind::Sym(s) | TokenKind::Ident(s) => names.push(s),
+                other => {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {line}: expected attribute symbol after {mode}, got {other:?}"
+                    )))
+                }
+            }
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if has_paren {
+            if !matches!(self.cur().kind, TokenKind::RParen) {
+                return Err(RubyFrontendError::new(format!(
+                    "line {line}: expected ')' closing {mode}"
+                )));
+            }
+            self.advance();
+        }
+        self.expect_stmt_end()?;
+
+        let need_reader = mode == "attr_accessor" || mode == "attr_reader";
+        let need_writer = mode == "attr_accessor" || mode == "attr_writer";
+        for attr in names {
+            let ivar = format!("@{attr}");
+            if need_reader {
+                methods.push(FnDef {
+                    name: attr.clone(),
+                    params: Vec::new(),
+                    kw_params: Vec::new(),
+                    block_param: None,
+                    body: vec![Stmt::Expr(Expr::Ivar(ivar.clone()))],
+                    super_target: None,
+                });
+            }
+            if need_writer {
+                methods.push(FnDef {
+                    name: format!("{attr}="),
+                    params: vec![ParamSpec {
+                        name: "val".to_string(),
+                        default: None,
+                    }],
+                    kw_params: Vec::new(),
+                    block_param: None,
+                    body: vec![Stmt::IvarAssign {
+                        name: ivar,
+                        value: Expr::Var("val".to_string()),
+                    }],
+                    super_target: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn parse_module(&mut self) -> Result<ModuleDef, RubyFrontendError> {
         let line = self.cur().line;
         self.advance();
@@ -1030,6 +1275,12 @@ impl Parser {
                     break;
                 }
                 TokenKind::KwDef => methods.push(self.parse_def()?),
+                TokenKind::Ident(m)
+                    if matches!(m.as_str(), "attr_accessor" | "attr_reader" | "attr_writer") =>
+                {
+                    let mode = m.clone();
+                    self.parse_attr_macro(&mode, &mut methods)?;
+                }
                 other => {
                     return Err(RubyFrontendError::new(format!(
                         "line {}: expected method def or end inside module {name}, got {other:?}",
@@ -1089,6 +1340,12 @@ impl Parser {
                     includes.push(mod_name);
                     self.expect_stmt_end()?;
                 }
+                TokenKind::Ident(m)
+                    if matches!(m.as_str(), "attr_accessor" | "attr_reader" | "attr_writer") =>
+                {
+                    let mode = m.clone();
+                    self.parse_attr_macro(&mode, &mut methods)?;
+                }
                 TokenKind::KwDef => methods.push(self.parse_def()?),
                 other => {
                     return Err(RubyFrontendError::new(format!(
@@ -1109,21 +1366,46 @@ impl Parser {
     fn parse_def(&mut self) -> Result<FnDef, RubyFrontendError> {
         let line = self.cur().line;
         self.advance();
-        let name = match self.advance().kind {
+        let is_singleton = if matches!(self.cur().kind, TokenKind::KwSelf)
+            && matches!(self.peek(1), TokenKind::Dot)
+        {
+            self.advance();
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let mut raw_name = match self.advance().kind {
             TokenKind::Ident(s) => s,
-            other => {
-                return Err(RubyFrontendError::new(format!(
-                    "line {line}: expected method name after def, got {other:?}"
-                )))
-            }
+            other => match other.keyword_str() {
+                Some(kw) => kw.to_string(),
+                None => {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {line}: expected method name after def, got {other:?}"
+                    )))
+                }
+            },
+        };
+        if matches!(self.cur().kind, TokenKind::Eq) {
+            self.advance();
+            raw_name.push('=');
+        }
+        let name = if is_singleton {
+            format!("self.{raw_name}")
+        } else {
+            raw_name
         };
         let mut params = Vec::new();
+        let mut kw_params = Vec::new();
         let mut block_param: Option<String> = None;
         let mut seen_default = false;
+        let mut seen_kw = false;
         let parse_param_list = |this: &mut Self,
                                 params: &mut Vec<ParamSpec>,
+                                kw_params: &mut Vec<KwParamSpec>,
                                 block_param: &mut Option<String>,
-                                seen_default: &mut bool|
+                                seen_default: &mut bool,
+                                seen_kw: &mut bool|
          -> Result<(), RubyFrontendError> {
             loop {
                 if matches!(this.cur().kind, TokenKind::Amp) {
@@ -1147,22 +1429,48 @@ impl Parser {
                         )))
                     }
                 };
-                let default = if matches!(this.cur().kind, TokenKind::Eq) {
+                if matches!(this.cur().kind, TokenKind::Colon) {
                     this.advance();
-                    *seen_default = true;
-                    Some(this.parse_expr()?)
+                    *seen_kw = true;
+                    let default = if matches!(
+                        this.cur().kind,
+                        TokenKind::Comma
+                            | TokenKind::RParen
+                            | TokenKind::Amp
+                            | TokenKind::Newline
+                            | TokenKind::Eof
+                    ) {
+                        None
+                    } else {
+                        Some(this.parse_expr()?)
+                    };
+                    kw_params.push(KwParamSpec {
+                        name: pname,
+                        default,
+                    });
                 } else {
-                    if *seen_default {
+                    if *seen_kw {
                         return Err(RubyFrontendError::new(format!(
-                            "line {line}: required parameter '{pname}' cannot follow optional parameter"
+                            "line {line}: positional parameter '{pname}' cannot follow keyword parameter"
                         )));
                     }
-                    None
-                };
-                params.push(ParamSpec {
-                    name: pname,
-                    default,
-                });
+                    let default = if matches!(this.cur().kind, TokenKind::Eq) {
+                        this.advance();
+                        *seen_default = true;
+                        Some(this.parse_expr()?)
+                    } else {
+                        if *seen_default {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {line}: required parameter '{pname}' cannot follow optional parameter"
+                            )));
+                        }
+                        None
+                    };
+                    params.push(ParamSpec {
+                        name: pname,
+                        default,
+                    });
+                }
                 if matches!(this.cur().kind, TokenKind::Comma) {
                     this.advance();
                 } else {
@@ -1174,7 +1482,14 @@ impl Parser {
         if matches!(self.cur().kind, TokenKind::LParen) {
             self.advance();
             if !matches!(self.cur().kind, TokenKind::RParen) {
-                parse_param_list(self, &mut params, &mut block_param, &mut seen_default)?;
+                parse_param_list(
+                    self,
+                    &mut params,
+                    &mut kw_params,
+                    &mut block_param,
+                    &mut seen_default,
+                    &mut seen_kw,
+                )?;
             }
             if !matches!(self.cur().kind, TokenKind::RParen) {
                 return Err(RubyFrontendError::new(format!(
@@ -1183,7 +1498,14 @@ impl Parser {
             }
             self.advance();
         } else if matches!(self.cur().kind, TokenKind::Ident(_) | TokenKind::Amp) {
-            parse_param_list(self, &mut params, &mut block_param, &mut seen_default)?;
+            parse_param_list(
+                self,
+                &mut params,
+                &mut kw_params,
+                &mut block_param,
+                &mut seen_default,
+                &mut seen_kw,
+            )?;
         }
         self.skip_newlines();
         let body = self.parse_block(&[TokenKind::KwEnd])?;
@@ -1197,8 +1519,10 @@ impl Parser {
         Ok(FnDef {
             name,
             params,
+            kw_params,
             block_param,
             body,
+            super_target: None,
         })
     }
 
@@ -1265,17 +1589,41 @@ impl Parser {
                 Stmt::Assign { name, value }
             }
             TokenKind::Ident(name)
-                if matches!(self.peek(1), TokenKind::PlusEq | TokenKind::MinusEq) =>
+                if matches!(
+                    self.peek(1),
+                    TokenKind::PlusEq
+                        | TokenKind::MinusEq
+                        | TokenKind::StarEq
+                        | TokenKind::SlashEq
+                        | TokenKind::PercentEq
+                ) =>
             {
                 let name = name.clone();
                 self.advance();
-                let op = if matches!(self.advance().kind, TokenKind::PlusEq) {
-                    BinOp::Add
-                } else {
-                    BinOp::Sub
+                let op = match self.advance().kind {
+                    TokenKind::PlusEq => BinOp::Add,
+                    TokenKind::MinusEq => BinOp::Sub,
+                    TokenKind::StarEq => BinOp::Mul,
+                    TokenKind::SlashEq => BinOp::Div,
+                    TokenKind::PercentEq => BinOp::Mod,
+                    _ => unreachable!(),
                 };
                 let value = self.parse_expr()?;
                 Stmt::CompoundAssign { name, op, value }
+            }
+            TokenKind::Ident(name) if matches!(self.peek(1), TokenKind::OrOrEq) => {
+                let name = name.clone();
+                self.advance();
+                self.advance();
+                let value = self.parse_expr()?;
+                Stmt::OrAssign { name, value }
+            }
+            TokenKind::Ident(name) if matches!(self.peek(1), TokenKind::AndAndEq) => {
+                let name = name.clone();
+                self.advance();
+                self.advance();
+                let value = self.parse_expr()?;
+                Stmt::AndAssign { name, value }
             }
             TokenKind::Ivar(name) if matches!(self.peek(1), TokenKind::Eq) => {
                 let name = name.clone();
@@ -1285,34 +1633,166 @@ impl Parser {
                 Stmt::IvarAssign { name, value }
             }
             TokenKind::Ivar(name)
-                if matches!(self.peek(1), TokenKind::PlusEq | TokenKind::MinusEq) =>
+                if matches!(
+                    self.peek(1),
+                    TokenKind::PlusEq
+                        | TokenKind::MinusEq
+                        | TokenKind::StarEq
+                        | TokenKind::SlashEq
+                        | TokenKind::PercentEq
+                ) =>
             {
                 let name = name.clone();
                 self.advance();
-                let op = if matches!(self.advance().kind, TokenKind::PlusEq) {
-                    BinOp::Add
-                } else {
-                    BinOp::Sub
+                let op = match self.advance().kind {
+                    TokenKind::PlusEq => BinOp::Add,
+                    TokenKind::MinusEq => BinOp::Sub,
+                    TokenKind::StarEq => BinOp::Mul,
+                    TokenKind::SlashEq => BinOp::Div,
+                    TokenKind::PercentEq => BinOp::Mod,
+                    _ => unreachable!(),
                 };
                 let value = self.parse_expr()?;
                 Stmt::IvarCompoundAssign { name, op, value }
             }
+            TokenKind::Ivar(name) if matches!(self.peek(1), TokenKind::OrOrEq) => {
+                let name = name.clone();
+                self.advance();
+                self.advance();
+                let value = self.parse_expr()?;
+                Stmt::IvarOrAssign { name, value }
+            }
+            TokenKind::Ivar(name) if matches!(self.peek(1), TokenKind::AndAndEq) => {
+                let name = name.clone();
+                self.advance();
+                self.advance();
+                let value = self.parse_expr()?;
+                Stmt::IvarAndAssign { name, value }
+            }
+            TokenKind::Ident(name)
+                if name == "puts"
+                    && matches!(
+                        self.peek(1),
+                        TokenKind::Str(_)
+                            | TokenKind::Int(_)
+                            | TokenKind::Float(_)
+                            | TokenKind::Sym(_)
+                            | TokenKind::Ident(_)
+                            | TokenKind::Const(_)
+                            | TokenKind::Ivar(_)
+                            | TokenKind::KwTrue
+                            | TokenKind::KwFalse
+                            | TokenKind::KwNil
+                            | TokenKind::KwSelf
+                            | TokenKind::LBracket
+                            | TokenKind::LBrace
+                            | TokenKind::Bang
+                    ) =>
+            {
+                self.advance(); // consume puts
+                let mut args = Vec::new();
+                loop {
+                    args.push(self.parse_expr()?);
+                    if matches!(self.cur().kind, TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                Stmt::Expr(Expr::Call {
+                    name: "puts".to_string(),
+                    args,
+                    kw_args: Vec::new(),
+                    block: None,
+                    block_arg: None,
+                })
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 if matches!(self.cur().kind, TokenKind::Eq) {
-                    if let Expr::Index(target, key) = expr {
-                        self.advance();
-                        let value = self.parse_expr()?;
-                        Stmt::IndexAssign {
-                            target: *target,
-                            key: *key,
-                            value,
+                    match expr {
+                        Expr::Index(target, key) => {
+                            self.advance();
+                            let value = self.parse_expr()?;
+                            Stmt::IndexAssign {
+                                target: *target,
+                                key: *key,
+                                value,
+                            }
                         }
-                    } else {
-                        return Err(RubyFrontendError::new(format!(
-                            "line {}: invalid assignment target",
-                            self.cur().line
-                        )));
+                        Expr::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                            kw_args,
+                            block: None,
+                            block_arg: None,
+                        } if args.is_empty() && kw_args.is_empty() => {
+                            self.advance();
+                            let value = self.parse_expr()?;
+                            Stmt::Expr(Expr::MethodCall {
+                                receiver,
+                                method: format!("{method}="),
+                                args: vec![value],
+                                kw_args: Vec::new(),
+                                block: None,
+                                block_arg: None,
+                            })
+                        }
+                        _ => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {}: invalid assignment target",
+                                self.cur().line
+                            )));
+                        }
+                    }
+                } else if matches!(self.cur().kind, TokenKind::OrOrEq | TokenKind::AndAndEq) {
+                    let is_or = matches!(self.advance().kind, TokenKind::OrOrEq);
+                    let value = self.parse_expr()?;
+                    match expr {
+                        Expr::Index(target, key) => {
+                            if is_or {
+                                Stmt::IndexOrAssign {
+                                    target: *target,
+                                    key: *key,
+                                    value,
+                                }
+                            } else {
+                                Stmt::IndexAndAssign {
+                                    target: *target,
+                                    key: *key,
+                                    value,
+                                }
+                            }
+                        }
+                        Expr::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                            kw_args,
+                            block: None,
+                            block_arg: None,
+                        } if args.is_empty() && kw_args.is_empty() => {
+                            if is_or {
+                                Stmt::AttrOrAssign {
+                                    receiver: *receiver,
+                                    method,
+                                    value,
+                                }
+                            } else {
+                                Stmt::AttrAndAssign {
+                                    receiver: *receiver,
+                                    method,
+                                    value,
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {}: invalid conditional assignment target",
+                                self.cur().line
+                            )));
+                        }
                     }
                 } else {
                     Stmt::Expr(expr)
@@ -1355,6 +1835,9 @@ impl Parser {
                 } else {
                     break;
                 }
+            }
+            if matches!(self.cur().kind, TokenKind::KwThen) {
+                self.advance();
             }
             self.skip_newlines();
             let body =
@@ -1449,6 +1932,9 @@ impl Parser {
         } else {
             raw_cond
         };
+        if matches!(self.cur().kind, TokenKind::KwThen) {
+            self.advance();
+        }
         self.skip_newlines();
         let then_body =
             self.parse_block(&[TokenKind::KwElsif, TokenKind::KwElse, TokenKind::KwEnd])?;
@@ -1491,6 +1977,9 @@ impl Parser {
         let line = self.cur().line;
         self.advance();
         let cond = self.parse_expr()?;
+        if matches!(self.cur().kind, TokenKind::KwThen) {
+            self.advance();
+        }
         self.skip_newlines();
         let then_body =
             self.parse_block(&[TokenKind::KwElsif, TokenKind::KwElse, TokenKind::KwEnd])?;
@@ -1543,7 +2032,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, RubyFrontendError> {
-        let cond = self.parse_or()?;
+        let cond = self.parse_range()?;
         if matches!(self.cur().kind, TokenKind::Question) {
             let line = self.cur().line;
             self.advance();
@@ -1562,6 +2051,20 @@ impl Parser {
             });
         }
         Ok(cond)
+    }
+
+    fn parse_range(&mut self) -> Result<Expr, RubyFrontendError> {
+        let start = self.parse_or()?;
+        if matches!(self.cur().kind, TokenKind::DotDot | TokenKind::DotDotDot) {
+            let exclusive = matches!(self.advance().kind, TokenKind::DotDotDot);
+            let end = self.parse_or()?;
+            return Ok(Expr::Range {
+                start: Box::new(start),
+                end: Box::new(end),
+                exclusive,
+            });
+        }
+        Ok(start)
     }
 
     fn parse_or(&mut self) -> Result<Expr, RubyFrontendError> {
@@ -1671,10 +2174,13 @@ impl Parser {
         }
     }
 
-    fn parse_arg_list(&mut self) -> Result<(Vec<Expr>, Option<Box<Expr>>), RubyFrontendError> {
+    fn parse_arg_list(
+        &mut self,
+    ) -> Result<(Vec<Expr>, Vec<(String, Expr)>, Option<Box<Expr>>), RubyFrontendError> {
         let line = self.cur().line;
         self.advance(); // consume '('
         let mut args = Vec::new();
+        let mut kw_args = Vec::new();
         let mut block_arg = None;
         if !matches!(self.cur().kind, TokenKind::RParen) {
             loop {
@@ -1683,7 +2189,23 @@ impl Parser {
                     block_arg = Some(Box::new(self.parse_expr()?));
                     break;
                 }
-                args.push(self.parse_expr()?);
+                if matches!(self.cur().kind, TokenKind::Ident(_))
+                    && matches!(self.peek(1), TokenKind::Colon)
+                {
+                    let TokenKind::Ident(kname) = self.advance().kind else {
+                        unreachable!();
+                    };
+                    self.advance(); // ':'
+                    let kval = self.parse_expr()?;
+                    kw_args.push((kname, kval));
+                } else {
+                    if !kw_args.is_empty() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: positional argument cannot follow keyword arguments"
+                        )));
+                    }
+                    args.push(self.parse_expr()?);
+                }
                 if matches!(self.cur().kind, TokenKind::Comma) {
                     self.advance();
                 } else {
@@ -1697,7 +2219,7 @@ impl Parser {
             )));
         }
         self.advance();
-        Ok((args, block_arg))
+        Ok((args, kw_args, block_arg))
     }
 
     fn parse_block_expr(&mut self) -> Result<Option<Block>, RubyFrontendError> {
@@ -1779,7 +2301,7 @@ impl Parser {
                     self.advance();
                     let line = self.cur().line;
                     if matches!(self.cur().kind, TokenKind::LParen) {
-                        let (args, block_arg) = self.parse_arg_list()?;
+                        let (args, kw_args, block_arg) = self.parse_arg_list()?;
                         let block = self.parse_block_expr()?;
                         if block.is_some() && block_arg.is_some() {
                             return Err(RubyFrontendError::new(format!(
@@ -1790,6 +2312,7 @@ impl Parser {
                             receiver: Box::new(expr),
                             method: "call".to_string(),
                             args,
+                            kw_args,
                             block,
                             block_arg,
                         };
@@ -1797,16 +2320,20 @@ impl Parser {
                     }
                     let method = match self.advance().kind {
                         TokenKind::Ident(m) => m,
-                        other => {
-                            return Err(RubyFrontendError::new(format!(
-                                "line {line}: expected method name after '.', got {other:?}"
-                            )))
-                        }
+                        other => match other.keyword_str() {
+                            Some(kw) => kw.to_string(),
+                            None => {
+                                return Err(RubyFrontendError::new(format!(
+                                    "line {line}: expected method name after '.', got {other:?}"
+                                )))
+                            }
+                        },
                     };
-                    let (args, block_arg) = if matches!(self.cur().kind, TokenKind::LParen) {
+                    let (args, kw_args, block_arg) = if matches!(self.cur().kind, TokenKind::LParen)
+                    {
                         self.parse_arg_list()?
                     } else {
-                        (Vec::new(), None)
+                        (Vec::new(), Vec::new(), None)
                     };
                     let block = self.parse_block_expr()?;
                     if block.is_some() && block_arg.is_some() {
@@ -1822,7 +2349,7 @@ impl Parser {
                                         "line {line}: Proc.new requires a block"
                                     )));
                                 };
-                                if !args.is_empty() || block_arg.is_some() {
+                                if !args.is_empty() || !kw_args.is_empty() || block_arg.is_some() {
                                     return Err(RubyFrontendError::new(format!(
                                         "line {line}: Proc.new takes no positional args"
                                     )));
@@ -1842,6 +2369,7 @@ impl Parser {
                                 expr = Expr::NewObject {
                                     class_name: name.clone(),
                                     args,
+                                    kw_args,
                                 };
                                 continue;
                             }
@@ -1852,6 +2380,7 @@ impl Parser {
                         receiver: Box::new(expr),
                         method,
                         args,
+                        kw_args,
                         block,
                         block_arg,
                     };
@@ -2006,7 +2535,13 @@ impl Parser {
             TokenKind::KwYield => {
                 let mut args = Vec::new();
                 if matches!(self.cur().kind, TokenKind::LParen) {
-                    let (a, ba) = self.parse_arg_list()?;
+                    let (a, kw, ba) = self.parse_arg_list()?;
+                    if !kw.is_empty() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {}: keyword args not valid in yield",
+                            tok.line
+                        )));
+                    }
                     if ba.is_some() {
                         return Err(RubyFrontendError::new(format!(
                             "line {}: '&block' not valid in yield",
@@ -2034,11 +2569,33 @@ impl Parser {
                 }
                 Ok(Expr::Yield(args))
             }
+            TokenKind::KwSuper => {
+                let (explicit_args, kw_args, block_arg) =
+                    if matches!(self.cur().kind, TokenKind::LParen) {
+                        let (a, kw, ba) = self.parse_arg_list()?;
+                        (Some(a), kw, ba)
+                    } else {
+                        (None, Vec::new(), None)
+                    };
+                let block = self.parse_block_expr()?;
+                if block.is_some() && block_arg.is_some() {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {}: both block arg and actual block given to super",
+                        tok.line
+                    )));
+                }
+                Ok(Expr::Super {
+                    explicit_args,
+                    kw_args,
+                    block,
+                    block_arg,
+                })
+            }
             TokenKind::Ident(name) => {
                 if name == "block_given?" {
                     if matches!(self.cur().kind, TokenKind::LParen) {
-                        let (a, ba) = self.parse_arg_list()?;
-                        if !a.is_empty() || ba.is_some() {
+                        let (a, kw, ba) = self.parse_arg_list()?;
+                        if !a.is_empty() || !kw.is_empty() || ba.is_some() {
                             return Err(RubyFrontendError::new(format!(
                                 "line {}: block_given? takes 0 arguments",
                                 tok.line
@@ -2058,7 +2615,7 @@ impl Parser {
                     });
                 }
                 if matches!(self.cur().kind, TokenKind::LParen) {
-                    let (args, block_arg) = self.parse_arg_list()?;
+                    let (args, kw_args, block_arg) = self.parse_arg_list()?;
                     let block = self.parse_block_expr()?;
                     if block.is_some() && block_arg.is_some() {
                         return Err(RubyFrontendError::new(format!(
@@ -2069,6 +2626,7 @@ impl Parser {
                     Ok(Expr::Call {
                         name,
                         args,
+                        kw_args,
                         block,
                         block_arg,
                     })
@@ -2077,6 +2635,7 @@ impl Parser {
                     Ok(Expr::Call {
                         name,
                         args: Vec::new(),
+                        kw_args: Vec::new(),
                         block,
                         block_arg: None,
                     })
@@ -2201,6 +2760,7 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
         Expr::Call {
             name,
             args,
+            kw_args,
             block,
             block_arg,
         } => {
@@ -2212,6 +2772,10 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             }
             for a in args {
                 collect_symbols_in_expr(a, acc);
+            }
+            for (k, v) in kw_args {
+                acc.push((k.clone(), intern_symbol(k)));
+                collect_symbols_in_expr(v, acc);
             }
             if let Some(blk) = block {
                 for p in &blk.params {
@@ -2246,6 +2810,7 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             receiver,
             method,
             args,
+            kw_args,
             block,
             block_arg,
         } => {
@@ -2272,6 +2837,7 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                     | "size"
                     | "push"
                     | "include?"
+                    | "cover?"
                     | "split"
                     | "strip"
                     | "join"
@@ -2280,6 +2846,19 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                     | "gsub"
                     | "to_i"
                     | "to_f"
+                    | "to_a"
+                    | "first"
+                    | "begin"
+                    | "last"
+                    | "end"
+                    | "min"
+                    | "max"
+                    | "exclude_end?"
+                    | "class"
+                    | "is_a?"
+                    | "kind_of?"
+                    | "instance_of?"
+                    | "respond_to?"
                     | "keys"
                     | "values"
                     | "delete"
@@ -2308,6 +2887,10 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             for a in args {
                 collect_symbols_in_expr(a, acc);
             }
+            for (k, v) in kw_args {
+                acc.push((k.clone(), intern_symbol(k)));
+                collect_symbols_in_expr(v, acc);
+            }
             if let Some(blk) = block {
                 for p in &blk.params {
                     if let Some(d) = &p.default {
@@ -2320,10 +2903,49 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                 collect_symbols_in_expr(ba, acc);
             }
         }
-        Expr::NewObject { class_name, args } => {
+        Expr::NewObject {
+            class_name,
+            args,
+            kw_args,
+        } => {
             acc.push((class_name.clone(), intern_symbol(class_name)));
             for a in args {
                 collect_symbols_in_expr(a, acc);
+            }
+            for (k, v) in kw_args {
+                acc.push((k.clone(), intern_symbol(k)));
+                collect_symbols_in_expr(v, acc);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            collect_symbols_in_expr(start, acc);
+            collect_symbols_in_expr(end, acc);
+        }
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block,
+            block_arg,
+        } => {
+            if let Some(args) = explicit_args {
+                for a in args {
+                    collect_symbols_in_expr(a, acc);
+                }
+            }
+            for (k, v) in kw_args {
+                acc.push((k.clone(), intern_symbol(k)));
+                collect_symbols_in_expr(v, acc);
+            }
+            if let Some(blk) = block {
+                for p in &blk.params {
+                    if let Some(d) = &p.default {
+                        collect_symbols_in_expr(d, acc);
+                    }
+                }
+                collect_symbols_in_stmts(&blk.body, acc);
+            }
+            if let Some(ba) = block_arg {
+                collect_symbols_in_expr(ba, acc);
             }
         }
         Expr::If {
@@ -2371,16 +2993,41 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
 fn collect_symbols_in_stmts(stmts: &[Stmt], acc: &mut Vec<(String, u32)>) {
     for stmt in stmts {
         match stmt {
-            Stmt::Assign { value, .. } | Stmt::CompoundAssign { value, .. } => {
+            Stmt::Assign { value, .. }
+            | Stmt::CompoundAssign { value, .. }
+            | Stmt::OrAssign { value, .. }
+            | Stmt::AndAssign { value, .. } => {
                 collect_symbols_in_expr(value, acc);
             }
-            Stmt::IvarAssign { name, value } | Stmt::IvarCompoundAssign { name, value, .. } => {
+            Stmt::IvarAssign { name, value }
+            | Stmt::IvarCompoundAssign { name, value, .. }
+            | Stmt::IvarOrAssign { name, value }
+            | Stmt::IvarAndAssign { name, value } => {
                 acc.push((name.clone(), intern_symbol(name)));
                 collect_symbols_in_expr(value, acc);
             }
-            Stmt::IndexAssign { target, key, value } => {
+            Stmt::IndexAssign { target, key, value }
+            | Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
                 collect_symbols_in_expr(target, acc);
                 collect_symbols_in_expr(key, acc);
+                collect_symbols_in_expr(value, acc);
+            }
+            Stmt::AttrOrAssign {
+                receiver,
+                method,
+                value,
+            }
+            | Stmt::AttrAndAssign {
+                receiver,
+                method,
+                value,
+            } => {
+                let err_s = format!("NoMethodError: undefined method '{method}'");
+                acc.push((err_s.clone(), intern_symbol(&err_s)));
+                let err_w = format!("NoMethodError: undefined method '{method}='");
+                acc.push((err_w.clone(), intern_symbol(&err_w)));
+                collect_symbols_in_expr(receiver, acc);
                 collect_symbols_in_expr(value, acc);
             }
             Stmt::If {
@@ -2410,6 +3057,11 @@ fn collect_symbols_in_fn(f: &FnDef, acc: &mut Vec<(String, u32)>) {
             collect_symbols_in_expr(d, acc);
         }
     }
+    for kp in &f.kw_params {
+        if let Some(d) = &kp.default {
+            collect_symbols_in_expr(d, acc);
+        }
+    }
     collect_symbols_in_stmts(&f.body, acc);
 }
 
@@ -2419,9 +3071,10 @@ fn flatten_class_methods(
     module_map: &HashMap<String, &ModuleDef>,
     visiting: &mut HashSet<String>,
     resolved: &mut HashMap<String, Vec<FnDef>>,
-) -> Result<Vec<FnDef>, RubyFrontendError> {
-    if let Some(cached) = resolved.get(class_name) {
-        return Ok(cached.clone());
+    ancestors_out: &mut HashMap<String, Vec<String>>,
+) -> Result<(Vec<FnDef>, Vec<String>), RubyFrontendError> {
+    if let (Some(cached), Some(anc)) = (resolved.get(class_name), ancestors_out.get(class_name)) {
+        return Ok((cached.clone(), anc.clone()));
     }
     if !visiting.insert(class_name.to_string()) {
         return Err(RubyFrontendError::new(format!(
@@ -2437,18 +3090,51 @@ fn flatten_class_methods(
     let insert_method =
         |m: &FnDef, ordered: &mut Vec<FnDef>, positions: &mut HashMap<String, usize>| {
             if let Some(&idx) = positions.get(&m.name) {
-                ordered[idx] = m.clone();
+                let mut displaced = ordered[idx].clone();
+                let synth_name = format!("__super_{}_{}", ordered.len(), displaced.name);
+                displaced.name = synth_name.clone();
+                ordered.push(displaced);
+                let mut replacement = m.clone();
+                if replacement.super_target.is_none() {
+                    replacement.super_target = Some(synth_name);
+                }
+                ordered[idx] = replacement;
             } else {
                 positions.insert(m.name.clone(), ordered.len());
                 ordered.push(m.clone());
             }
         };
 
+    let mut anc_seen = HashSet::new();
+    let mut anc_list = Vec::new();
+    anc_seen.insert(class_name.to_string());
+    anc_list.push(class_name.to_string());
+    for mod_name in cdef.includes.iter().rev() {
+        if anc_seen.insert(mod_name.clone()) {
+            anc_list.push(mod_name.clone());
+        }
+    }
+
     if let Some(parent_name) = &cdef.parent {
-        let parent_methods =
-            flatten_class_methods(parent_name, class_map, module_map, visiting, resolved)?;
+        let (parent_methods, parent_anc) = flatten_class_methods(
+            parent_name,
+            class_map,
+            module_map,
+            visiting,
+            resolved,
+            ancestors_out,
+        )?;
         for m in &parent_methods {
-            insert_method(m, &mut ordered, &mut positions);
+            if !m.name.starts_with("__super_") {
+                insert_method(m, &mut ordered, &mut positions);
+            } else {
+                ordered.push(m.clone());
+            }
+        }
+        for pa in parent_anc {
+            if anc_seen.insert(pa.clone()) {
+                anc_list.push(pa);
+            }
         }
     }
 
@@ -2459,6 +3145,9 @@ fn flatten_class_methods(
             ))
         })?;
         for m in &mdef.methods {
+            if m.name.starts_with("self.") {
+                continue;
+            }
             insert_method(m, &mut ordered, &mut positions);
         }
     }
@@ -2469,7 +3158,8 @@ fn flatten_class_methods(
 
     visiting.remove(class_name);
     resolved.insert(class_name.to_string(), ordered.clone());
-    Ok(ordered)
+    ancestors_out.insert(class_name.to_string(), anc_list.clone());
+    Ok((ordered, anc_list))
 }
 
 #[derive(Clone, Debug)]
@@ -2504,12 +3194,16 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
         }
         Expr::Call {
             args,
+            kw_args,
             block,
             block_arg,
             ..
         } => {
             for a in args {
                 collect_ivars_in_expr(a, seen, out);
+            }
+            for (_, v) in kw_args {
+                collect_ivars_in_expr(v, seen, out);
             }
             if let Some(b) = block {
                 collect_ivars_in_stmts(&b.body, seen, out);
@@ -2521,6 +3215,7 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
         Expr::MethodCall {
             receiver,
             args,
+            kw_args,
             block,
             block_arg,
             ..
@@ -2529,6 +3224,9 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
             for a in args {
                 collect_ivars_in_expr(a, seen, out);
             }
+            for (_, v) in kw_args {
+                collect_ivars_in_expr(v, seen, out);
+            }
             if let Some(b) = block {
                 collect_ivars_in_stmts(&b.body, seen, out);
             }
@@ -2536,10 +3234,38 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
                 collect_ivars_in_expr(ba, seen, out);
             }
         }
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block,
+            block_arg,
+        } => {
+            if let Some(args) = explicit_args {
+                for a in args {
+                    collect_ivars_in_expr(a, seen, out);
+                }
+            }
+            for (_, v) in kw_args {
+                collect_ivars_in_expr(v, seen, out);
+            }
+            if let Some(b) = block {
+                collect_ivars_in_stmts(&b.body, seen, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_ivars_in_expr(ba, seen, out);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            collect_ivars_in_expr(start, seen, out);
+            collect_ivars_in_expr(end, seen, out);
+        }
         Expr::Lambda { body, .. } => collect_ivars_in_stmts(body, seen, out),
-        Expr::NewObject { args, .. } => {
+        Expr::NewObject { args, kw_args, .. } => {
             for a in args {
                 collect_ivars_in_expr(a, seen, out);
+            }
+            for (_, v) in kw_args {
+                collect_ivars_in_expr(v, seen, out);
             }
         }
         Expr::If {
@@ -2591,18 +3317,35 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
 fn collect_ivars_in_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, out: &mut Vec<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::IvarAssign { name, value } | Stmt::IvarCompoundAssign { name, value, .. } => {
+            Stmt::IvarAssign { name, value }
+            | Stmt::IvarCompoundAssign { name, value, .. }
+            | Stmt::IvarOrAssign { name, value }
+            | Stmt::IvarAndAssign { name, value } => {
                 if seen.insert(name.clone()) {
                     out.push(name.clone());
                 }
                 collect_ivars_in_expr(value, seen, out);
             }
-            Stmt::Assign { value, .. } | Stmt::CompoundAssign { value, .. } => {
+            Stmt::Assign { value, .. }
+            | Stmt::CompoundAssign { value, .. }
+            | Stmt::OrAssign { value, .. }
+            | Stmt::AndAssign { value, .. } => {
                 collect_ivars_in_expr(value, seen, out);
             }
-            Stmt::IndexAssign { target, key, value } => {
+            Stmt::IndexAssign { target, key, value }
+            | Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
                 collect_ivars_in_expr(target, seen, out);
                 collect_ivars_in_expr(key, seen, out);
+                collect_ivars_in_expr(value, seen, out);
+            }
+            Stmt::AttrOrAssign {
+                receiver, value, ..
+            }
+            | Stmt::AttrAndAssign {
+                receiver, value, ..
+            } => {
+                collect_ivars_in_expr(receiver, seen, out);
                 collect_ivars_in_expr(value, seen, out);
             }
             Stmt::If {
@@ -2646,8 +3389,16 @@ fn resolve_class_ivar_order(
         }
     }
     for m in &cdef.methods {
+        if is_class_method_name(&m.name) {
+            continue;
+        }
         for p in &m.params {
             if let Some(d) = &p.default {
+                collect_ivars_in_expr(d, &mut seen, &mut ordered);
+            }
+        }
+        for kp in &m.kw_params {
+            if let Some(d) = &kp.default {
                 collect_ivars_in_expr(d, &mut seen, &mut ordered);
             }
         }
@@ -2731,18 +3482,22 @@ impl<'a> KnownIntScan<'a> {
                     self.scan_expr(r, assigned);
                 }
             }
-            Expr::Index(l, r) => {
-                self.scan_expr(l, assigned);
-                self.scan_expr(r, assigned);
+            Expr::Range { start, end, .. } | Expr::Index(start, end) => {
+                self.scan_expr(start, assigned);
+                self.scan_expr(end, assigned);
             }
             Expr::Call {
                 args,
+                kw_args,
                 block,
                 block_arg,
                 ..
             } => {
                 for a in args {
                     self.scan_expr(a, assigned);
+                }
+                for (_, v) in kw_args {
+                    self.scan_expr(v, assigned);
                 }
                 if let Some(ba) = block_arg {
                     self.scan_expr(ba, assigned);
@@ -2758,6 +3513,7 @@ impl<'a> KnownIntScan<'a> {
             Expr::MethodCall {
                 receiver,
                 args,
+                kw_args,
                 block,
                 block_arg,
                 ..
@@ -2765,6 +3521,34 @@ impl<'a> KnownIntScan<'a> {
                 self.scan_expr(receiver, assigned);
                 for a in args {
                     self.scan_expr(a, assigned);
+                }
+                for (_, v) in kw_args {
+                    self.scan_expr(v, assigned);
+                }
+                if let Some(ba) = block_arg {
+                    self.scan_expr(ba, assigned);
+                }
+                if let Some(b) = block {
+                    for p in &b.params {
+                        self.bad.insert(p.name.clone());
+                    }
+                    let mut sub = assigned.clone();
+                    self.scan_stmts(&b.body, &mut sub);
+                }
+            }
+            Expr::Super {
+                explicit_args,
+                kw_args,
+                block,
+                block_arg,
+            } => {
+                if let Some(args) = explicit_args {
+                    for a in args {
+                        self.scan_expr(a, assigned);
+                    }
+                }
+                for (_, v) in kw_args {
+                    self.scan_expr(v, assigned);
                 }
                 if let Some(ba) = block_arg {
                     self.scan_expr(ba, assigned);
@@ -2784,9 +3568,12 @@ impl<'a> KnownIntScan<'a> {
                 let mut sub = assigned.clone();
                 self.scan_stmts(body, &mut sub);
             }
-            Expr::NewObject { args, .. } => {
+            Expr::NewObject { args, kw_args, .. } => {
                 for a in args {
                     self.scan_expr(a, assigned);
+                }
+                for (_, v) in kw_args {
+                    self.scan_expr(v, assigned);
                 }
             }
             Expr::If {
@@ -2865,12 +3652,31 @@ impl<'a> KnownIntScan<'a> {
                     self.scan_expr(value, assigned);
                     self.assigns.push((name.clone(), value, Some(*op)));
                 }
-                Stmt::IvarAssign { value, .. } | Stmt::IvarCompoundAssign { value, .. } => {
+                Stmt::OrAssign { name, value } | Stmt::AndAssign { name, value } => {
+                    self.bad.insert(name.clone());
+                    let mut branch_a = assigned.clone();
+                    self.scan_expr(value, &mut branch_a);
+                }
+                Stmt::IvarAssign { value, .. }
+                | Stmt::IvarCompoundAssign { value, .. }
+                | Stmt::IvarOrAssign { value, .. }
+                | Stmt::IvarAndAssign { value, .. } => {
                     self.scan_expr(value, assigned);
                 }
-                Stmt::IndexAssign { target, key, value } => {
+                Stmt::IndexAssign { target, key, value }
+                | Stmt::IndexOrAssign { target, key, value }
+                | Stmt::IndexAndAssign { target, key, value } => {
                     self.scan_expr(target, assigned);
                     self.scan_expr(key, assigned);
+                    self.scan_expr(value, assigned);
+                }
+                Stmt::AttrOrAssign {
+                    receiver, value, ..
+                }
+                | Stmt::AttrAndAssign {
+                    receiver, value, ..
+                } => {
+                    self.scan_expr(receiver, assigned);
                     self.scan_expr(value, assigned);
                 }
                 Stmt::If {
@@ -2903,6 +3709,7 @@ impl<'a> KnownIntScan<'a> {
 fn compute_known_int_locals(
     stmts: &[Stmt],
     params: &[ParamSpec],
+    kw_params: &[KwParamSpec],
     block_param: Option<&str>,
     boxed_vars: &HashSet<String>,
 ) -> HashSet<String> {
@@ -2910,6 +3717,9 @@ fn compute_known_int_locals(
     excluded.insert("self".to_string());
     for p in params {
         excluded.insert(p.name.clone());
+    }
+    for kp in kw_params {
+        excluded.insert(kp.name.clone());
     }
     if let Some(bp) = block_param {
         excluded.insert(bp.to_string());
@@ -2954,7 +3764,9 @@ fn compute_known_int_locals(
     known
 }
 
-fn resolve_program_classes(prog: &mut Program) -> Result<(), RubyFrontendError> {
+fn resolve_program_classes(
+    prog: &mut Program,
+) -> Result<HashMap<String, Vec<String>>, RubyFrontendError> {
     let mut module_map = HashMap::new();
     for m in &prog.modules {
         if module_map.insert(m.name.clone(), m).is_some() {
@@ -2975,30 +3787,71 @@ fn resolve_program_classes(prog: &mut Program) -> Result<(), RubyFrontendError> 
     }
     let mut visiting = HashSet::new();
     let mut resolved = HashMap::new();
+    let mut ancestors = HashMap::new();
     let names: Vec<String> = prog.classes.iter().map(|c| c.name.clone()).collect();
     for name in &names {
-        let _ = flatten_class_methods(name, &class_map, &module_map, &mut visiting, &mut resolved)?;
+        let _ = flatten_class_methods(
+            name,
+            &class_map,
+            &module_map,
+            &mut visiting,
+            &mut resolved,
+            &mut ancestors,
+        )?;
     }
     for c in &mut prog.classes {
         if let Some(methods) = resolved.remove(&c.name) {
             c.methods = methods;
         }
     }
-    Ok(())
+    Ok(ancestors)
 }
 
 fn compute_program_salt(
     prog: &Program,
     class_shapes: &HashMap<String, ClassShapeLayout>,
+    class_ancestors: &HashMap<String, Vec<String>>,
 ) -> Vec<u8> {
     let mut syms = Vec::new();
     let mut out = Vec::new();
+    for builtin in [
+        "Object",
+        "Numeric",
+        "Integer",
+        "Float",
+        "String",
+        "Array",
+        "Hash",
+        "Symbol",
+        "NilClass",
+        "TrueClass",
+        "FalseClass",
+        "Proc",
+        "Range",
+        "Actor",
+    ] {
+        syms.push((builtin.to_string(), intern_symbol(builtin)));
+    }
+    for m in &prog.modules {
+        syms.push((m.name.clone(), intern_symbol(&m.name)));
+        for fn_def in &m.methods {
+            if fn_def.name.starts_with("self.") {
+                collect_symbols_in_fn(fn_def, &mut syms);
+            }
+        }
+    }
     for c in &prog.classes {
         syms.push((c.name.clone(), intern_symbol(&c.name)));
         if let Some(shape) = class_shapes.get(&c.name) {
             out.extend_from_slice(&shape.shape_id.to_le_bytes());
             for &fsym in &shape.field_syms {
                 out.extend_from_slice(&fsym.to_le_bytes());
+            }
+        }
+        if let Some(anc) = class_ancestors.get(&c.name) {
+            out.extend_from_slice(&(anc.len() as u32).to_le_bytes());
+            for a in anc {
+                out.extend_from_slice(&intern_symbol(a).to_le_bytes());
             }
         }
         for m in &c.methods {
@@ -3021,6 +3874,7 @@ fn compute_program_salt(
 struct FnSig {
     slot: SlotId,
     params: Vec<ParamSpec>,
+    kw_params: Vec<KwParamSpec>,
     is_coroutine: bool,
 }
 
@@ -3034,6 +3888,32 @@ impl FnSig {
     fn max_args(&self) -> usize {
         self.params.len()
     }
+    fn accepts_call(&self, pos_count: usize, kw_names: &[&str]) -> bool {
+        if !self.kw_params.is_empty() {
+            if pos_count < self.min_args() || pos_count > self.max_args() {
+                return false;
+            }
+            for (i, &k) in kw_names.iter().enumerate() {
+                if kw_names[..i].contains(&k) {
+                    return false;
+                }
+                if !self.kw_params.iter().any(|kp| kp.name == k) {
+                    return false;
+                }
+            }
+            for kp in &self.kw_params {
+                if kp.default.is_none() && !kw_names.contains(&kp.name.as_str()) {
+                    return false;
+                }
+            }
+            true
+        } else if kw_names.is_empty() {
+            pos_count >= self.min_args() && pos_count <= self.max_args()
+        } else {
+            let eff = pos_count + 1;
+            eff >= self.min_args() && eff <= self.max_args()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3042,6 +3922,7 @@ struct ClosurePlan {
     params: Vec<ParamSpec>,
     body: Vec<Stmt>,
     current_class: Option<String>,
+    in_class_method: bool,
     captures: Vec<String>,
     boxed_vars: HashSet<String>,
 }
@@ -3049,6 +3930,7 @@ struct ClosurePlan {
 struct ScopeFrame {
     is_closure: bool,
     current_class: Option<String>,
+    in_class_method: bool,
     owned_vars: HashSet<String>,
     boxed_vars: HashSet<String>,
     captures: Vec<String>,
@@ -3062,16 +3944,28 @@ fn stmt_contains_closure(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Assign { value, .. }
         | Stmt::CompoundAssign { value, .. }
+        | Stmt::OrAssign { value, .. }
+        | Stmt::AndAssign { value, .. }
         | Stmt::IvarAssign { value, .. }
         | Stmt::IvarCompoundAssign { value, .. }
+        | Stmt::IvarOrAssign { value, .. }
+        | Stmt::IvarAndAssign { value, .. }
         | Stmt::Raise(value)
         | Stmt::Return(Some(value))
         | Stmt::Expr(value) => expr_contains_closure(value),
-        Stmt::IndexAssign { target, key, value } => {
+        Stmt::IndexAssign { target, key, value }
+        | Stmt::IndexOrAssign { target, key, value }
+        | Stmt::IndexAndAssign { target, key, value } => {
             expr_contains_closure(target)
                 || expr_contains_closure(key)
                 || expr_contains_closure(value)
         }
+        Stmt::AttrOrAssign {
+            receiver, value, ..
+        }
+        | Stmt::AttrAndAssign {
+            receiver, value, ..
+        } => expr_contains_closure(receiver) || expr_contains_closure(value),
         Stmt::If {
             cond,
             then_body,
@@ -3097,31 +3991,54 @@ fn expr_contains_closure(expr: &Expr) -> bool {
         Expr::Binary(_, l, r) | Expr::Index(l, r) => {
             expr_contains_closure(l) || expr_contains_closure(r)
         }
+        Expr::Range { start, end, .. } => {
+            expr_contains_closure(start) || expr_contains_closure(end)
+        }
         Expr::Call {
             args,
+            kw_args,
             block,
             block_arg,
             ..
         } => {
             args.iter().any(expr_contains_closure)
+                || kw_args.iter().any(|(_, v)| expr_contains_closure(v))
                 || block.is_some()
                 || block_arg.as_deref().is_some_and(expr_contains_closure)
         }
         Expr::MethodCall {
             receiver,
             args,
+            kw_args,
             block,
             block_arg,
             ..
         } => {
             expr_contains_closure(receiver)
                 || args.iter().any(expr_contains_closure)
+                || kw_args.iter().any(|(_, v)| expr_contains_closure(v))
                 || block
                     .as_ref()
                     .is_some_and(|b| stmts_contain_closure(&b.body))
                 || block_arg.as_deref().is_some_and(expr_contains_closure)
         }
-        Expr::NewObject { args, .. } => args.iter().any(expr_contains_closure),
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block,
+            block_arg,
+        } => {
+            explicit_args
+                .as_ref()
+                .is_some_and(|args| args.iter().any(expr_contains_closure))
+                || kw_args.iter().any(|(_, v)| expr_contains_closure(v))
+                || block.is_some()
+                || block_arg.as_deref().is_some_and(expr_contains_closure)
+        }
+        Expr::NewObject { args, kw_args, .. } => {
+            args.iter().any(expr_contains_closure)
+                || kw_args.iter().any(|(_, v)| expr_contains_closure(v))
+        }
         Expr::If {
             cond,
             then_body,
@@ -3169,11 +4086,13 @@ fn expr_contains_closure(expr: &Expr) -> bool {
 fn should_inline_iter_block(
     method: &str,
     args: &[Expr],
+    kw_args: &[(String, Expr)],
     block: &Block,
     block_arg: Option<&Expr>,
 ) -> bool {
     block_arg.is_none()
         && args.is_empty()
+        && kw_args.is_empty()
         && matches!(method, "each" | "map" | "select" | "times")
         && block.params.len() <= 1
         && block.params.first().is_none_or(|p| p.default.is_none())
@@ -3189,16 +4108,28 @@ fn stmt_contains_receive(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Assign { value, .. }
         | Stmt::CompoundAssign { value, .. }
+        | Stmt::OrAssign { value, .. }
+        | Stmt::AndAssign { value, .. }
         | Stmt::IvarAssign { value, .. }
         | Stmt::IvarCompoundAssign { value, .. }
+        | Stmt::IvarOrAssign { value, .. }
+        | Stmt::IvarAndAssign { value, .. }
         | Stmt::Raise(value)
         | Stmt::Return(Some(value))
         | Stmt::Expr(value) => expr_contains_receive(value),
-        Stmt::IndexAssign { target, key, value } => {
+        Stmt::IndexAssign { target, key, value }
+        | Stmt::IndexOrAssign { target, key, value }
+        | Stmt::IndexAndAssign { target, key, value } => {
             expr_contains_receive(target)
                 || expr_contains_receive(key)
                 || expr_contains_receive(value)
         }
+        Stmt::AttrOrAssign {
+            receiver, value, ..
+        }
+        | Stmt::AttrAndAssign {
+            receiver, value, ..
+        } => expr_contains_receive(receiver) || expr_contains_receive(value),
         Stmt::If {
             cond,
             then_body,
@@ -3219,11 +4150,13 @@ fn expr_contains_receive(expr: &Expr) -> bool {
         Expr::Call {
             name,
             args,
+            kw_args,
             block,
             block_arg,
         } => {
-            (name == "receive" && block.is_none() && block_arg.is_none())
+            (name == "receive" && kw_args.is_empty() && block.is_none() && block_arg.is_none())
                 || args.iter().any(expr_contains_receive)
+                || kw_args.iter().any(|(_, v)| expr_contains_receive(v))
                 || block_arg.as_deref().is_some_and(expr_contains_receive)
         }
         Expr::Array(items) | Expr::Yield(items) => items.iter().any(expr_contains_receive),
@@ -3234,21 +4167,44 @@ fn expr_contains_receive(expr: &Expr) -> bool {
         Expr::Binary(_, l, r) | Expr::Index(l, r) => {
             expr_contains_receive(l) || expr_contains_receive(r)
         }
+        Expr::Range { start, end, .. } => {
+            expr_contains_receive(start) || expr_contains_receive(end)
+        }
         Expr::MethodCall {
             receiver,
             args,
+            kw_args,
             block,
             block_arg,
             ..
         } => {
             expr_contains_receive(receiver)
                 || args.iter().any(expr_contains_receive)
+                || kw_args.iter().any(|(_, v)| expr_contains_receive(v))
                 || block_arg.as_deref().is_some_and(expr_contains_receive)
                 || block
                     .as_ref()
                     .is_some_and(|b| b.closure_id.is_none() && stmts_contain_receive(&b.body))
         }
-        Expr::NewObject { args, .. } => args.iter().any(expr_contains_receive),
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block,
+            block_arg,
+        } => {
+            explicit_args
+                .as_ref()
+                .is_some_and(|args| args.iter().any(expr_contains_receive))
+                || kw_args.iter().any(|(_, v)| expr_contains_receive(v))
+                || block_arg.as_deref().is_some_and(expr_contains_receive)
+                || block
+                    .as_ref()
+                    .is_some_and(|b| b.closure_id.is_none() && stmts_contain_receive(&b.body))
+        }
+        Expr::NewObject { args, kw_args, .. } => {
+            args.iter().any(expr_contains_receive)
+                || kw_args.iter().any(|(_, v)| expr_contains_receive(v))
+        }
         Expr::If {
             cond,
             then_body,
@@ -3299,9 +4255,10 @@ fn is_direct_receive_call(expr: &Expr) -> bool {
         Expr::Call {
             name,
             args,
+            kw_args,
             block: None,
             block_arg: None,
-        } if name == "receive" => !args.iter().any(expr_contains_receive),
+        } if name == "receive" && kw_args.is_empty() => !args.iter().any(expr_contains_receive),
         _ => false,
     }
 }
@@ -3324,11 +4281,21 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_all_locals_in_expr(l, out);
             collect_all_locals_in_expr(r, out);
         }
+        Expr::Range { start, end, .. } => {
+            collect_all_locals_in_expr(start, out);
+            collect_all_locals_in_expr(end, out);
+        }
         Expr::Call {
-            args, block_arg, ..
+            args,
+            kw_args,
+            block_arg,
+            ..
         } => {
             for a in args {
                 collect_all_locals_in_expr(a, out);
+            }
+            for (_, v) in kw_args {
+                collect_all_locals_in_expr(v, out);
             }
             if let Some(ba) = block_arg {
                 collect_all_locals_in_expr(ba, out);
@@ -3337,6 +4304,7 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::MethodCall {
             receiver,
             args,
+            kw_args,
             block_arg,
             ..
         } => {
@@ -3344,13 +4312,37 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             for a in args {
                 collect_all_locals_in_expr(a, out);
             }
+            for (_, v) in kw_args {
+                collect_all_locals_in_expr(v, out);
+            }
             if let Some(ba) = block_arg {
                 collect_all_locals_in_expr(ba, out);
             }
         }
-        Expr::NewObject { args, .. } => {
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block_arg,
+            ..
+        } => {
+            if let Some(args) = explicit_args {
+                for a in args {
+                    collect_all_locals_in_expr(a, out);
+                }
+            }
+            for (_, v) in kw_args {
+                collect_all_locals_in_expr(v, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_all_locals_in_expr(ba, out);
+            }
+        }
+        Expr::NewObject { args, kw_args, .. } => {
             for a in args {
                 collect_all_locals_in_expr(a, out);
+            }
+            for (_, v) in kw_args {
+                collect_all_locals_in_expr(v, out);
             }
         }
         Expr::If {
@@ -3407,18 +4399,34 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
 fn collect_all_locals_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::Assign { name, value } | Stmt::CompoundAssign { name, value, .. } => {
+            Stmt::Assign { name, value }
+            | Stmt::CompoundAssign { name, value, .. }
+            | Stmt::OrAssign { name, value }
+            | Stmt::AndAssign { name, value } => {
                 out.insert(name.clone());
                 collect_all_locals_in_expr(value, out);
             }
             Stmt::IvarAssign { value, .. }
             | Stmt::IvarCompoundAssign { value, .. }
+            | Stmt::IvarOrAssign { value, .. }
+            | Stmt::IvarAndAssign { value, .. }
             | Stmt::Raise(value)
             | Stmt::Return(Some(value))
             | Stmt::Expr(value) => collect_all_locals_in_expr(value, out),
-            Stmt::IndexAssign { target, key, value } => {
+            Stmt::IndexAssign { target, key, value }
+            | Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
                 collect_all_locals_in_expr(target, out);
                 collect_all_locals_in_expr(key, out);
+                collect_all_locals_in_expr(value, out);
+            }
+            Stmt::AttrOrAssign {
+                receiver, value, ..
+            }
+            | Stmt::AttrAndAssign {
+                receiver, value, ..
+            } => {
+                collect_all_locals_in_expr(receiver, out);
                 collect_all_locals_in_expr(value, out);
             }
             Stmt::If {
@@ -3533,6 +4541,7 @@ impl ReceiveHoister {
                         Expr::Var(_) => Expr::Call {
                             name: "receive".to_string(),
                             args: Vec::new(),
+                            kw_args: Vec::new(),
                             block: None,
                             block_arg: None,
                         },
@@ -3571,6 +4580,115 @@ impl ReceiveHoister {
                 out.push(Stmt::IvarAssign {
                     name: name.clone(),
                     value: Expr::Binary(*op, Box::new(lhs), Box::new(rhs)),
+                });
+            }
+            Stmt::OrAssign { name, value } | Stmt::AndAssign { name, value } => {
+                let is_or = matches!(stmt, Stmt::OrAssign { .. });
+                let cond = self.bind_tmp(Expr::Var(name.clone()), out);
+                let mut assign_body = Vec::new();
+                let rhs = self.hoist_expr(value, &mut assign_body);
+                assign_body.push(Stmt::Assign {
+                    name: name.clone(),
+                    value: rhs,
+                });
+                let (then_body, else_body) = if is_or {
+                    (Vec::new(), assign_body)
+                } else {
+                    (assign_body, Vec::new())
+                };
+                out.push(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                });
+            }
+            Stmt::IvarOrAssign { name, value } | Stmt::IvarAndAssign { name, value } => {
+                let is_or = matches!(stmt, Stmt::IvarOrAssign { .. });
+                let cond = self.bind_tmp(Expr::Ivar(name.clone()), out);
+                let mut assign_body = Vec::new();
+                let rhs = self.hoist_expr(value, &mut assign_body);
+                assign_body.push(Stmt::IvarAssign {
+                    name: name.clone(),
+                    value: rhs,
+                });
+                let (then_body, else_body) = if is_or {
+                    (Vec::new(), assign_body)
+                } else {
+                    (assign_body, Vec::new())
+                };
+                out.push(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                });
+            }
+            Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
+                let is_or = matches!(stmt, Stmt::IndexOrAssign { .. });
+                let t = self.bind_tmp(target.clone(), out);
+                let k = self.bind_tmp(key.clone(), out);
+                let cond =
+                    self.bind_tmp(Expr::Index(Box::new(t.clone()), Box::new(k.clone())), out);
+                let mut assign_body = Vec::new();
+                let rhs = self.hoist_expr(value, &mut assign_body);
+                assign_body.push(Stmt::IndexAssign {
+                    target: t,
+                    key: k,
+                    value: rhs,
+                });
+                let (then_body, else_body) = if is_or {
+                    (Vec::new(), assign_body)
+                } else {
+                    (assign_body, Vec::new())
+                };
+                out.push(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                });
+            }
+            Stmt::AttrOrAssign {
+                receiver,
+                method,
+                value,
+            }
+            | Stmt::AttrAndAssign {
+                receiver,
+                method,
+                value,
+            } => {
+                let is_or = matches!(stmt, Stmt::AttrOrAssign { .. });
+                let r = self.bind_tmp(receiver.clone(), out);
+                let cond = self.bind_tmp(
+                    Expr::MethodCall {
+                        receiver: Box::new(r.clone()),
+                        method: method.clone(),
+                        args: Vec::new(),
+                        kw_args: Vec::new(),
+                        block: None,
+                        block_arg: None,
+                    },
+                    out,
+                );
+                let mut assign_body = Vec::new();
+                let rhs = self.hoist_expr(value, &mut assign_body);
+                assign_body.push(Stmt::Expr(Expr::MethodCall {
+                    receiver: Box::new(r),
+                    method: format!("{method}="),
+                    args: vec![rhs],
+                    kw_args: Vec::new(),
+                    block: None,
+                    block_arg: None,
+                }));
+                let (then_body, else_body) = if is_or {
+                    (Vec::new(), assign_body)
+                } else {
+                    (assign_body, Vec::new())
+                };
+                out.push(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
                 });
             }
             Stmt::IndexAssign { target, key, value } => {
@@ -3638,6 +4756,7 @@ impl ReceiveHoister {
                         Expr::Var(_) => Expr::Call {
                             name: "receive".to_string(),
                             args: Vec::new(),
+                            kw_args: Vec::new(),
                             block: None,
                             block_arg: None,
                         },
@@ -3704,6 +4823,7 @@ impl ReceiveHoister {
                         Expr::Var(_) => Expr::Call {
                             name: "receive".to_string(),
                             args: Vec::new(),
+                            kw_args: Vec::new(),
                             block: None,
                             block_arg: None,
                         },
@@ -3732,6 +4852,7 @@ impl ReceiveHoister {
                     value: Expr::Call {
                         name: "receive".to_string(),
                         args: Vec::new(),
+                        kw_args: Vec::new(),
                         block: None,
                         block_arg: None,
                     },
@@ -3741,9 +4862,10 @@ impl ReceiveHoister {
             Expr::Call {
                 name,
                 args,
+                kw_args,
                 block: None,
                 block_arg: None,
-            } if name == "receive" => {
+            } if name == "receive" && kw_args.is_empty() => {
                 let hargs = self.hoist_list_prefix(args, out);
                 let tmp = self.fresh_tmp();
                 out.push(Stmt::Assign {
@@ -3751,6 +4873,7 @@ impl ReceiveHoister {
                     value: Expr::Call {
                         name: "receive".to_string(),
                         args: hargs,
+                        kw_args: Vec::new(),
                         block: None,
                         block_arg: None,
                     },
@@ -3809,6 +4932,23 @@ impl ReceiveHoister {
                 let hk = self.hoist_expr(key, out);
                 Expr::Index(Box::new(ht), Box::new(hk))
             }
+            Expr::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                let hs = if expr_contains_receive(end) {
+                    self.bind_tmp((**start).clone(), out)
+                } else {
+                    self.hoist_expr(start, out)
+                };
+                let he = self.hoist_expr(end, out);
+                Expr::Range {
+                    start: Box::new(hs),
+                    end: Box::new(he),
+                    exclusive: *exclusive,
+                }
+            }
             Expr::Array(items) => Expr::Array(self.hoist_list_prefix(items, out)),
             Expr::Yield(items) => Expr::Yield(self.hoist_list_prefix(items, out)),
             Expr::Hash(entries) => {
@@ -3824,26 +4964,56 @@ impl ReceiveHoister {
                 }
                 Expr::Hash(out_entries)
             }
-            Expr::NewObject { class_name, args } => Expr::NewObject {
-                class_name: class_name.clone(),
-                args: self.hoist_list_prefix(args, out),
-            },
+            Expr::NewObject {
+                class_name,
+                args,
+                kw_args,
+            } => {
+                let mut seq = Vec::with_capacity(args.len() + kw_args.len());
+                seq.extend_from_slice(args);
+                for (_, v) in kw_args {
+                    seq.push(v.clone());
+                }
+                let mut hseq = self.hoist_list_prefix(&seq, out);
+                let hkw_vals = hseq.split_off(args.len());
+                let hkw = kw_args
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .zip(hkw_vals)
+                    .collect();
+                Expr::NewObject {
+                    class_name: class_name.clone(),
+                    args: hseq,
+                    kw_args: hkw,
+                }
+            }
             Expr::Call {
                 name,
                 args,
+                kw_args,
                 block,
                 block_arg,
             } => {
-                let mut seq = Vec::with_capacity(args.len() + 1);
+                let mut seq = Vec::with_capacity(args.len() + kw_args.len() + 1);
                 seq.extend_from_slice(args);
+                for (_, v) in kw_args {
+                    seq.push(v.clone());
+                }
                 if let Some(ba) = block_arg {
                     seq.push((**ba).clone());
                 }
                 let mut hseq = self.hoist_list_prefix(&seq, out);
                 let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
+                let hkw_vals = hseq.split_off(args.len());
+                let hkw = kw_args
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .zip(hkw_vals)
+                    .collect();
                 Expr::Call {
                     name: name.clone(),
                     args: hseq,
+                    kw_args: hkw,
                     block: block.clone(),
                     block_arg: hba,
                 }
@@ -3852,22 +5022,65 @@ impl ReceiveHoister {
                 receiver,
                 method,
                 args,
+                kw_args,
                 block,
                 block_arg,
             } => {
-                let mut seq = Vec::with_capacity(args.len() + 2);
+                let mut seq = Vec::with_capacity(args.len() + kw_args.len() + 2);
                 seq.push((**receiver).clone());
                 seq.extend_from_slice(args);
+                for (_, v) in kw_args {
+                    seq.push(v.clone());
+                }
                 if let Some(ba) = block_arg {
                     seq.push((**ba).clone());
                 }
                 let mut hseq = self.hoist_list_prefix(&seq, out);
                 let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
                 let hrecv = Box::new(hseq.remove(0));
+                let hkw_vals = hseq.split_off(args.len());
+                let hkw = kw_args
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .zip(hkw_vals)
+                    .collect();
                 Expr::MethodCall {
                     receiver: hrecv,
                     method: method.clone(),
                     args: hseq,
+                    kw_args: hkw,
+                    block: block.clone(),
+                    block_arg: hba,
+                }
+            }
+            Expr::Super {
+                explicit_args,
+                kw_args,
+                block,
+                block_arg,
+            } => {
+                let arg_count = explicit_args.as_ref().map_or(0, |a| a.len());
+                let mut seq = Vec::with_capacity(arg_count + kw_args.len() + 1);
+                if let Some(args) = explicit_args {
+                    seq.extend_from_slice(args);
+                }
+                for (_, v) in kw_args {
+                    seq.push(v.clone());
+                }
+                if let Some(ba) = block_arg {
+                    seq.push((**ba).clone());
+                }
+                let mut hseq = self.hoist_list_prefix(&seq, out);
+                let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
+                let hkw_vals = hseq.split_off(arg_count);
+                let hkw = kw_args
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .zip(hkw_vals)
+                    .collect();
+                Expr::Super {
+                    explicit_args: explicit_args.as_ref().map(|_| hseq),
+                    kw_args: hkw,
                     block: block.clone(),
                     block_arg: hba,
                 }
@@ -3941,6 +5154,14 @@ fn hoist_program_receives(prog: &mut Program) {
             }
         }
     }
+    for md in &mut prog.modules {
+        for m in &mut md.methods {
+            if m.name.starts_with("self.") && stmts_contain_receive(&m.body) {
+                let mut h = ReceiveHoister::new();
+                m.body = h.hoist_stmts(&m.body);
+            }
+        }
+    }
     for f in &mut prog.functions {
         if stmts_contain_receive(&f.body) {
             let mut h = ReceiveHoister::new();
@@ -3971,11 +5192,21 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             pre_collect_assigned_in_expr(l, out);
             pre_collect_assigned_in_expr(r, out);
         }
+        Expr::Range { start, end, .. } => {
+            pre_collect_assigned_in_expr(start, out);
+            pre_collect_assigned_in_expr(end, out);
+        }
         Expr::Call {
-            args, block_arg, ..
+            args,
+            kw_args,
+            block_arg,
+            ..
         } => {
             for a in args {
                 pre_collect_assigned_in_expr(a, out);
+            }
+            for (_, v) in kw_args {
+                pre_collect_assigned_in_expr(v, out);
             }
             if let Some(ba) = block_arg {
                 pre_collect_assigned_in_expr(ba, out);
@@ -3985,6 +5216,7 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             receiver,
             method,
             args,
+            kw_args,
             block,
             block_arg,
         } => {
@@ -3992,8 +5224,11 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             for a in args {
                 pre_collect_assigned_in_expr(a, out);
             }
+            for (_, v) in kw_args {
+                pre_collect_assigned_in_expr(v, out);
+            }
             if let Some(blk) = block {
-                if should_inline_iter_block(method, args, blk, block_arg.as_deref()) {
+                if should_inline_iter_block(method, args, kw_args, blk, block_arg.as_deref()) {
                     pre_collect_assigned_in_stmts(&blk.body, out);
                 }
             }
@@ -4001,9 +5236,30 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 pre_collect_assigned_in_expr(ba, out);
             }
         }
-        Expr::NewObject { args, .. } => {
+        Expr::Super {
+            explicit_args,
+            kw_args,
+            block_arg,
+            ..
+        } => {
+            if let Some(args) = explicit_args {
+                for a in args {
+                    pre_collect_assigned_in_expr(a, out);
+                }
+            }
+            for (_, v) in kw_args {
+                pre_collect_assigned_in_expr(v, out);
+            }
+            if let Some(ba) = block_arg {
+                pre_collect_assigned_in_expr(ba, out);
+            }
+        }
+        Expr::NewObject { args, kw_args, .. } => {
             for a in args {
                 pre_collect_assigned_in_expr(a, out);
+            }
+            for (_, v) in kw_args {
+                pre_collect_assigned_in_expr(v, out);
             }
         }
         Expr::If {
@@ -4060,22 +5316,34 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
 fn pre_collect_assigned_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::Assign { name, value } => {
-                out.insert(name.clone());
-                pre_collect_assigned_in_expr(value, out);
-            }
-            Stmt::CompoundAssign { name, value, .. } => {
+            Stmt::Assign { name, value }
+            | Stmt::CompoundAssign { name, value, .. }
+            | Stmt::OrAssign { name, value }
+            | Stmt::AndAssign { name, value } => {
                 out.insert(name.clone());
                 pre_collect_assigned_in_expr(value, out);
             }
             Stmt::IvarAssign { value, .. }
             | Stmt::IvarCompoundAssign { value, .. }
+            | Stmt::IvarOrAssign { value, .. }
+            | Stmt::IvarAndAssign { value, .. }
             | Stmt::Raise(value)
             | Stmt::Return(Some(value))
             | Stmt::Expr(value) => pre_collect_assigned_in_expr(value, out),
-            Stmt::IndexAssign { target, key, value } => {
+            Stmt::IndexAssign { target, key, value }
+            | Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
                 pre_collect_assigned_in_expr(target, out);
                 pre_collect_assigned_in_expr(key, out);
+                pre_collect_assigned_in_expr(value, out);
+            }
+            Stmt::AttrOrAssign {
+                receiver, value, ..
+            }
+            | Stmt::AttrAndAssign {
+                receiver, value, ..
+            } => {
+                pre_collect_assigned_in_expr(receiver, out);
                 pre_collect_assigned_in_expr(value, out);
             }
             Stmt::If {
@@ -4144,7 +5412,10 @@ impl<'a> ClosureAnalyzer<'a> {
 
     fn analyze_stmt(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value }
+            | Stmt::CompoundAssign { name, value, .. }
+            | Stmt::OrAssign { name, value }
+            | Stmt::AndAssign { name, value } => {
                 self.analyze_expr(value);
                 if self.is_owned_in_ancestor(name).is_some() {
                     self.note_var_use(name);
@@ -4156,25 +5427,27 @@ impl<'a> ClosureAnalyzer<'a> {
                         .insert(name.clone());
                 }
             }
-            Stmt::CompoundAssign { name, value, .. } => {
-                self.analyze_expr(value);
-                if self.is_owned_in_ancestor(name).is_some() {
-                    self.note_var_use(name);
-                } else {
-                    self.scopes
-                        .last_mut()
-                        .unwrap()
-                        .owned_vars
-                        .insert(name.clone());
-                }
-            }
-            Stmt::IvarAssign { value, .. } | Stmt::IvarCompoundAssign { value, .. } => {
+            Stmt::IvarAssign { value, .. }
+            | Stmt::IvarCompoundAssign { value, .. }
+            | Stmt::IvarOrAssign { value, .. }
+            | Stmt::IvarAndAssign { value, .. } => {
                 self.note_self_use();
                 self.analyze_expr(value);
             }
-            Stmt::IndexAssign { target, key, value } => {
+            Stmt::IndexAssign { target, key, value }
+            | Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
                 self.analyze_expr(target);
                 self.analyze_expr(key);
+                self.analyze_expr(value);
+            }
+            Stmt::AttrOrAssign {
+                receiver, value, ..
+            }
+            | Stmt::AttrAndAssign {
+                receiver, value, ..
+            } => {
+                self.analyze_expr(receiver);
                 self.analyze_expr(value);
             }
             Stmt::If {
@@ -4202,6 +5475,7 @@ impl<'a> ClosureAnalyzer<'a> {
             }
         }
         let current_class = self.scopes.last().and_then(|s| s.current_class.clone());
+        let in_class_method = self.scopes.last().is_some_and(|s| s.in_class_method);
         let mut owned = HashSet::new();
         for p in params.iter() {
             owned.insert(p.name.clone());
@@ -4225,12 +5499,14 @@ impl<'a> ClosureAnalyzer<'a> {
             params: Vec::new(),
             body: Vec::new(),
             current_class: current_class.clone(),
+            in_class_method,
             captures: Vec::new(),
             boxed_vars: HashSet::new(),
         });
         self.scopes.push(ScopeFrame {
             is_closure: true,
             current_class,
+            in_class_method,
             owned_vars: owned,
             boxed_vars: HashSet::new(),
             captures: Vec::new(),
@@ -4253,7 +5529,13 @@ impl<'a> ClosureAnalyzer<'a> {
                     self.note_var_use(name);
                 } else if !self.scopes.last().unwrap().owned_vars.contains(name) {
                     if let Some(cls) = self.scopes.last().and_then(|s| s.current_class.clone()) {
-                        if self.class_methods.contains(&(cls, name.clone())) {
+                        let in_cls_m = self.scopes.last().is_some_and(|s| s.in_class_method);
+                        let key = if in_cls_m {
+                            format!("self.{name}")
+                        } else {
+                            name.clone()
+                        };
+                        if self.class_methods.contains(&(cls, key)) {
                             self.note_self_use();
                         }
                     }
@@ -4275,19 +5557,33 @@ impl<'a> ClosureAnalyzer<'a> {
                 self.analyze_expr(l);
                 self.analyze_expr(r);
             }
+            Expr::Range { start, end, .. } => {
+                self.analyze_expr(start);
+                self.analyze_expr(end);
+            }
             Expr::Call {
                 name,
                 args,
+                kw_args,
                 block,
                 block_arg,
             } => {
                 if let Some(cls) = self.scopes.last().and_then(|s| s.current_class.clone()) {
-                    if self.class_methods.contains(&(cls, name.clone())) {
+                    let in_cls_m = self.scopes.last().is_some_and(|s| s.in_class_method);
+                    let key = if in_cls_m {
+                        format!("self.{name}")
+                    } else {
+                        name.clone()
+                    };
+                    if self.class_methods.contains(&(cls, key)) {
                         self.note_self_use();
                     }
                 }
                 for a in args {
                     self.analyze_expr(a);
+                }
+                for (_, v) in kw_args {
+                    self.analyze_expr(v);
                 }
                 if let Some(ba) = block_arg {
                     self.analyze_expr(ba);
@@ -4301,6 +5597,7 @@ impl<'a> ClosureAnalyzer<'a> {
                 receiver,
                 method,
                 args,
+                kw_args,
                 block,
                 block_arg,
             } => {
@@ -4308,11 +5605,14 @@ impl<'a> ClosureAnalyzer<'a> {
                 for a in args.iter_mut() {
                     self.analyze_expr(a);
                 }
+                for (_, v) in kw_args.iter_mut() {
+                    self.analyze_expr(v);
+                }
                 if let Some(ba) = block_arg {
                     self.analyze_expr(ba);
                 }
                 if let Some(blk) = block {
-                    if should_inline_iter_block(method, args, blk, block_arg.as_deref()) {
+                    if should_inline_iter_block(method, args, kw_args, blk, block_arg.as_deref()) {
                         let inline_param = blk.params.first().map(|p| p.name.clone());
                         let prev = inline_param.as_ref().map(|p| {
                             let scope = self.scopes.last_mut().unwrap();
@@ -4332,6 +5632,29 @@ impl<'a> ClosureAnalyzer<'a> {
                     }
                 }
             }
+            Expr::Super {
+                explicit_args,
+                kw_args,
+                block,
+                block_arg,
+            } => {
+                self.note_self_use();
+                if let Some(args) = explicit_args {
+                    for a in args.iter_mut() {
+                        self.analyze_expr(a);
+                    }
+                }
+                for (_, v) in kw_args.iter_mut() {
+                    self.analyze_expr(v);
+                }
+                if let Some(ba) = block_arg {
+                    self.analyze_expr(ba);
+                }
+                if let Some(blk) = block {
+                    let cid = self.analyze_closure(&mut blk.params, &mut blk.body);
+                    blk.closure_id = Some(cid);
+                }
+            }
             Expr::Lambda {
                 params,
                 body,
@@ -4340,9 +5663,12 @@ impl<'a> ClosureAnalyzer<'a> {
                 let cid = self.analyze_closure(params, body);
                 *closure_id = cid;
             }
-            Expr::NewObject { args, .. } => {
+            Expr::NewObject { args, kw_args, .. } => {
                 for a in args {
                     self.analyze_expr(a);
+                }
+                for (_, v) in kw_args {
+                    self.analyze_expr(v);
                 }
             }
             Expr::If {
@@ -4404,7 +5730,9 @@ impl<'a> ClosureAnalyzer<'a> {
     fn run_scope(
         &mut self,
         current_class: Option<String>,
+        in_class_method: bool,
         params: &mut [ParamSpec],
+        kw_params: &mut [KwParamSpec],
         block_param: Option<&str>,
         body: &mut [Stmt],
     ) -> HashSet<String> {
@@ -4412,12 +5740,11 @@ impl<'a> ClosureAnalyzer<'a> {
         if current_class.is_some() {
             owned.insert("self".to_string());
         }
-        for p in params.iter_mut() {
-            if let Some(d) = &mut p.default {
-                // Default expressions evaluate in outer scope before params, but here in fn scope
-                let _ = d;
-            }
+        for p in params.iter() {
             owned.insert(p.name.clone());
+        }
+        for kp in kw_params.iter() {
+            owned.insert(kp.name.clone());
         }
         if let Some(bp) = block_param {
             owned.insert(bp.to_string());
@@ -4426,12 +5753,18 @@ impl<'a> ClosureAnalyzer<'a> {
         self.scopes.push(ScopeFrame {
             is_closure: false,
             current_class,
+            in_class_method,
             owned_vars: owned,
             boxed_vars: HashSet::new(),
             captures: Vec::new(),
         });
         for p in params.iter_mut() {
             if let Some(d) = &mut p.default {
+                self.analyze_expr(d);
+            }
+        }
+        for kp in kw_params.iter_mut() {
+            if let Some(d) = &mut kp.default {
                 self.analyze_expr(d);
             }
         }
@@ -4454,6 +5787,13 @@ fn assign_and_analyze_closures(prog: &mut Program) -> ClosureAnalysis {
             class_methods.insert((c.name.clone(), m.name.clone()));
         }
     }
+    for md in &prog.modules {
+        for m in &md.methods {
+            if m.name.starts_with("self.") {
+                class_methods.insert((md.name.clone(), m.name.clone()));
+            }
+        }
+    }
     let mut analyzer = ClosureAnalyzer {
         class_methods: &class_methods,
         scopes: Vec::new(),
@@ -4464,20 +5804,44 @@ fn assign_and_analyze_closures(prog: &mut Program) -> ClosureAnalysis {
         for m in &mut c.methods {
             let boxed = analyzer.run_scope(
                 Some(c.name.clone()),
+                is_class_method_name(&m.name),
                 &mut m.params,
+                &mut m.kw_params,
                 m.block_param.as_deref(),
                 &mut m.body,
             );
             class_boxed.insert((c.name.clone(), m.name.clone()), boxed);
         }
     }
+    for md in &mut prog.modules {
+        for m in &mut md.methods {
+            if m.name.starts_with("self.") {
+                let boxed = analyzer.run_scope(
+                    Some(md.name.clone()),
+                    true,
+                    &mut m.params,
+                    &mut m.kw_params,
+                    m.block_param.as_deref(),
+                    &mut m.body,
+                );
+                class_boxed.insert((md.name.clone(), m.name.clone()), boxed);
+            }
+        }
+    }
     let mut fn_boxed = HashMap::new();
     for f in &mut prog.functions {
-        let boxed = analyzer.run_scope(None, &mut f.params, f.block_param.as_deref(), &mut f.body);
+        let boxed = analyzer.run_scope(
+            None,
+            false,
+            &mut f.params,
+            &mut f.kw_params,
+            f.block_param.as_deref(),
+            &mut f.body,
+        );
         fn_boxed.insert(f.name.clone(), boxed);
     }
     let top_boxed = if !prog.top_level.is_empty() {
-        analyzer.run_scope(None, &mut [], None, &mut prog.top_level)
+        analyzer.run_scope(None, false, &mut [], &mut [], None, &mut prog.top_level)
     } else {
         HashSet::new()
     };
@@ -4494,6 +5858,7 @@ struct SlotLayout {
     fn_sigs: HashMap<String, FnSig>,
     class_sigs: HashMap<(String, String), FnSig>,
     class_shapes: HashMap<String, ClassShapeLayout>,
+    class_ancestors: HashMap<String, Vec<String>>,
     method_dispatch: HashMap<String, Vec<(u32, FnSig)>>,
     entry_slot: SlotId,
     closures: Vec<ClosurePlan>,
@@ -4506,6 +5871,7 @@ struct SlotLayout {
 fn build_slot_layout(
     prog: &Program,
     analysis: ClosureAnalysis,
+    class_ancestors: HashMap<String, Vec<String>>,
 ) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
     let mut fn_sigs = HashMap::new();
@@ -4521,13 +5887,34 @@ fn build_slot_layout(
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
+                kw_params: m.kw_params.clone(),
                 is_coroutine: stmts_contain_receive(&m.body),
             };
             class_sigs.insert((c.name.clone(), m.name.clone()), sig.clone());
-            method_dispatch
-                .entry(m.name.clone())
-                .or_default()
-                .push((cls_sym, sig));
+            if !m.name.starts_with("__super_") && !is_class_method_name(&m.name) {
+                method_dispatch
+                    .entry(m.name.clone())
+                    .or_default()
+                    .push((cls_sym, sig));
+            }
+        }
+    }
+
+    for md in &prog.modules {
+        for m in &md.methods {
+            if !m.name.starts_with("self.") {
+                continue;
+            }
+            let sid = slot_names.len() as SlotId;
+            let full = format!("{}#{}", md.name, m.name);
+            slot_names.push(full);
+            let sig = FnSig {
+                slot: sid,
+                params: m.params.clone(),
+                kw_params: m.kw_params.clone(),
+                is_coroutine: stmts_contain_receive(&m.body),
+            };
+            class_sigs.insert((md.name.clone(), m.name.clone()), sig);
         }
     }
 
@@ -4545,6 +5932,7 @@ fn build_slot_layout(
             FnSig {
                 slot: sid,
                 params: f.params.clone(),
+                kw_params: f.kw_params.clone(),
                 is_coroutine: stmts_contain_receive(&f.body),
             },
         );
@@ -4578,6 +5966,7 @@ fn build_slot_layout(
         fn_sigs,
         class_sigs,
         class_shapes,
+        class_ancestors,
         method_dispatch,
         entry_slot,
         closures: analysis.closures,
@@ -4603,6 +5992,10 @@ struct FnLowerer<'a> {
     known_ints: HashSet<String>,
     var_classes: HashMap<String, String>,
     current_class: Option<String>,
+    in_class_method: bool,
+    current_fn_params: Vec<ParamSpec>,
+    current_fn_kw_params: Vec<KwParamSpec>,
+    current_super_target: Option<String>,
     loop_stack: Vec<LoopFrame>,
     rescue_stack: Vec<LabelId>,
     ensure_stack: Vec<Vec<Stmt>>,
@@ -4642,6 +6035,10 @@ impl<'a> FnLowerer<'a> {
             known_ints: HashSet::new(),
             var_classes: HashMap::new(),
             current_class,
+            in_class_method: false,
+            current_fn_params: Vec::new(),
+            current_fn_kw_params: Vec::new(),
+            current_super_target: None,
             loop_stack: Vec::new(),
             rescue_stack: Vec::new(),
             ensure_stack: Vec::new(),
@@ -4781,6 +6178,7 @@ impl<'a> FnLowerer<'a> {
         sig: &FnSig,
         fixed_self: Option<VReg>,
         user_args: &[VReg],
+        kw_args: &[(String, VReg)],
         block_v: Option<VReg>,
     ) -> Result<VReg, RubyFrontendError> {
         if sig.is_coroutine {
@@ -4790,19 +6188,89 @@ impl<'a> FnLowerer<'a> {
         }
         let min_a = sig.min_args();
         let max_a = sig.max_args();
-        if user_args.len() < min_a || user_args.len() > max_a {
-            return Err(RubyFrontendError::new(format!(
-                "wrong number of arguments for '{label}' (given {}, expected {}..={})",
-                user_args.len(),
-                min_a,
-                max_a
-            )));
-        }
-        let mut all_params = Vec::with_capacity(max_a);
-        all_params.extend_from_slice(user_args);
-        if all_params.len() < max_a {
-            let v_undef = self.b.const_i64(RED_UNDEF);
-            all_params.resize(max_a, v_undef);
+        let mut all_params = Vec::with_capacity(max_a + sig.kw_params.len());
+
+        if !sig.kw_params.is_empty() {
+            if user_args.len() < min_a || user_args.len() > max_a {
+                return Err(RubyFrontendError::new(format!(
+                    "wrong number of arguments for '{label}' (given {}, expected {}..={})",
+                    user_args.len(),
+                    min_a,
+                    max_a
+                )));
+            }
+            let mut kw_map: HashMap<&str, VReg> = HashMap::with_capacity(kw_args.len());
+            for (k, v) in kw_args {
+                if !sig.kw_params.iter().any(|kp| kp.name == *k) {
+                    return Err(RubyFrontendError::new(format!(
+                        "unknown keyword argument ':{k}' for '{label}'"
+                    )));
+                }
+                if kw_map.insert(k.as_str(), *v).is_some() {
+                    return Err(RubyFrontendError::new(format!(
+                        "duplicate keyword argument ':{k}' for '{label}'"
+                    )));
+                }
+            }
+            all_params.extend_from_slice(user_args);
+            let mut undef_reg: Option<VReg> = None;
+            let mut get_undef = |b: &mut IrBuilder| -> VReg {
+                *undef_reg.get_or_insert_with(|| b.const_i64(RED_UNDEF))
+            };
+            if all_params.len() < max_a {
+                let u = get_undef(&mut self.b);
+                all_params.resize(max_a, u);
+            }
+            for kp in &sig.kw_params {
+                if let Some(&kv) = kw_map.get(kp.name.as_str()) {
+                    all_params.push(kv);
+                } else if kp.default.is_some() {
+                    let u = get_undef(&mut self.b);
+                    all_params.push(u);
+                } else {
+                    return Err(RubyFrontendError::new(format!(
+                        "missing required keyword ':{}' for '{label}'",
+                        kp.name
+                    )));
+                }
+            }
+        } else if !kw_args.is_empty() {
+            if user_args.len() + 1 < min_a || user_args.len() + 1 > max_a {
+                return Err(RubyFrontendError::new(format!(
+                    "wrong number of arguments for '{label}' (given {} positional + options hash, expected {}..={})",
+                    user_args.len(),
+                    min_a,
+                    max_a
+                )));
+            }
+            all_params.extend_from_slice(user_args);
+            let opt_map = self
+                .b
+                .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
+            for (k, v) in kw_args {
+                let ks = self.b.const_i64(RedValue::from_symbol(intern_symbol(k)).0);
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, *v, self.zero);
+                let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, opt_map, ks);
+            }
+            all_params.push(opt_map);
+            if all_params.len() < max_a {
+                let v_undef = self.b.const_i64(RED_UNDEF);
+                all_params.resize(max_a, v_undef);
+            }
+        } else {
+            if user_args.len() < min_a || user_args.len() > max_a {
+                return Err(RubyFrontendError::new(format!(
+                    "wrong number of arguments for '{label}' (given {}, expected {}..={})",
+                    user_args.len(),
+                    min_a,
+                    max_a
+                )));
+            }
+            all_params.extend_from_slice(user_args);
+            if all_params.len() < max_a {
+                let v_undef = self.b.const_i64(RED_UNDEF);
+                all_params.resize(max_a, v_undef);
+            }
         }
 
         let (a0, a1, extra_start) = if let Some(sv) = fixed_self {
@@ -4918,7 +6386,13 @@ impl<'a> FnLowerer<'a> {
 
     fn infer_expr_class(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::SelfRef => self.current_class.clone(),
+            Expr::SelfRef => {
+                if self.in_class_method {
+                    None
+                } else {
+                    self.current_class.clone()
+                }
+            }
             Expr::Var(name) => self.var_classes.get(name).cloned(),
             Expr::NewObject { class_name, .. } => Some(class_name.clone()),
             _ => None,
@@ -4972,15 +6446,46 @@ impl<'a> FnLowerer<'a> {
 
         let before_vc = self.var_classes.clone();
         let mut branch_vcs = Vec::with_capacity(whens.len() + 1);
+        let range_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_RANGE).0);
 
         for (patterns, body) in whens {
             let l_match = self.b.new_label();
             let l_next_when = self.b.new_label();
             for pat in patterns {
                 let pv = self.lower_expr(pat)?;
-                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, subj_v, pv);
+                let matched = if matches!(pat, Expr::Range { .. }) {
+                    self.b.call_helper(ACTOR_HELPER_INCLUDE, pv, subj_v)
+                } else if matches!(
+                    pat,
+                    Expr::Int(_)
+                        | Expr::Float(_)
+                        | Expr::Bool(_)
+                        | Expr::Nil
+                        | Expr::Sym(_)
+                        | Expr::Const(_)
+                        | Expr::Str(_)
+                ) {
+                    self.b.call_helper(ACTOR_HELPER_VAL_EQ, subj_v, pv)
+                } else {
+                    let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, pv, self.zero);
+                    let cmp = self.b.new_vreg();
+                    let l_rng = self.b.new_label();
+                    let l_eq = self.b.new_label();
+                    let l_chk = self.b.new_label();
+                    self.b.branch_eq(tv, range_tag, l_rng, l_eq);
+                    self.b.bind_label(l_rng);
+                    let r_inc = self.b.call_helper(ACTOR_HELPER_INCLUDE, pv, subj_v);
+                    self.b.mov(cmp, r_inc);
+                    self.b.jump(l_chk);
+                    self.b.bind_label(l_eq);
+                    let e_eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, subj_v, pv);
+                    self.b.mov(cmp, e_eq);
+                    self.b.jump(l_chk);
+                    self.b.bind_label(l_chk);
+                    cmp
+                };
                 let l_miss = self.b.new_label();
-                self.b.branch_eq(eq, self.v_true, l_match, l_miss);
+                self.b.branch_eq(matched, self.v_true, l_match, l_miss);
                 self.b.bind_label(l_miss);
             }
             self.b.jump(l_next_when);
@@ -5095,6 +6600,35 @@ impl<'a> FnLowerer<'a> {
         Ok(res)
     }
 
+    fn read_ivar_on(&mut self, self_v: VReg, name: &str) -> VReg {
+        if let Some(slot_idx) = self.current_ivar_slot(name) {
+            let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+            self.b
+                .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v)
+        } else {
+            let fld = self
+                .b
+                .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+            self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld)
+        }
+    }
+
+    fn write_ivar_on(&mut self, self_v: VReg, name: &str, rv: VReg) {
+        if let Some(slot_idx) = self.current_ivar_slot(name) {
+            let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+            let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
+            let _ = self
+                .b
+                .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
+        } else {
+            let fld = self
+                .b
+                .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+            let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
+            let _ = self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
+        }
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<VReg, RubyFrontendError> {
         match stmt {
             Stmt::Assign { name, value } => {
@@ -5112,8 +6646,58 @@ impl<'a> FnLowerer<'a> {
                 let rhs_v = self.lower_expr(value)?;
                 let lhs_hint = Expr::Var(name.clone());
                 let res = self.lower_binop(*op, lhs_v, rhs_v, Some((&lhs_hint, value)))?;
+                self.var_classes.remove(name);
                 self.write_local_var(name, res);
                 Ok(res)
+            }
+            Stmt::OrAssign { name, value } | Stmt::AndAssign { name, value } => {
+                let is_or = matches!(stmt, Stmt::OrAssign { .. });
+                if !self.locals.contains_key(name) {
+                    if is_or {
+                        if let Some(cls) = self.infer_expr_class(value) {
+                            self.var_classes.insert(name.clone(), cls);
+                        } else {
+                            self.var_classes.remove(name);
+                        }
+                        let rv = self.lower_expr(value)?;
+                        self.write_local_var(name, rv);
+                        Ok(rv)
+                    } else {
+                        self.var_classes.remove(name);
+                        self.write_local_var(name, self.nil);
+                        Ok(self.nil)
+                    }
+                } else {
+                    let cur = self.read_local_var(name)?;
+                    let out = self.b.new_vreg();
+                    self.b.mov(out, cur);
+                    let l_keep = self.b.new_label();
+                    let l_assign = self.b.new_label();
+                    let l_done = self.b.new_label();
+                    if is_or {
+                        self.branch_on_ruby_truthy(cur, l_keep, l_assign);
+                    } else {
+                        self.branch_on_ruby_truthy(cur, l_assign, l_keep);
+                    }
+                    self.b.bind_label(l_keep);
+                    self.b.jump(l_done);
+
+                    let before_vc = self.var_classes.clone();
+                    self.b.bind_label(l_assign);
+                    if let Some(cls) = self.infer_expr_class(value) {
+                        self.var_classes.insert(name.clone(), cls);
+                    } else {
+                        self.var_classes.remove(name);
+                    }
+                    let rv = self.lower_expr(value)?;
+                    self.write_local_var(name, rv);
+                    self.b.mov(out, rv);
+                    self.b.jump(l_done);
+
+                    self.var_classes = Self::intersect_var_classes(&before_vc, &self.var_classes);
+                    self.b.bind_label(l_done);
+                    Ok(out)
+                }
             }
             Stmt::IvarAssign { name, value } => {
                 let Some(&self_v) = self.locals.get("self") else {
@@ -5122,18 +6706,7 @@ impl<'a> FnLowerer<'a> {
                     )));
                 };
                 let rv = self.lower_expr(value)?;
-                if let Some(slot_idx) = self.current_ivar_slot(name) {
-                    let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
-                    self.b
-                        .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
-                } else {
-                    let fld = self
-                        .b
-                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
-                    self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
-                }
+                self.write_ivar_on(self_v, name, rv);
                 Ok(rv)
             }
             Stmt::IvarCompoundAssign { name, op, value } => {
@@ -5142,29 +6715,41 @@ impl<'a> FnLowerer<'a> {
                         "instance variable {name} used outside class method"
                     )));
                 };
-                if let Some(slot_idx) = self.current_ivar_slot(name) {
-                    let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
-                    let cur = self
-                        .b
-                        .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v);
-                    let rhs = self.lower_expr(value)?;
-                    let res = self.lower_binop(*op, cur, rhs, None)?;
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, res, self.zero);
-                    let _ = self
-                        .b
-                        .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
-                    Ok(res)
+                let cur = self.read_ivar_on(self_v, name);
+                let rhs = self.lower_expr(value)?;
+                let res = self.lower_binop(*op, cur, rhs, None)?;
+                self.write_ivar_on(self_v, name, res);
+                Ok(res)
+            }
+            Stmt::IvarOrAssign { name, value } | Stmt::IvarAndAssign { name, value } => {
+                let is_or = matches!(stmt, Stmt::IvarOrAssign { .. });
+                let Some(&self_v) = self.locals.get("self") else {
+                    return Err(RubyFrontendError::new(format!(
+                        "instance variable {name} used outside class method"
+                    )));
+                };
+                let cur = self.read_ivar_on(self_v, name);
+                let out = self.b.new_vreg();
+                self.b.mov(out, cur);
+                let l_keep = self.b.new_label();
+                let l_assign = self.b.new_label();
+                let l_done = self.b.new_label();
+                if is_or {
+                    self.branch_on_ruby_truthy(cur, l_keep, l_assign);
                 } else {
-                    let fld = self
-                        .b
-                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
-                    let cur = self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld);
-                    let rhs = self.lower_expr(value)?;
-                    let res = self.lower_binop(*op, cur, rhs, None)?;
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, res, self.zero);
-                    let _ = self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
-                    Ok(res)
+                    self.branch_on_ruby_truthy(cur, l_assign, l_keep);
                 }
+                self.b.bind_label(l_keep);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_assign);
+                let rv = self.lower_expr(value)?;
+                self.write_ivar_on(self_v, name, rv);
+                self.b.mov(out, rv);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_done);
+                Ok(out)
             }
             Stmt::IndexAssign { target, key, value } => {
                 let tv = self.lower_expr(target)?;
@@ -5172,6 +6757,80 @@ impl<'a> FnLowerer<'a> {
                 let vv = self.lower_expr(value)?;
                 let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, vv, self.zero);
                 Ok(self.b.call_helper(ACTOR_HELPER_INDEX_SET, tv, kv))
+            }
+            Stmt::IndexOrAssign { target, key, value }
+            | Stmt::IndexAndAssign { target, key, value } => {
+                let is_or = matches!(stmt, Stmt::IndexOrAssign { .. });
+                let tv = self.lower_expr(target)?;
+                let kv = self.lower_expr(key)?;
+                let cur = self.b.call_helper(ACTOR_HELPER_INDEX_GET, tv, kv);
+                let out = self.b.new_vreg();
+                self.b.mov(out, cur);
+                let l_keep = self.b.new_label();
+                let l_assign = self.b.new_label();
+                let l_done = self.b.new_label();
+                if is_or {
+                    self.branch_on_ruby_truthy(cur, l_keep, l_assign);
+                } else {
+                    self.branch_on_ruby_truthy(cur, l_assign, l_keep);
+                }
+                self.b.bind_label(l_keep);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_assign);
+                let vv = self.lower_expr(value)?;
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, vv, self.zero);
+                let _ = self.b.call_helper(ACTOR_HELPER_INDEX_SET, tv, kv);
+                self.b.mov(out, vv);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_done);
+                Ok(out)
+            }
+            Stmt::AttrOrAssign {
+                receiver,
+                method,
+                value,
+            }
+            | Stmt::AttrAndAssign {
+                receiver,
+                method,
+                value,
+            } => {
+                let is_or = matches!(stmt, Stmt::AttrOrAssign { .. });
+                let recv_class = self.infer_expr_class(receiver);
+                let rv = self.lower_expr(receiver)?;
+                let cur = self.lower_method_call_on_vreg(
+                    recv_class.clone(),
+                    rv,
+                    method,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )?;
+                let out = self.b.new_vreg();
+                self.b.mov(out, cur);
+                let l_keep = self.b.new_label();
+                let l_assign = self.b.new_label();
+                let l_done = self.b.new_label();
+                if is_or {
+                    self.branch_on_ruby_truthy(cur, l_keep, l_assign);
+                } else {
+                    self.branch_on_ruby_truthy(cur, l_assign, l_keep);
+                }
+                self.b.bind_label(l_keep);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_assign);
+                let vv = self.lower_expr(value)?;
+                let set_name = format!("{method}=");
+                let _ = self.dispatch_user_method(recv_class, rv, &set_name, &[vv], &[], None)?;
+                self.b.mov(out, vv);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_done);
+                Ok(out)
             }
             Stmt::If {
                 cond,
@@ -5705,13 +7364,21 @@ impl<'a> FnLowerer<'a> {
                 ) {
                     self.lower_builtin_call(name, &[])
                 } else if self.current_class.as_ref().is_some_and(|c| {
-                    self.layout
-                        .class_sigs
-                        .contains_key(&(c.clone(), name.clone()))
+                    if self.in_class_method {
+                        name == "new"
+                            || self
+                                .layout
+                                .class_sigs
+                                .contains_key(&(c.clone(), format!("self.{name}")))
+                    } else {
+                        self.layout
+                            .class_sigs
+                            .contains_key(&(c.clone(), name.clone()))
+                    }
                 }) {
-                    self.lower_call(name, &[], None, None)
+                    self.lower_call(name, &[], &[], None, None)
                 } else if self.layout.fn_sigs.contains_key(name) {
-                    self.lower_call(name, &[], None, None)
+                    self.lower_call(name, &[], &[], None, None)
                 } else {
                     Err(RubyFrontendError::new(format!(
                         "undefined local variable or method '{name}'"
@@ -5853,12 +7520,27 @@ impl<'a> FnLowerer<'a> {
                 let kv = self.lower_expr(key)?;
                 Ok(self.b.call_helper(ACTOR_HELPER_INDEX_GET, tv, kv))
             }
+            Expr::Range {
+                start,
+                end,
+                exclusive,
+            } => {
+                let sv = self.lower_expr(start)?;
+                let ev = self.lower_expr(end)?;
+                let helper = if *exclusive {
+                    ACTOR_HELPER_RANGE_NEW_EXCL
+                } else {
+                    ACTOR_HELPER_RANGE_NEW
+                };
+                Ok(self.b.call_helper(helper, sv, ev))
+            }
             Expr::Call {
                 name,
                 args,
+                kw_args,
                 block,
                 block_arg,
-            } => self.lower_call(name, args, block.as_ref(), block_arg.as_deref()),
+            } => self.lower_call(name, args, kw_args, block.as_ref(), block_arg.as_deref()),
             Expr::Lambda { closure_id, .. } => self.lower_closure_alloc(*closure_id),
             Expr::Yield(args) => {
                 let blk = self
@@ -5892,54 +7574,92 @@ impl<'a> FnLowerer<'a> {
                     .b
                     .select(SelectCond::Eq, blk, self.nil, self.v_false, self.v_true))
             }
-            Expr::NewObject { class_name, args } => {
-                let mut arg_regs = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_regs.push(self.lower_expr(a)?);
-                }
-                let cls_v = self
-                    .b
-                    .const_i64(RedValue::from_symbol(intern_symbol(class_name)).0);
-                let obj = if let Some(shape) = self.layout.class_shapes.get(class_name) {
-                    if !shape.field_syms.is_empty() {
-                        let shape_v = self
-                            .b
-                            .const_i64(RedValue::from_int(shape.shape_id as i64).0);
-                        self.b
-                            .call_helper(ACTOR_HELPER_OBJ_NEW_SIZED, cls_v, shape_v)
-                    } else {
-                        self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
-                    }
-                } else {
-                    self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
-                };
-                if let Some(init_sig) = self
-                    .layout
-                    .class_sigs
-                    .get(&(class_name.clone(), "initialize".to_string()))
-                {
-                    let _ = self.call_sig_slot(
-                        &format!("{class_name}#initialize"),
-                        init_sig,
-                        Some(obj),
-                        &arg_regs,
-                        None,
-                    )?;
-                } else if !arg_regs.is_empty() {
-                    return Err(RubyFrontendError::new(format!(
-                        "{class_name}.new expects 0 arguments (no initialize method defined)"
-                    )));
-                }
-                Ok(obj)
-            }
+            Expr::NewObject {
+                class_name,
+                args,
+                kw_args,
+            } => self.lower_new_object(class_name, args, kw_args),
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
+                kw_args,
+                block,
+                block_arg,
+            } => self.lower_method_call(
+                receiver,
+                method,
+                args,
+                kw_args,
+                block.as_ref(),
+                block_arg.as_deref(),
+            ),
+            Expr::Super {
+                explicit_args,
+                kw_args,
                 block,
                 block_arg,
             } => {
-                self.lower_method_call(receiver, method, args, block.as_ref(), block_arg.as_deref())
+                let cls = self
+                    .current_class
+                    .clone()
+                    .ok_or_else(|| RubyFrontendError::new("'super' used outside class method"))?;
+                let target = self.current_super_target.clone().ok_or_else(|| {
+                    RubyFrontendError::new(format!(
+                        "no superclass method to call via 'super' in {cls}"
+                    ))
+                })?;
+                let sig = self
+                    .layout
+                    .class_sigs
+                    .get(&(cls.clone(), target))
+                    .cloned()
+                    .ok_or_else(|| {
+                        RubyFrontendError::new(format!("internal error: missing super target"))
+                    })?;
+                let self_v = *self
+                    .locals
+                    .get("self")
+                    .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                let (arg_regs, kw_regs) = if let Some(args) = explicit_args {
+                    let mut a_regs = Vec::with_capacity(args.len());
+                    for a in args {
+                        a_regs.push(self.lower_expr(a)?);
+                    }
+                    let mut k_regs = Vec::with_capacity(kw_args.len());
+                    for (k, v) in kw_args {
+                        k_regs.push((k.clone(), self.lower_expr(v)?));
+                    }
+                    (a_regs, k_regs)
+                } else {
+                    let params = self.current_fn_params.clone();
+                    let kw_params = self.current_fn_kw_params.clone();
+                    let mut a_regs = Vec::with_capacity(params.len());
+                    for p in &params {
+                        a_regs.push(self.read_local_var(&p.name)?);
+                    }
+                    let mut k_regs = Vec::with_capacity(kw_params.len());
+                    for kp in &kw_params {
+                        k_regs.push((kp.name.clone(), self.read_local_var(&kp.name)?));
+                    }
+                    (a_regs, k_regs)
+                };
+                let blk_v = if block.is_some() || block_arg.is_some() {
+                    self.eval_block_opt(block.as_ref(), block_arg.as_deref())?
+                } else {
+                    Some(
+                        self.b
+                            .call_helper(ACTOR_HELPER_BLOCK_CURRENT, self.zero, self.zero),
+                    )
+                };
+                self.call_sig_slot(
+                    &format!("{cls}#super"),
+                    &sig,
+                    Some(self_v),
+                    &arg_regs,
+                    &kw_regs,
+                    blk_v,
+                )
             }
             Expr::If {
                 cond,
@@ -6413,11 +8133,13 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         name: &str,
         args: &[Expr],
+        kw_args: &[(String, Expr)],
         block: Option<&Block>,
         block_arg: Option<&Expr>,
     ) -> Result<VReg, RubyFrontendError> {
         if block.is_none()
             && block_arg.is_none()
+            && kw_args.is_empty()
             && matches!(
                 name,
                 "spawn"
@@ -6458,10 +8180,42 @@ impl<'a> FnLowerer<'a> {
         }
 
         if let Some(cls) = self.current_class.clone() {
-            if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), name.to_string())) {
+            if self.in_class_method {
+                if name == "new" && block.is_none() && block_arg.is_none() {
+                    return self.lower_new_object(&cls, args, kw_args);
+                }
+                let key = format!("self.{name}");
+                if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), key)) {
+                    let mut arg_regs = Vec::with_capacity(args.len());
+                    for a in args {
+                        arg_regs.push(self.lower_expr(a)?);
+                    }
+                    let mut kw_regs = Vec::with_capacity(kw_args.len());
+                    for (k, v) in kw_args {
+                        kw_regs.push((k.clone(), self.lower_expr(v)?));
+                    }
+                    let blk_v = self.eval_block_opt(block, block_arg)?;
+                    let self_v = *self
+                        .locals
+                        .get("self")
+                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                    return self.call_sig_slot(
+                        &format!("{cls}.self.{name}"),
+                        sig,
+                        Some(self_v),
+                        &arg_regs,
+                        &kw_regs,
+                        blk_v,
+                    );
+                }
+            } else if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), name.to_string())) {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_regs.push(self.lower_expr(a)?);
+                }
+                let mut kw_regs = Vec::with_capacity(kw_args.len());
+                for (k, v) in kw_args {
+                    kw_regs.push((k.clone(), self.lower_expr(v)?));
                 }
                 let blk_v = self.eval_block_opt(block, block_arg)?;
                 let self_v = *self
@@ -6473,6 +8227,7 @@ impl<'a> FnLowerer<'a> {
                     sig,
                     Some(self_v),
                     &arg_regs,
+                    &kw_regs,
                     blk_v,
                 );
             }
@@ -6483,13 +8238,57 @@ impl<'a> FnLowerer<'a> {
             for a in args {
                 arg_regs.push(self.lower_expr(a)?);
             }
+            let mut kw_regs = Vec::with_capacity(kw_args.len());
+            for (k, v) in kw_args {
+                kw_regs.push((k.clone(), self.lower_expr(v)?));
+            }
             let blk_v = self.eval_block_opt(block, block_arg)?;
-            return self.call_sig_slot(name, sig, None, &arg_regs, blk_v);
+            return self.call_sig_slot(name, sig, None, &arg_regs, &kw_regs, blk_v);
         }
 
         Err(RubyFrontendError::new(format!(
             "undefined method or function '{name}'"
         )))
+    }
+
+    fn emit_range_probe(&mut self, rv: VReg) -> (VReg, VReg) {
+        let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, rv, self.zero);
+        let range_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_RANGE).0);
+        let range_start = self.b.new_vreg();
+        self.b.mov(range_start, self.zero);
+        let is_range = self.b.new_vreg();
+        self.b.mov(is_range, self.v_false);
+        let l_rinit = self.b.new_label();
+        let l_rdone = self.b.new_label();
+        self.b.branch_eq(tv, range_tag, l_rinit, l_rdone);
+        self.b.bind_label(l_rinit);
+        let rs = self
+            .b
+            .call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, self.one_raw);
+        self.b.mov(range_start, rs);
+        self.b.mov(is_range, self.v_true);
+        self.b.jump(l_rdone);
+        self.b.bind_label(l_rdone);
+        (is_range, range_start)
+    }
+
+    fn emit_seq_elem(&mut self, rv: VReg, i_reg: VReg, is_range: VReg, range_start: VReg) -> VReg {
+        let elem = self.b.new_vreg();
+        let l_rng = self.b.new_label();
+        let l_idx = self.b.new_label();
+        let l_done = self.b.new_label();
+        self.b.branch_eq(is_range, self.v_true, l_rng, l_idx);
+        self.b.bind_label(l_rng);
+        let s_sum = self.b.add(range_start, i_reg);
+        let tagged_e = self.b.sub(s_sum, self.one_raw);
+        self.b.mov(elem, tagged_e);
+        self.b.jump(l_done);
+        self.b.bind_label(l_idx);
+        let idx_e = self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, i_reg);
+        self.b.mov(elem, idx_e);
+        self.b.jump(l_done);
+        self.b.bind_label(l_done);
+        elem
     }
 
     fn lower_iterator_block(
@@ -6499,6 +8298,11 @@ impl<'a> FnLowerer<'a> {
         block: &Block,
     ) -> Result<VReg, RubyFrontendError> {
         let is_times = method == "times";
+        let (is_range, range_start) = if is_times {
+            (self.v_false, self.zero)
+        } else {
+            self.emit_range_probe(rv)
+        };
         let bound_v = if is_times {
             rv
         } else {
@@ -6543,7 +8347,7 @@ impl<'a> FnLowerer<'a> {
         let elem = if is_times {
             i_reg
         } else {
-            self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, i_reg)
+            self.emit_seq_elem(rv, i_reg, is_range, range_start)
         };
         if let Some(pv) = param_v {
             self.b.mov(pv, elem);
@@ -6626,6 +8430,7 @@ impl<'a> FnLowerer<'a> {
             self.b.jump(lm_head);
 
             self.b.bind_label(l_arr);
+            let (is_range, range_start) = self.emit_range_probe(rv);
             let alen = self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero);
             let ai = self.b.new_vreg();
             self.b.mov(ai, self.one_raw);
@@ -6634,7 +8439,7 @@ impl<'a> FnLowerer<'a> {
             self.b.bind_label(la_head);
             self.b.branch_lt(ai, alen, la_body, l_end);
             self.b.bind_label(la_body);
-            let elem = self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, ai);
+            let elem = self.emit_seq_elem(rv, ai, is_range, range_start);
             let _ = self.call_closure_vreg(blk_v, &[elem]);
             let next_ai = self.b.add(ai, self.two_raw);
             self.b.mov(ai, next_ai);
@@ -6645,6 +8450,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         if matches!(method, "reduce" | "inject") {
+            let (is_range, range_start) = self.emit_range_probe(rv);
             let bound_v = self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero);
             let out = self.b.new_vreg();
             let i_reg = self.b.new_vreg();
@@ -6663,7 +8469,7 @@ impl<'a> FnLowerer<'a> {
                 self.b.mov(out, self.nil);
                 self.b.jump(l_exit);
                 self.b.bind_label(l_nonempty);
-                let first = self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, self.one_raw);
+                let first = self.emit_seq_elem(rv, self.one_raw, is_range, range_start);
                 self.b.mov(out, first);
                 let tagged_1 = self.b.const_i64(RedValue::from_int(1).0);
                 self.b.mov(i_reg, tagged_1);
@@ -6671,7 +8477,7 @@ impl<'a> FnLowerer<'a> {
             self.b.bind_label(l_head);
             self.b.branch_lt(i_reg, bound_v, l_body, l_exit);
             self.b.bind_label(l_body);
-            let elem = self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, i_reg);
+            let elem = self.emit_seq_elem(rv, i_reg, is_range, range_start);
             let acc_next = self.call_closure_vreg(blk_v, &[out, elem]);
             self.b.mov(out, acc_next);
             let next_i = self.b.add(i_reg, self.two_raw);
@@ -6682,6 +8488,11 @@ impl<'a> FnLowerer<'a> {
         }
 
         let is_times = method == "times";
+        let (is_range, range_start) = if is_times {
+            (self.v_false, self.zero)
+        } else {
+            self.emit_range_probe(rv)
+        };
         let bound_v = if is_times {
             rv
         } else {
@@ -6715,7 +8526,7 @@ impl<'a> FnLowerer<'a> {
         let elem = if is_times {
             i_reg
         } else {
-            self.b.call_helper(ACTOR_HELPER_INDEX_GET, rv, i_reg)
+            self.emit_seq_elem(rv, i_reg, is_range, range_start)
         };
         let val = if method == "each_with_index" {
             self.call_closure_vreg(blk_v, &[elem, i_reg])
@@ -6777,38 +8588,194 @@ impl<'a> FnLowerer<'a> {
         Ok(out)
     }
 
+    fn lower_new_object(
+        &mut self,
+        class_name: &str,
+        args: &[Expr],
+        kw_args: &[(String, Expr)],
+    ) -> Result<VReg, RubyFrontendError> {
+        let mut arg_regs = Vec::with_capacity(args.len());
+        for a in args {
+            arg_regs.push(self.lower_expr(a)?);
+        }
+        let mut kw_regs = Vec::with_capacity(kw_args.len());
+        for (k, v) in kw_args {
+            kw_regs.push((k.clone(), self.lower_expr(v)?));
+        }
+        let cls_v = self
+            .b
+            .const_i64(RedValue::from_symbol(intern_symbol(class_name)).0);
+        let obj = if let Some(shape) = self.layout.class_shapes.get(class_name) {
+            if !shape.field_syms.is_empty() {
+                let shape_v = self
+                    .b
+                    .const_i64(RedValue::from_int(shape.shape_id as i64).0);
+                self.b
+                    .call_helper(ACTOR_HELPER_OBJ_NEW_SIZED, cls_v, shape_v)
+            } else {
+                self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
+            }
+        } else {
+            self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
+        };
+        if let Some(init_sig) = self
+            .layout
+            .class_sigs
+            .get(&(class_name.to_string(), "initialize".to_string()))
+        {
+            let _ = self.call_sig_slot(
+                &format!("{class_name}#initialize"),
+                init_sig,
+                Some(obj),
+                &arg_regs,
+                &kw_regs,
+                None,
+            )?;
+        } else if !arg_regs.is_empty() || !kw_regs.is_empty() {
+            return Err(RubyFrontendError::new(format!(
+                "{class_name}.new expects 0 arguments (no initialize method defined)"
+            )));
+        }
+        Ok(obj)
+    }
+
     fn lower_method_call(
         &mut self,
         receiver: &Expr,
         method: &str,
         args: &[Expr],
+        kw_args: &[(String, Expr)],
         block: Option<&Block>,
         block_arg: Option<&Expr>,
     ) -> Result<VReg, RubyFrontendError> {
-        if block.is_none() && block_arg.is_none() {
-            if let Expr::Const(cls) = receiver {
-                if cls == "JSON" && args.len() == 1 {
-                    let nif_name = match method {
-                        "parse" => Some("json_parse"),
-                        "generate" => Some("json_generate"),
-                        _ => None,
-                    };
-                    if let Some(nn) = nif_name {
-                        let av = self.lower_expr(&args[0])?;
-                        let nsym = self.emit_sym_str(nn);
-                        let arr = self
-                            .b
-                            .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
-                        let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, av);
-                        return Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nsym, arr));
+        if let Expr::Const(cls) = receiver {
+            if block.is_none()
+                && block_arg.is_none()
+                && kw_args.is_empty()
+                && cls == "JSON"
+                && args.len() == 1
+            {
+                let nif_name = match method {
+                    "parse" => Some("json_parse"),
+                    "generate" => Some("json_generate"),
+                    _ => None,
+                };
+                if let Some(nn) = nif_name {
+                    let av = self.lower_expr(&args[0])?;
+                    let nsym = self.emit_sym_str(nn);
+                    let arr = self
+                        .b
+                        .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, av);
+                    return Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nsym, arr));
+                }
+            }
+            if let Some(sig) = self
+                .layout
+                .class_sigs
+                .get(&(cls.clone(), format!("self.{method}")))
+                .cloned()
+            {
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_regs.push(self.lower_expr(a)?);
+                }
+                let mut kw_regs = Vec::with_capacity(kw_args.len());
+                for (k, v) in kw_args {
+                    kw_regs.push((k.clone(), self.lower_expr(v)?));
+                }
+                let blk_v = self.eval_block_opt(block, block_arg)?;
+                let cls_sym_v = self
+                    .b
+                    .const_i64(RedValue::from_symbol(intern_symbol(cls)).0);
+                return self.call_sig_slot(
+                    &format!("{cls}.self.{method}"),
+                    &sig,
+                    Some(cls_sym_v),
+                    &arg_regs,
+                    &kw_regs,
+                    blk_v,
+                );
+            }
+            if method == "respond_to?"
+                && args.len() == 1
+                && block.is_none()
+                && block_arg.is_none()
+                && kw_args.is_empty()
+            {
+                if let Expr::Sym(m) | Expr::Str(m) = &args[0] {
+                    let is_universal = matches!(
+                        m.as_str(),
+                        "nil?"
+                            | "to_s"
+                            | "class"
+                            | "is_a?"
+                            | "kind_of?"
+                            | "instance_of?"
+                            | "respond_to?"
+                    );
+                    let has = is_universal
+                        || self
+                            .layout
+                            .class_sigs
+                            .contains_key(&(cls.clone(), format!("self.{m}")))
+                        || (m == "new" && self.layout.class_ancestors.contains_key(cls));
+                    return Ok(if has { self.v_true } else { self.v_false });
+                }
+            }
+        }
+
+        if self.in_class_method && matches!(receiver, Expr::SelfRef) {
+            if let Some(cls) = self.current_class.clone() {
+                if method == "new" && block.is_none() && block_arg.is_none() {
+                    return self.lower_new_object(&cls, args, kw_args);
+                }
+                if let Some(sig) = self
+                    .layout
+                    .class_sigs
+                    .get(&(cls.clone(), format!("self.{method}")))
+                    .cloned()
+                {
+                    let mut arg_regs = Vec::with_capacity(args.len());
+                    for a in args {
+                        arg_regs.push(self.lower_expr(a)?);
                     }
+                    let mut kw_regs = Vec::with_capacity(kw_args.len());
+                    for (k, v) in kw_args {
+                        kw_regs.push((k.clone(), self.lower_expr(v)?));
+                    }
+                    let blk_v = self.eval_block_opt(block, block_arg)?;
+                    let self_v = *self
+                        .locals
+                        .get("self")
+                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                    return self.call_sig_slot(
+                        &format!("{cls}.self.{method}"),
+                        &sig,
+                        Some(self_v),
+                        &arg_regs,
+                        &kw_regs,
+                        blk_v,
+                    );
                 }
             }
         }
 
         let recv_class = self.infer_expr_class(receiver);
         let rv = self.lower_expr(receiver)?;
+        self.lower_method_call_on_vreg(recv_class, rv, method, args, kw_args, block, block_arg)
+    }
 
+    fn lower_method_call_on_vreg(
+        &mut self,
+        recv_class: Option<String>,
+        rv: VReg,
+        method: &str,
+        args: &[Expr],
+        kw_args: &[(String, Expr)],
+        block: Option<&Block>,
+        block_arg: Option<&Expr>,
+    ) -> Result<VReg, RubyFrontendError> {
         let is_enum = matches!(
             method,
             "each"
@@ -6824,12 +8791,16 @@ impl<'a> FnLowerer<'a> {
                 | "inject"
                 | "times"
         );
-        let recv_overrides_enum = recv_class.as_ref().is_some_and(|cls| {
+        let recv_overrides_method = recv_class.as_ref().is_some_and(|cls| {
             self.layout
                 .class_sigs
                 .contains_key(&(cls.clone(), method.to_string()))
         });
-        if is_enum && !recv_overrides_enum && (block.is_some() || block_arg.is_some()) {
+        if is_enum
+            && kw_args.is_empty()
+            && !recv_overrides_method
+            && (block.is_some() || block_arg.is_some())
+        {
             let valid_arity = if matches!(method, "reduce" | "inject") {
                 args.len() <= 1
             } else {
@@ -6841,8 +8812,46 @@ impl<'a> FnLowerer<'a> {
                     args.len()
                 )));
             }
+            let poly_override =
+                recv_class.is_none() && self.layout.method_dispatch.contains_key(method);
+            if poly_override {
+                let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, rv, self.zero);
+                let obj_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_OBJECT).0);
+                let l_obj = self.b.new_label();
+                let l_builtin = self.b.new_label();
+                let l_done = self.b.new_label();
+                let out = self.b.new_vreg();
+                self.b.branch_eq(tv, obj_tag, l_obj, l_builtin);
+
+                self.b.bind_label(l_obj);
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_regs.push(self.lower_expr(a)?);
+                }
+                let blk_v = self.eval_block_opt(block, block_arg)?;
+                let obj_r = self.dispatch_user_method(None, rv, method, &arg_regs, &[], blk_v)?;
+                self.b.mov(out, obj_r);
+                self.b.jump(l_done);
+
+                self.b.bind_label(l_builtin);
+                let br = if let Some(blk) = block {
+                    if should_inline_iter_block(method, args, kw_args, blk, block_arg) {
+                        self.lower_iterator_block(rv, method, blk)?
+                    } else {
+                        let bv = self.eval_block_opt(block, block_arg)?.unwrap();
+                        self.lower_closure_enumerable(rv, method, args, bv)?
+                    }
+                } else {
+                    let bv = self.eval_block_opt(block, block_arg)?.unwrap();
+                    self.lower_closure_enumerable(rv, method, args, bv)?
+                };
+                self.b.mov(out, br);
+                self.b.jump(l_done);
+                self.b.bind_label(l_done);
+                return Ok(out);
+            }
             if let Some(blk) = block {
-                if should_inline_iter_block(method, args, blk, block_arg) {
+                if should_inline_iter_block(method, args, kw_args, blk, block_arg) {
                     return self.lower_iterator_block(rv, method, blk);
                 }
             }
@@ -6853,11 +8862,8 @@ impl<'a> FnLowerer<'a> {
         if method == "call"
             && block.is_none()
             && block_arg.is_none()
-            && !recv_class.as_ref().is_some_and(|cls| {
-                self.layout
-                    .class_sigs
-                    .contains_key(&(cls.clone(), "call".to_string()))
-            })
+            && kw_args.is_empty()
+            && !recv_overrides_method
         {
             let mut arg_regs = Vec::with_capacity(args.len());
             for a in args {
@@ -6866,91 +8872,50 @@ impl<'a> FnLowerer<'a> {
             return Ok(self.call_closure_vreg(rv, &arg_regs));
         }
 
-        if block.is_none() && block_arg.is_none() {
-            match method {
-                "nil?" if args.is_empty() => {
-                    return Ok(self.b.select(
-                        SelectCond::Eq,
-                        rv,
-                        self.nil,
-                        self.v_true,
-                        self.v_false,
-                    ));
+        if block.is_none() && block_arg.is_none() && kw_args.is_empty() && !recv_overrides_method {
+            let is_builtin_candidate = match method {
+                "nil?" | "to_s" | "freeze" | "length" | "size" | "strip" | "to_i" | "to_f"
+                | "keys" | "values" | "empty?" | "to_a" | "first" | "begin" | "last" | "end"
+                | "exclude_end?" | "min" | "max" | "class" => args.is_empty(),
+                "push" | "include?" | "cover?" | "start_with?" | "end_with?" | "delete"
+                | "has_key?" | "key?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" => {
+                    args.len() == 1
                 }
-                "to_s" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_TO_STR, rv, self.zero));
+                "split" | "join" => args.len() <= 1,
+                "gsub" => args.len() == 2,
+                _ => false,
+            };
+
+            if is_builtin_candidate {
+                let poly_override =
+                    recv_class.is_none() && self.layout.method_dispatch.contains_key(method);
+                if poly_override {
+                    let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, rv, self.zero);
+                    let obj_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_OBJECT).0);
+                    let l_obj = self.b.new_label();
+                    let l_builtin = self.b.new_label();
+                    let l_done = self.b.new_label();
+                    let out = self.b.new_vreg();
+                    self.b.branch_eq(tv, obj_tag, l_obj, l_builtin);
+
+                    self.b.bind_label(l_obj);
+                    let mut arg_regs = Vec::with_capacity(args.len());
+                    for a in args {
+                        arg_regs.push(self.lower_expr(a)?);
+                    }
+                    let obj_r =
+                        self.dispatch_user_method(None, rv, method, &arg_regs, &[], None)?;
+                    self.b.mov(out, obj_r);
+                    self.b.jump(l_done);
+
+                    self.b.bind_label(l_builtin);
+                    let br = self.lower_builtin_method(recv_class.as_deref(), rv, method, args)?;
+                    self.b.mov(out, br);
+                    self.b.jump(l_done);
+                    self.b.bind_label(l_done);
+                    return Ok(out);
                 }
-                "freeze" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_FREEZE, rv, self.zero));
-                }
-                "length" | "size" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero));
-                }
-                "push" if args.len() == 1 => {
-                    let av = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_PUSH, rv, av));
-                }
-                "include?" if args.len() == 1 => {
-                    let needle = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_CONTAINS, rv, needle));
-                }
-                "split" if args.len() <= 1 => {
-                    let sep = if let Some(a) = args.first() {
-                        self.lower_expr(a)?
-                    } else {
-                        self.emit_sym_str(" ")
-                    };
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_SPLIT, rv, sep));
-                }
-                "strip" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_STRIP, rv, self.zero));
-                }
-                "join" if args.len() <= 1 => {
-                    let sep = if let Some(a) = args.first() {
-                        self.lower_expr(a)?
-                    } else {
-                        self.emit_sym_str("")
-                    };
-                    return Ok(self.b.call_helper(ACTOR_HELPER_ARR_JOIN, rv, sep));
-                }
-                "start_with?" if args.len() == 1 => {
-                    let prefix = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_STARTS_WITH, rv, prefix));
-                }
-                "end_with?" if args.len() == 1 => {
-                    let suffix = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_ENDS_WITH, rv, suffix));
-                }
-                "gsub" if args.len() == 2 => {
-                    let from = self.lower_expr(&args[0])?;
-                    let to = self.lower_expr(&args[1])?;
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, to, self.zero);
-                    return Ok(self.b.call_helper(ACTOR_HELPER_STR_REPLACE, rv, from));
-                }
-                "to_i" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_TO_I, rv, self.zero));
-                }
-                "to_f" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_TO_F, rv, self.zero));
-                }
-                "keys" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_MAP_KEYS, rv, self.zero));
-                }
-                "values" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_MAP_VALUES, rv, self.zero));
-                }
-                "delete" if args.len() == 1 => {
-                    let key = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_MAP_DELETE, rv, key));
-                }
-                "has_key?" | "key?" if args.len() == 1 => {
-                    let key = self.lower_expr(&args[0])?;
-                    return Ok(self.b.call_helper(ACTOR_HELPER_HAS_KEY, rv, key));
-                }
-                "empty?" if args.is_empty() => {
-                    return Ok(self.b.call_helper(ACTOR_HELPER_EMPTY, rv, self.zero));
-                }
-                _ => {}
+                return self.lower_builtin_method(recv_class.as_deref(), rv, method, args);
             }
         }
 
@@ -6958,8 +8923,384 @@ impl<'a> FnLowerer<'a> {
         for a in args {
             arg_regs.push(self.lower_expr(a)?);
         }
+        let mut kw_regs = Vec::with_capacity(kw_args.len());
+        for (k, v) in kw_args {
+            kw_regs.push((k.clone(), self.lower_expr(v)?));
+        }
         let blk_v = self.eval_block_opt(block, block_arg)?;
+        self.dispatch_user_method(recv_class, rv, method, &arg_regs, &kw_regs, blk_v)
+    }
 
+    fn lower_builtin_method(
+        &mut self,
+        recv_class: Option<&str>,
+        rv: VReg,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<VReg, RubyFrontendError> {
+        match method {
+            "nil?" if args.is_empty() => {
+                Ok(self
+                    .b
+                    .select(SelectCond::Eq, rv, self.nil, self.v_true, self.v_false))
+            }
+            "to_s" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_STR, rv, self.zero)),
+            "freeze" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_FREEZE, rv, self.zero))
+            }
+            "length" | "size" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero))
+            }
+            "push" if args.len() == 1 => {
+                let av = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_PUSH, rv, av))
+            }
+            "include?" | "cover?" if args.len() == 1 => {
+                let item = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_INCLUDE, rv, item))
+            }
+            "to_a" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_RANGE_TO_A, rv, self.zero))
+            }
+            "first" | "begin" if args.is_empty() => {
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, self.one_raw))
+            }
+            "last" | "end" if args.is_empty() => {
+                let k = self.b.const_i64(RedValue::from_int(1).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, k))
+            }
+            "exclude_end?" if args.is_empty() => {
+                let k = self.b.const_i64(RedValue::from_int(2).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, k))
+            }
+            "min" if args.is_empty() => {
+                let k = self.b.const_i64(RedValue::from_int(3).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, k))
+            }
+            "max" if args.is_empty() => {
+                let k = self.b.const_i64(RedValue::from_int(4).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_RANGE_BOUNDS, rv, k))
+            }
+            "class" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero))
+            }
+            "is_a?" | "kind_of?" if args.len() == 1 => {
+                if matches!(&args[0], Expr::Const(c) if c == "Object") {
+                    return Ok(self.v_true);
+                }
+                let target = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_IS_A, rv, target))
+            }
+            "instance_of?" if args.len() == 1 => {
+                let target = self.lower_expr(&args[0])?;
+                let cls_sym = self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero);
+                Ok(self
+                    .b
+                    .select(SelectCond::Eq, cls_sym, target, self.v_true, self.v_false))
+            }
+            "respond_to?" if args.len() == 1 => self.lower_respond_to(rv, recv_class, &args[0]),
+            "split" if args.len() <= 1 => {
+                let sep = if let Some(a) = args.first() {
+                    self.lower_expr(a)?
+                } else {
+                    self.emit_sym_str(" ")
+                };
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_SPLIT, rv, sep))
+            }
+            "strip" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_STRIP, rv, self.zero))
+            }
+            "join" if args.len() <= 1 => {
+                let sep = if let Some(a) = args.first() {
+                    self.lower_expr(a)?
+                } else {
+                    self.emit_sym_str("")
+                };
+                Ok(self.b.call_helper(ACTOR_HELPER_ARR_JOIN, rv, sep))
+            }
+            "start_with?" if args.len() == 1 => {
+                let prefix = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_STARTS_WITH, rv, prefix))
+            }
+            "end_with?" if args.len() == 1 => {
+                let suffix = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_ENDS_WITH, rv, suffix))
+            }
+            "gsub" if args.len() == 2 => {
+                let from = self.lower_expr(&args[0])?;
+                let to = self.lower_expr(&args[1])?;
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, to, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_STR_REPLACE, rv, from))
+            }
+            "to_i" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_I, rv, self.zero)),
+            "to_f" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_F, rv, self.zero)),
+            "keys" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_KEYS, rv, self.zero))
+            }
+            "values" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_VALUES, rv, self.zero))
+            }
+            "delete" if args.len() == 1 => {
+                let key = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_MAP_DELETE, rv, key))
+            }
+            "has_key?" | "key?" if args.len() == 1 => {
+                let key = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_HAS_KEY, rv, key))
+            }
+            "empty?" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_EMPTY, rv, self.zero))
+            }
+            _ => unreachable!("is_builtin_candidate mismatch for .{method}"),
+        }
+    }
+
+    fn builtin_classes_supporting(method: &str) -> &'static [&'static str] {
+        match method {
+            "nil?" | "to_s" | "class" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" => &[
+                "Object",
+                "Numeric",
+                "Integer",
+                "Float",
+                "String",
+                "Array",
+                "Hash",
+                "Symbol",
+                "NilClass",
+                "TrueClass",
+                "FalseClass",
+                "Proc",
+                "Range",
+                "Actor",
+            ],
+            "freeze" => &["String"],
+            "length" | "size" | "empty?" => &["String", "Array", "Hash", "Range"],
+            "push" => &["String", "Array"],
+            "include?" => &["String", "Array", "Hash", "Range"],
+            "cover?" | "begin" | "end" | "exclude_end?" | "min" | "max" => &["Range"],
+            "to_a" | "first" | "last" => &["Array", "Range"],
+            "split" | "strip" | "start_with?" | "end_with?" | "gsub" => &["String"],
+            "join" => &["Array"],
+            "to_i" | "to_f" => &["Integer", "Float", "String"],
+            "times" => &["Integer"],
+            "keys" | "values" | "delete" | "has_key?" | "key?" => &["Hash"],
+            "call" => &["Proc"],
+            "each" => &["Array", "Hash", "Range"],
+            "map" | "select" | "reject" | "find" | "detect" | "any?" | "all?"
+            | "each_with_index" | "reduce" | "inject" => &["Array", "Range"],
+            _ => &[],
+        }
+    }
+
+    fn lower_respond_to(
+        &mut self,
+        rv: VReg,
+        recv_class: Option<&str>,
+        arg: &Expr,
+    ) -> Result<VReg, RubyFrontendError> {
+        let is_universal = |m: &str| {
+            matches!(
+                m,
+                "nil?" | "to_s" | "class" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?"
+            )
+        };
+        if let Expr::Sym(mname) | Expr::Str(mname) = arg {
+            if is_universal(mname) {
+                return Ok(self.v_true);
+            }
+            if let Some(cls) = recv_class {
+                let has = self
+                    .layout
+                    .class_sigs
+                    .contains_key(&(cls.to_string(), mname.clone()));
+                return Ok(if has { self.v_true } else { self.v_false });
+            }
+            let mut matching_syms: Vec<u32> = Self::builtin_classes_supporting(mname)
+                .iter()
+                .map(|c| intern_symbol(c))
+                .collect();
+            if let Some(cands) = self.layout.method_dispatch.get(mname) {
+                for (cid, _) in cands {
+                    if !matching_syms.contains(cid) {
+                        matching_syms.push(*cid);
+                    }
+                }
+            }
+            if matching_syms.is_empty() {
+                return Ok(self.v_false);
+            }
+            let cls_sym = self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero);
+            let out = self.b.new_vreg();
+            self.b.mov(out, self.v_false);
+            let l_yes = self.b.new_label();
+            let l_done = self.b.new_label();
+            for csym in matching_syms {
+                let l_next = self.b.new_label();
+                let cv = self.b.const_i64(RedValue::from_symbol(csym).0);
+                self.b.branch_eq(cls_sym, cv, l_yes, l_next);
+                self.b.bind_label(l_next);
+            }
+            self.b.jump(l_done);
+            self.b.bind_label(l_yes);
+            self.b.mov(out, self.v_true);
+            self.b.bind_label(l_done);
+            return Ok(out);
+        }
+
+        let mv = self.lower_expr(arg)?;
+        let out = self.b.new_vreg();
+        self.b.mov(out, self.v_false);
+        let l_yes = self.b.new_label();
+        let l_done = self.b.new_label();
+
+        if let Some(cls) = recv_class {
+            let mut methods: Vec<&str> = vec![
+                "nil?",
+                "to_s",
+                "class",
+                "is_a?",
+                "kind_of?",
+                "instance_of?",
+                "respond_to?",
+            ];
+            for (c, m) in self.layout.class_sigs.keys() {
+                if c == cls && !m.starts_with("__super_") && !methods.contains(&m.as_str()) {
+                    methods.push(m.as_str());
+                }
+            }
+            for m in methods {
+                let l_try_str = self.b.new_label();
+                let l_next = self.b.new_label();
+                let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(m)).0);
+                self.b.branch_eq(mv, ms, l_yes, l_try_str);
+                self.b.bind_label(l_try_str);
+                let s = self.emit_sym_str(m);
+                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
+                self.b.branch_eq(eq, self.v_true, l_yes, l_next);
+                self.b.bind_label(l_next);
+            }
+            self.b.jump(l_done);
+            self.b.bind_label(l_yes);
+            self.b.mov(out, self.v_true);
+            self.b.bind_label(l_done);
+            return Ok(out);
+        }
+
+        let cls_sym = self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero);
+        for u in [
+            "nil?",
+            "to_s",
+            "class",
+            "is_a?",
+            "kind_of?",
+            "instance_of?",
+            "respond_to?",
+        ] {
+            let l_try_str = self.b.new_label();
+            let l_next = self.b.new_label();
+            let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(u)).0);
+            self.b.branch_eq(mv, ms, l_yes, l_try_str);
+            self.b.bind_label(l_try_str);
+            let s = self.emit_sym_str(u);
+            let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
+            self.b.branch_eq(eq, self.v_true, l_yes, l_next);
+            self.b.bind_label(l_next);
+        }
+        let mut by_method: HashMap<&str, Vec<u32>> = HashMap::new();
+        for bmethod in [
+            "freeze",
+            "length",
+            "size",
+            "empty?",
+            "push",
+            "include?",
+            "cover?",
+            "begin",
+            "end",
+            "exclude_end?",
+            "min",
+            "max",
+            "to_a",
+            "first",
+            "last",
+            "split",
+            "strip",
+            "start_with?",
+            "end_with?",
+            "gsub",
+            "join",
+            "to_i",
+            "to_f",
+            "times",
+            "keys",
+            "values",
+            "delete",
+            "has_key?",
+            "key?",
+            "call",
+            "each",
+            "map",
+            "select",
+            "reject",
+            "find",
+            "detect",
+            "any?",
+            "all?",
+            "each_with_index",
+            "reduce",
+            "inject",
+        ] {
+            let v: Vec<u32> = Self::builtin_classes_supporting(bmethod)
+                .iter()
+                .map(|c| intern_symbol(c))
+                .collect();
+            by_method.insert(bmethod, v);
+        }
+        for (m, cands) in &self.layout.method_dispatch {
+            let entry = by_method.entry(m.as_str()).or_default();
+            for (cid, _) in cands {
+                if !entry.contains(cid) {
+                    entry.push(*cid);
+                }
+            }
+        }
+        for (m, csyms) in by_method {
+            let l_chk_cls = self.b.new_label();
+            let l_try_str = self.b.new_label();
+            let l_next_m = self.b.new_label();
+            let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(m)).0);
+            self.b.branch_eq(mv, ms, l_chk_cls, l_try_str);
+            self.b.bind_label(l_try_str);
+            let s = self.emit_sym_str(m);
+            let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
+            self.b.branch_eq(eq, self.v_true, l_chk_cls, l_next_m);
+            self.b.bind_label(l_chk_cls);
+            for cid in csyms {
+                let l_next_c = self.b.new_label();
+                let cv = self.b.const_i64(RedValue::from_symbol(cid).0);
+                self.b.branch_eq(cls_sym, cv, l_yes, l_next_c);
+                self.b.bind_label(l_next_c);
+            }
+            self.b.bind_label(l_next_m);
+        }
+        self.b.jump(l_done);
+        self.b.bind_label(l_yes);
+        self.b.mov(out, self.v_true);
+        self.b.bind_label(l_done);
+        Ok(out)
+    }
+
+    fn dispatch_user_method(
+        &mut self,
+        recv_class: Option<String>,
+        rv: VReg,
+        method: &str,
+        arg_regs: &[VReg],
+        kw_regs: &[(String, VReg)],
+        blk_v: Option<VReg>,
+    ) -> Result<VReg, RubyFrontendError> {
         if let Some(cls) = recv_class {
             let sig = self
                 .layout
@@ -6968,7 +9309,14 @@ impl<'a> FnLowerer<'a> {
                 .ok_or_else(|| {
                     RubyFrontendError::new(format!("undefined method '.{method}' on {cls}"))
                 })?;
-            return self.call_sig_slot(&format!("{cls}#{method}"), sig, Some(rv), &arg_regs, blk_v);
+            return self.call_sig_slot(
+                &format!("{cls}#{method}"),
+                sig,
+                Some(rv),
+                arg_regs,
+                kw_regs,
+                blk_v,
+            );
         }
 
         let Some(candidates) = self.layout.method_dispatch.get(method) else {
@@ -6977,15 +9325,17 @@ impl<'a> FnLowerer<'a> {
             )));
         };
 
+        let kw_names: Vec<&str> = kw_regs.iter().map(|(k, _)| k.as_str()).collect();
         let compat: Vec<&(u32, FnSig)> = candidates
             .iter()
-            .filter(|(_, s)| arg_regs.len() >= s.min_args() && arg_regs.len() <= s.max_args())
+            .filter(|(_, s)| s.accepts_call(arg_regs.len(), &kw_names))
             .collect();
 
         if compat.is_empty() {
             return Err(RubyFrontendError::new(format!(
-                "wrong number of arguments ({}) for method '.{method}'",
-                args.len()
+                "wrong number of arguments or invalid keywords ({} pos, {} kw) for method '.{method}'",
+                arg_regs.len(),
+                kw_regs.len()
             )));
         }
 
@@ -6994,7 +9344,8 @@ impl<'a> FnLowerer<'a> {
                 &format!(".{method}"),
                 &compat[0].1,
                 Some(rv),
-                &arg_regs,
+                arg_regs,
+                kw_regs,
                 blk_v,
             );
         }
@@ -7010,7 +9361,14 @@ impl<'a> FnLowerer<'a> {
             let c_val = self.b.const_i64(RedValue::from_symbol(*cid).0);
             self.b.branch_eq(cls_sym, c_val, l_match, l_next);
             self.b.bind_label(l_match);
-            let r = self.call_sig_slot(&format!(".{method}"), sig, Some(rv), &arg_regs, blk_v)?;
+            let r = self.call_sig_slot(
+                &format!(".{method}"),
+                sig,
+                Some(rv),
+                arg_regs,
+                kw_regs,
+                blk_v,
+            )?;
             self.b.mov(out, r);
             self.b.jump(l_done);
             self.b.bind_label(l_next);
@@ -7093,6 +9451,10 @@ fn lower_function(
     current_class: Option<&str>,
 ) -> Result<IrFunction, RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, current_class.map(|s| s.to_string()));
+    lowerer.in_class_method = is_class_method_name(&def.name);
+    lowerer.current_fn_params = def.params.clone();
+    lowerer.current_fn_kw_params = def.kw_params.clone();
+    lowerer.current_super_target = def.super_target.clone();
     let is_coro = stmts_contain_receive(&def.body);
     if is_coro {
         let mut all_set = BTreeSet::new();
@@ -7102,6 +9464,12 @@ fn lower_function(
         for p in &def.params {
             all_set.insert(p.name.clone());
             if let Some(d) = &p.default {
+                collect_all_locals_in_expr(d, &mut all_set);
+            }
+        }
+        for kp in &def.kw_params {
+            all_set.insert(kp.name.clone());
+            if let Some(d) = &kp.default {
                 collect_all_locals_in_expr(d, &mut all_set);
             }
         }
@@ -7134,8 +9502,19 @@ fn lower_function(
         None => layout.fn_boxed.get(&def.name).cloned().unwrap_or_default(),
     };
 
-    let mut bound_params = Vec::with_capacity(def.params.len());
-    for (idx, p) in def.params.iter().enumerate() {
+    let all_param_specs: Vec<(&str, Option<&Expr>)> = def
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.default.as_ref()))
+        .chain(
+            def.kw_params
+                .iter()
+                .map(|kp| (kp.name.as_str(), kp.default.as_ref())),
+        )
+        .collect();
+
+    let mut bound_params = Vec::with_capacity(all_param_specs.len());
+    for (idx, (pname, _)) in all_param_specs.iter().enumerate() {
         let native_idx = idx + fixed_offset;
         let pv = if native_idx < 2 {
             lowerer.b.param(native_idx as u8)
@@ -7145,11 +9524,11 @@ fn lower_function(
                 .call_helper(ACTOR_HELPER_POP_ARG, lowerer.zero, lowerer.zero)
         };
         let slot_v = if lowerer.coro_enabled {
-            let dst = lowerer.locals[&p.name];
+            let dst = lowerer.locals[*pname];
             lowerer.b.mov(dst, pv);
             dst
         } else {
-            lowerer.locals.insert(p.name.clone(), pv);
+            lowerer.locals.insert((*pname).to_string(), pv);
             pv
         };
         bound_params.push(slot_v);
@@ -7168,8 +9547,8 @@ fn lower_function(
     }
 
     let undef_v = lowerer.b.const_i64(RED_UNDEF);
-    for (p, pv) in def.params.iter().zip(bound_params.iter()) {
-        if let Some(def_expr) = &p.default {
+    for ((_, default_opt), pv) in all_param_specs.iter().zip(bound_params.iter()) {
+        if let Some(def_expr) = *default_opt {
             let l_default = lowerer.b.new_label();
             let l_ok = lowerer.b.new_label();
             lowerer.b.branch_eq(*pv, undef_v, l_default, l_ok);
@@ -7182,10 +9561,10 @@ fn lower_function(
     }
 
     // Box captured params & captured locals after resolving parameter defaults
-    for p in &def.params {
-        if boxed_vars.contains(&p.name) {
-            let pv = lowerer.locals[&p.name];
-            lowerer.box_param(&p.name, pv);
+    for (pname, _) in &all_param_specs {
+        if boxed_vars.contains(*pname) {
+            let pv = lowerer.locals[*pname];
+            lowerer.box_param(pname, pv);
         }
     }
     if let Some(bname) = &def.block_param {
@@ -7199,6 +9578,7 @@ fn lower_function(
         lowerer.known_ints = compute_known_int_locals(
             &def.body,
             &def.params,
+            &def.kw_params,
             def.block_param.as_deref(),
             &boxed_vars,
         );
@@ -7212,6 +9592,7 @@ fn lower_closure_slot(
     plan: &ClosurePlan,
 ) -> Result<IrFunction, RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, plan.current_class.clone());
+    lowerer.in_class_method = plan.in_class_method;
     let closure_val = lowerer.b.param(0);
     let argc_raw = lowerer.b.param(1);
 
@@ -7319,11 +9700,16 @@ pub fn load_ruby_program(
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(tokens);
     let mut prog = parser.parse_program()?;
-    resolve_program_classes(&mut prog)?;
+    let class_ancestors = resolve_program_classes(&mut prog)?;
+    for (cls, ancs) in &class_ancestors {
+        let cls_sym = intern_symbol(cls);
+        let anc_syms: Vec<u32> = ancs.iter().map(|a| intern_symbol(a)).collect();
+        register_class_ancestors(cls_sym, anc_syms);
+    }
     hoist_program_receives(&mut prog);
     let analysis = assign_and_analyze_closures(&mut prog);
-    let layout = build_slot_layout(&prog, analysis)?;
-    let salt = compute_program_salt(&prog, &layout.class_shapes);
+    let layout = build_slot_layout(&prog, analysis, class_ancestors)?;
+    let salt = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
     let mut slot_defs: Vec<(SlotId, &str, SlotSource<'_>)> =
         Vec::with_capacity(layout.slot_names.len());
@@ -7334,6 +9720,19 @@ pub fn load_ruby_program(
                 sid,
                 &layout.slot_names[sid as usize],
                 SlotSource::Fn(m, Some(&c.name)),
+            ));
+            sid += 1;
+        }
+    }
+    for md in &prog.modules {
+        for m in &md.methods {
+            if !m.name.starts_with("self.") {
+                continue;
+            }
+            slot_defs.push((
+                sid,
+                &layout.slot_names[sid as usize],
+                SlotSource::Fn(m, Some(&md.name)),
             ));
             sid += 1;
         }
@@ -7387,8 +9786,13 @@ pub fn load_ruby_program(
                 let _ = lowerer.b.param(1);
                 lowerer.prebox_locals(&layout.top_boxed);
                 if !lowerer.coro_enabled {
-                    lowerer.known_ints =
-                        compute_known_int_locals(&prog.top_level, &[], None, &layout.top_boxed);
+                    lowerer.known_ints = compute_known_int_locals(
+                        &prog.top_level,
+                        &[],
+                        &[],
+                        None,
+                        &layout.top_boxed,
+                    );
                 }
                 lowerer.finish(&prog.top_level)?
             }
