@@ -53,6 +53,16 @@ pub enum Inst {
         lhs: VReg,
         rhs: VReg,
     },
+    Div {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    Mod {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
     BitAnd {
         dst: VReg,
         lhs: VReg,
@@ -199,6 +209,8 @@ impl IrFunction {
                 Inst::Add { dst, lhs, rhs }
                 | Inst::Sub { dst, lhs, rhs }
                 | Inst::Mul { dst, lhs, rhs }
+                | Inst::Div { dst, lhs, rhs }
+                | Inst::Mod { dst, lhs, rhs }
                 | Inst::BitAnd { dst, lhs, rhs }
                 | Inst::BitOr { dst, lhs, rhs } => {
                     check_vreg(dst)?;
@@ -328,6 +340,18 @@ impl IrBuilder {
     pub fn mul(&mut self, lhs: VReg, rhs: VReg) -> VReg {
         let dst = self.new_vreg();
         self.insts.push(Inst::Mul { dst, lhs, rhs });
+        dst
+    }
+
+    pub fn div(&mut self, lhs: VReg, rhs: VReg) -> VReg {
+        let dst = self.new_vreg();
+        self.insts.push(Inst::Div { dst, lhs, rhs });
+        dst
+    }
+
+    pub fn rem(&mut self, lhs: VReg, rhs: VReg) -> VReg {
+        let dst = self.new_vreg();
+        self.insts.push(Inst::Mod { dst, lhs, rhs });
         dst
     }
 

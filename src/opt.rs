@@ -18,6 +18,8 @@ fn inst_dst(inst: &Inst) -> Option<VReg> {
         | Inst::Add { dst, .. }
         | Inst::Sub { dst, .. }
         | Inst::Mul { dst, .. }
+        | Inst::Div { dst, .. }
+        | Inst::Mod { dst, .. }
         | Inst::BitAnd { dst, .. }
         | Inst::BitOr { dst, .. }
         | Inst::ShlImm { dst, .. }
@@ -260,6 +262,31 @@ pub fn fold_constants_and_identities(func: &IrFunction) -> IrFunction {
                     }
                     (Some(1), None) => out.push(Inst::Mov { dst, src: rhs }),
                     (None, Some(1)) => out.push(Inst::Mov { dst, src: lhs }),
+                    _ => out.push(*inst),
+                }
+            }
+            Inst::Div { dst, lhs, rhs } => {
+                match (get_const(&consts, lhs), get_const(&consts, rhs)) {
+                    (Some(a), Some(b)) if b != 0 && !(a == i64::MIN && b == -1) => {
+                        let imm = a.wrapping_div(b);
+                        if is_ssa_or_fresh(dst) {
+                            consts[dst.0 as usize] = Some(imm);
+                        }
+                        out.push(Inst::ConstI64 { dst, imm });
+                    }
+                    (None, Some(1)) => out.push(Inst::Mov { dst, src: lhs }),
+                    _ => out.push(*inst),
+                }
+            }
+            Inst::Mod { dst, lhs, rhs } => {
+                match (get_const(&consts, lhs), get_const(&consts, rhs)) {
+                    (Some(a), Some(b)) if b != 0 && !(a == i64::MIN && b == -1) => {
+                        let imm = a.wrapping_rem(b);
+                        if is_ssa_or_fresh(dst) {
+                            consts[dst.0 as usize] = Some(imm);
+                        }
+                        out.push(Inst::ConstI64 { dst, imm });
+                    }
                     _ => out.push(*inst),
                 }
             }
@@ -851,6 +878,16 @@ pub fn propagate_copies_and_dedup_guards(func: &IrFunction) -> IrFunction {
                 lhs: resolve_alias(&alias, lhs),
                 rhs: resolve_alias(&alias, rhs),
             }),
+            Inst::Div { dst, lhs, rhs } => out.push(Inst::Div {
+                dst,
+                lhs: resolve_alias(&alias, lhs),
+                rhs: resolve_alias(&alias, rhs),
+            }),
+            Inst::Mod { dst, lhs, rhs } => out.push(Inst::Mod {
+                dst,
+                lhs: resolve_alias(&alias, lhs),
+                rhs: resolve_alias(&alias, rhs),
+            }),
             Inst::BitAnd { dst, lhs, rhs } => out.push(Inst::BitAnd {
                 dst,
                 lhs: resolve_alias(&alias, lhs),
@@ -1227,6 +1264,8 @@ fn is_pure_def(inst: &Inst) -> Option<VReg> {
         | Inst::Add { dst, .. }
         | Inst::Sub { dst, .. }
         | Inst::Mul { dst, .. }
+        | Inst::Div { dst, .. }
+        | Inst::Mod { dst, .. }
         | Inst::BitAnd { dst, .. }
         | Inst::BitOr { dst, .. }
         | Inst::ShlImm { dst, .. }
@@ -1259,6 +1298,8 @@ pub fn eliminate_dead_code(func: &IrFunction) -> IrFunction {
                 Inst::Add { lhs, rhs, .. }
                 | Inst::Sub { lhs, rhs, .. }
                 | Inst::Mul { lhs, rhs, .. }
+                | Inst::Div { lhs, rhs, .. }
+                | Inst::Mod { lhs, rhs, .. }
                 | Inst::BitAnd { lhs, rhs, .. }
                 | Inst::BitOr { lhs, rhs, .. }
                 | Inst::GuardEq { lhs, rhs }
@@ -1455,6 +1496,24 @@ pub fn inline_callees(
                                 lhs: rv(lhs),
                                 rhs: rv(rhs),
                             }),
+                            Inst::Div {
+                                dst: cdst,
+                                lhs,
+                                rhs,
+                            } => out.push(Inst::Div {
+                                dst: rv(cdst),
+                                lhs: rv(lhs),
+                                rhs: rv(rhs),
+                            }),
+                            Inst::Mod {
+                                dst: cdst,
+                                lhs,
+                                rhs,
+                            } => out.push(Inst::Mod {
+                                dst: rv(cdst),
+                                lhs: rv(lhs),
+                                rhs: rv(rhs),
+                            }),
                             Inst::BitAnd {
                                 dst: cdst,
                                 lhs,
@@ -1617,6 +1676,8 @@ pub fn compact_vregs(func: &IrFunction) -> IrFunction {
             Inst::Add { dst, lhs, rhs }
             | Inst::Sub { dst, lhs, rhs }
             | Inst::Mul { dst, lhs, rhs }
+            | Inst::Div { dst, lhs, rhs }
+            | Inst::Mod { dst, lhs, rhs }
             | Inst::BitAnd { dst, lhs, rhs }
             | Inst::BitOr { dst, lhs, rhs }
             | Inst::CallHelper {
@@ -1683,6 +1744,8 @@ pub fn compact_vregs(func: &IrFunction) -> IrFunction {
             Inst::Add { dst, lhs, rhs }
             | Inst::Sub { dst, lhs, rhs }
             | Inst::Mul { dst, lhs, rhs }
+            | Inst::Div { dst, lhs, rhs }
+            | Inst::Mod { dst, lhs, rhs }
             | Inst::BitAnd { dst, lhs, rhs }
             | Inst::BitOr { dst, lhs, rhs } => {
                 *dst = rv(*dst);
@@ -1815,6 +1878,8 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
             Inst::Add { lhs, rhs, .. }
             | Inst::Sub { lhs, rhs, .. }
             | Inst::Mul { lhs, rhs, .. }
+            | Inst::Div { lhs, rhs, .. }
+            | Inst::Mod { lhs, rhs, .. }
             | Inst::BitAnd { lhs, rhs, .. }
             | Inst::BitOr { lhs, rhs, .. }
             | Inst::GuardEq { lhs, rhs }
@@ -1973,6 +2038,8 @@ pub fn coalesce_vregs(func: &IrFunction) -> IrFunction {
             Inst::Add { dst, lhs, rhs }
             | Inst::Sub { dst, lhs, rhs }
             | Inst::Mul { dst, lhs, rhs }
+            | Inst::Div { dst, lhs, rhs }
+            | Inst::Mod { dst, lhs, rhs }
             | Inst::BitAnd { dst, lhs, rhs }
             | Inst::BitOr { dst, lhs, rhs } => {
                 *dst = rv(*dst);

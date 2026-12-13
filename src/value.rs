@@ -5,6 +5,8 @@ pub const RED_FALSE: i64 = 0x00;
 pub const RED_NIL: i64 = 0x04;
 pub const RED_TRUE: i64 = 0x14;
 pub const RED_UNDEF: i64 = 0x24;
+const RED_FLONUM_POS_ZERO: i64 = 0x08;
+const RED_FLONUM_NEG_ZERO: i64 = 0x10;
 
 pub const RED_TYPE_NIL: i64 = 0;
 pub const RED_TYPE_BOOL: i64 = 1;
@@ -31,6 +33,7 @@ const MAX_VALUE_DEPTH: usize = 64;
 /// - `0x04`   : `nil`
 /// - `0x14`   : `true`
 /// - `0x24`   : `undef`
+/// - `...000` (`v != 0`): 64-bit zero-precision-loss immediate Flonum (`+0.0 = 0x08`, `-0.0 = 0x10`, or `[sign:1][exp8:8][mantissa:52][000:3]`)
 /// - `...010` : per-actor heap handle (`(idx << 3) | 0x2`)
 /// - `...000110`: interned global symbol (`(sym_id << 6) | 0x06`)
 /// - `...001110`: actor PID immediate (`(pid << 6) | 0x0E`)
@@ -139,6 +142,52 @@ impl RedValue {
     pub const fn is_ruby_truthy(self) -> bool {
         (self.0 & !0x04) != 0
     }
+
+    #[inline]
+    pub fn from_flonum(f: f64) -> Option<Self> {
+        let bits = f.to_bits();
+        if bits == 0 {
+            return Some(Self(RED_FLONUM_POS_ZERO));
+        }
+        if bits == 0x8000_0000_0000_0000 {
+            return Some(Self(RED_FLONUM_NEG_ZERO));
+        }
+        let exp = (bits >> 52) & 0x7FF;
+        if !(0x380..=0x47E).contains(&exp) {
+            return None;
+        }
+        let biased8 = exp - 0x380 + 1;
+        let sign = bits >> 63;
+        let mant = bits & ((1u64 << 52) - 1);
+        Some(Self(((sign << 63) | (biased8 << 55) | (mant << 3)) as i64))
+    }
+
+    #[inline]
+    pub fn as_flonum(self) -> Option<f64> {
+        if (self.0 & 0x7) != 0 || self.0 == 0 {
+            return None;
+        }
+        if self.0 == RED_FLONUM_POS_ZERO {
+            return Some(0.0);
+        }
+        if self.0 == RED_FLONUM_NEG_ZERO {
+            return Some(-0.0);
+        }
+        let u = self.0 as u64;
+        let biased8 = (u >> 55) & 0xFF;
+        if biased8 == 0 {
+            return None;
+        }
+        let sign = u >> 63;
+        let exp = biased8 - 1 + 0x380;
+        let mant = (u >> 3) & ((1u64 << 52) - 1);
+        Some(f64::from_bits((sign << 63) | (exp << 52) | mant))
+    }
+
+    #[inline]
+    pub fn is_flonum(self) -> bool {
+        self.as_flonum().is_some()
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +223,123 @@ pub fn symbol_name(id: u32) -> Option<String> {
     symbols().read().unwrap().names.get(id as usize).cloned()
 }
 
+#[derive(Default)]
+struct ShapeRegistry {
+    by_syms: HashMap<Vec<u32>, u32>,
+    shapes: Vec<Arc<[u32]>>,
+}
+
+static SHAPES: OnceLock<RwLock<ShapeRegistry>> = OnceLock::new();
+
+fn shapes() -> &'static RwLock<ShapeRegistry> {
+    SHAPES.get_or_init(|| {
+        let mut reg = ShapeRegistry::default();
+        let empty: Arc<[u32]> = Arc::from([]);
+        reg.by_syms.insert(Vec::new(), 0);
+        reg.shapes.push(empty);
+        RwLock::new(reg)
+    })
+}
+
+pub fn intern_shape(field_syms: &[u32]) -> u32 {
+    {
+        let r = shapes().read().unwrap();
+        if let Some(&id) = r.by_syms.get(field_syms) {
+            return id;
+        }
+    }
+    let mut w = shapes().write().unwrap();
+    if let Some(&id) = w.by_syms.get(field_syms) {
+        return id;
+    }
+    let id = w.shapes.len() as u32;
+    let arc: Arc<[u32]> = Arc::from(field_syms);
+    w.shapes.push(arc);
+    w.by_syms.insert(field_syms.to_vec(), id);
+    id
+}
+
+pub fn shape_fields(shape_id: u32) -> Arc<[u32]> {
+    shapes()
+        .read()
+        .unwrap()
+        .shapes
+        .get(shape_id as usize)
+        .cloned()
+        .unwrap_or_else(|| Arc::from([]))
+}
+
+const RED_MAP_INDEX_THRESHOLD: usize = 8;
+const RED_MAP_TOMBSTONE: u32 = u32::MAX;
+
+#[derive(Clone, Debug, Default)]
+pub struct RedMap {
+    pub entries: Vec<(RedValue, RedValue)>,
+    index: Vec<u32>,
+    tombstones: usize,
+}
+
+impl RedMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_entries(entries: Vec<(RedValue, RedValue)>) -> Self {
+        Self {
+            entries,
+            index: Vec::new(),
+            tombstones: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn rebuild_index_with_hashes(&mut self, hashes: &[u64]) {
+        let cap = (self.entries.len() * 2).max(16).next_power_of_two();
+        self.index.clear();
+        self.index.resize(cap, 0);
+        self.tombstones = 0;
+        let mask = cap - 1;
+        for (pos, &h) in hashes.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while self.index[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.index[slot] = (pos as u32) + 1;
+        }
+    }
+
+    fn insert_into_index(&mut self, pos: usize, hash: u64) {
+        let mask = self.index.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let cur = self.index[slot];
+            if cur == 0 || cur == RED_MAP_TOMBSTONE {
+                if cur == RED_MAP_TOMBSTONE {
+                    self.tombstones = self.tombstones.saturating_sub(1);
+                }
+                self.index[slot] = (pos as u32) + 1;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+impl PartialEq for RedMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeapError {
     OutOfMemory,
@@ -191,7 +357,7 @@ pub enum HeapObject {
     FrozenBin(Arc<[u8]>),
     Float(f64),
     Array(Vec<RedValue>),
-    Map(Vec<(RedValue, RedValue)>),
+    Map(RedMap),
     Object {
         class_id: u32,
         fields: Vec<(u32, RedValue)>,
@@ -324,6 +490,9 @@ impl ActorHeap {
     }
 
     pub fn alloc_float(&mut self, f: f64) -> Result<RedValue, HeapError> {
+        if let Some(rv) = RedValue::from_flonum(f) {
+            return Ok(rv);
+        }
         self.alloc_obj(HeapObject::Float(f))
     }
 
@@ -332,7 +501,16 @@ impl ActorHeap {
     }
 
     pub fn alloc_map(&mut self, entries: Vec<(RedValue, RedValue)>) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Map(entries))
+        let mut map = RedMap::from_entries(entries);
+        if map.entries.len() > RED_MAP_INDEX_THRESHOLD {
+            let hashes: Vec<u64> = map
+                .entries
+                .iter()
+                .map(|&(k, _)| self.hash_value(k))
+                .collect();
+            map.rebuild_index_with_hashes(&hashes);
+        }
+        self.alloc_obj(HeapObject::Map(map))
     }
 
     pub fn alloc_object(&mut self, class_id: u32) -> Result<RedValue, HeapError> {
@@ -340,6 +518,19 @@ impl ActorHeap {
             class_id,
             fields: Vec::new(),
         })
+    }
+
+    pub fn alloc_object_with_shape(
+        &mut self,
+        class_id: u32,
+        shape_id: u32,
+    ) -> Result<RedValue, HeapError> {
+        let field_syms = shape_fields(shape_id);
+        let mut fields = Vec::with_capacity(field_syms.len());
+        for &sym in field_syms.iter() {
+            fields.push((sym, RedValue::nil()));
+        }
+        self.alloc_obj(HeapObject::Object { class_id, fields })
     }
 
     pub fn alloc_closure(
@@ -492,17 +683,113 @@ impl ActorHeap {
         }
     }
 
-    pub fn map_get(&self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
-        let entries = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(e) => e,
-            _ => return Err(HeapError::TypeMismatch),
-        };
-        for &(k, v) in entries {
-            if self.values_equal(k, key) {
-                return Ok(v);
+    #[inline]
+    fn float_value(&self, v: RedValue) -> Option<f64> {
+        if let Some(f) = v.as_flonum() {
+            Some(f)
+        } else if let Some(HeapObject::Float(f)) = self.get(v) {
+            Some(*f)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        Self::mix64(h ^ 0xA076_1D64_78BD_642F)
+    }
+
+    pub fn hash_value(&self, v: RedValue) -> u64 {
+        if let Some(n) = v.as_int() {
+            return Self::mix64((n as u64) ^ 0x9E37_79B9_7F4A_7C15);
+        }
+        if let Some(f) = self.float_value(v) {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= (i64::MIN as f64)
+                && f < 9_223_372_036_854_775_808.0
+            {
+                let i = f as i64;
+                if (i as f64) == f {
+                    return Self::mix64((i as u64) ^ 0x9E37_79B9_7F4A_7C15);
+                }
+            }
+            let norm = if f == 0.0 { 0.0 } else { f };
+            return Self::mix64(norm.to_bits() ^ 0xBF58_476D_1CE4_E5B9);
+        }
+        if !v.is_heap_handle() {
+            return Self::mix64((v.0 as u64) ^ 0x517C_C1B7_2722_0A95);
+        }
+        match self.get(v) {
+            Some(HeapObject::Str(s)) => Self::hash_bytes(s.as_bytes()),
+            Some(HeapObject::FrozenBin(b)) => Self::hash_bytes(b.as_ref()),
+            Some(HeapObject::Array(a)) => Self::mix64((a.len() as u64) ^ 0xE703_7ED1_A0B4_28DB),
+            Some(HeapObject::Map(m)) => Self::mix64((m.len() as u64) ^ 0x8EBC_6AF0_9C88_C6E3),
+            Some(HeapObject::Closure { slot_id, env }) => {
+                Self::mix64(((*slot_id as u64) << 32) | (env.len() as u64))
+            }
+            Some(HeapObject::Object { .. }) | Some(HeapObject::Float(_)) | None => {
+                Self::mix64((v.0 as u64) ^ 0x2D35_8DCC_AA6C_78A5)
             }
         }
-        Ok(RedValue::nil())
+    }
+
+    fn map_find_pos(&self, map: &RedMap, key: RedValue, key_hash: u64) -> Option<usize> {
+        if map.index.is_empty() {
+            for (pos, &(k, _)) in map.entries.iter().enumerate() {
+                if k.0 == key.0 || self.values_equal(k, key) {
+                    return Some(pos);
+                }
+            }
+            return None;
+        }
+        let mask = map.index.len() - 1;
+        let mut slot = (key_hash as usize) & mask;
+        loop {
+            let entry = map.index[slot];
+            if entry == 0 {
+                return None;
+            }
+            if entry != RED_MAP_TOMBSTONE {
+                let pos = (entry - 1) as usize;
+                let ek = map.entries[pos].0;
+                if ek.0 == key.0 || self.values_equal(ek, key) {
+                    return Some(pos);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    pub fn map_get(&self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
+        let m = match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(m) => m,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        if m.index.is_empty() {
+            for &(k, v) in &m.entries {
+                if k.0 == key.0 || self.values_equal(k, key) {
+                    return Ok(v);
+                }
+            }
+            return Ok(RedValue::nil());
+        }
+        let key_hash = self.hash_value(key);
+        Ok(self
+            .map_find_pos(m, key, key_hash)
+            .map(|pos| m.entries[pos].1)
+            .unwrap_or_else(RedValue::nil))
     }
 
     pub fn map_set(
@@ -512,32 +799,90 @@ impl ActorHeap {
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
         let idx = map.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
-        let len = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(e) => e.len(),
-            _ => return Err(HeapError::TypeMismatch),
-        };
-        for pos in 0..len {
-            let existing_k = match &self.objects[idx] {
-                HeapObject::Map(e) => e[pos].0,
-                _ => unreachable!(),
+        let key_hash = self.hash_value(key);
+        let (found_pos, need_rebuild) = {
+            let m = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
+                HeapObject::Map(m) => m,
+                _ => return Err(HeapError::TypeMismatch),
             };
-            if self.values_equal(existing_k, key) {
-                if let HeapObject::Map(e) = &mut self.objects[idx] {
-                    e[pos].1 = val;
-                }
-                return Ok(val);
+            let pos = self.map_find_pos(m, key, key_hash);
+            let next_len = m.entries.len() + usize::from(pos.is_none());
+            let rebuild = pos.is_none()
+                && next_len > RED_MAP_INDEX_THRESHOLD
+                && (m.index.is_empty() || (next_len + m.tombstones) * 10 >= m.index.len() * 7);
+            (pos, rebuild)
+        };
+
+        if let Some(pos) = found_pos {
+            if let HeapObject::Map(m) = &mut self.objects[idx] {
+                m.entries[pos].1 = val;
             }
+            return Ok(val);
         }
-        if let HeapObject::Map(e) = &mut self.objects[idx] {
-            e.push((key, val));
+
+        if need_rebuild {
+            let mut hashes = {
+                let m = match &self.objects[idx] {
+                    HeapObject::Map(m) => m,
+                    _ => unreachable!(),
+                };
+                let mut h = Vec::with_capacity(m.entries.len() + 1);
+                for &(k, _) in &m.entries {
+                    h.push(self.hash_value(k));
+                }
+                h
+            };
+            hashes.push(key_hash);
+            if let HeapObject::Map(m) = &mut self.objects[idx] {
+                m.entries.push((key, val));
+                m.rebuild_index_with_hashes(&hashes);
+            }
+            return Ok(val);
+        }
+
+        if let HeapObject::Map(m) = &mut self.objects[idx] {
+            let new_pos = m.entries.len();
+            m.entries.push((key, val));
+            if !m.index.is_empty() {
+                m.insert_into_index(new_pos, key_hash);
+            }
         }
         Ok(val)
     }
 
     pub fn map_len(&self, map: RedValue) -> Result<usize, HeapError> {
         match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(e) => Ok(e.len()),
+            HeapObject::Map(m) => Ok(m.len()),
             _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    pub fn obj_get_slot(&self, obj: RedValue, slot_idx: usize) -> Result<RedValue, HeapError> {
+        let fields = match self.get(obj).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Object { fields, .. } => fields,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        Ok(fields
+            .get(slot_idx)
+            .map(|p| p.1)
+            .unwrap_or_else(RedValue::nil))
+    }
+
+    pub fn obj_set_slot(
+        &mut self,
+        obj: RedValue,
+        slot_idx: usize,
+        val: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        let fields = match self.get_mut(obj).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Object { fields, .. } => fields,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        if let Some(slot) = fields.get_mut(slot_idx) {
+            slot.1 = val;
+            Ok(val)
+        } else {
+            Err(HeapError::IndexOutOfBounds)
         }
     }
 
@@ -580,16 +925,28 @@ impl ActorHeap {
 
     fn values_equal_depth(&self, a: RedValue, b: RedValue, depth: usize) -> bool {
         if a.0 == b.0 {
+            if let Some(HeapObject::Float(f)) = self.get(a) {
+                return !f.is_nan();
+            }
             return true;
         }
         if depth >= MAX_VALUE_DEPTH {
             return false;
         }
-        if let (Some(ia), Some(HeapObject::Float(fb))) = (a.as_int(), self.get(b)) {
-            return (ia as f64) == *fb;
+        if let Some(fa) = self.float_value(a) {
+            if let Some(fb) = self.float_value(b) {
+                return fa == fb;
+            }
+            if let Some(ib) = b.as_int() {
+                return fa == (ib as f64);
+            }
+            return false;
         }
-        if let (Some(HeapObject::Float(fa)), Some(ib)) = (self.get(a), b.as_int()) {
-            return *fa == (ib as f64);
+        if let Some(fb) = self.float_value(b) {
+            if let Some(ia) = a.as_int() {
+                return (ia as f64) == fb;
+            }
+            return false;
         }
         let (Some(oa), Some(ob)) = (self.get(a), self.get(b)) else {
             return false;
@@ -611,8 +968,8 @@ impl ActorHeap {
             }
             (HeapObject::Map(ma), HeapObject::Map(mb)) => {
                 ma.len() == mb.len()
-                    && ma.iter().all(|&(ka, va)| {
-                        mb.iter().any(|&(kb, vb)| {
+                    && ma.entries.iter().all(|&(ka, va)| {
+                        mb.entries.iter().any(|&(kb, vb)| {
                             self.values_equal_depth(ka, kb, depth + 1)
                                 && self.values_equal_depth(va, vb, depth + 1)
                         })
@@ -646,6 +1003,8 @@ impl ActorHeap {
             RED_TYPE_BOOL
         } else if v.is_int() {
             RED_TYPE_INT
+        } else if v.is_flonum() {
+            RED_TYPE_FLOAT
         } else if v.is_symbol() {
             RED_TYPE_SYM
         } else if v.is_pid() {
@@ -672,6 +1031,9 @@ impl ActorHeap {
         }
         if let Some(n) = v.as_int() {
             return n != 0;
+        }
+        if let Some(f) = v.as_flonum() {
+            return f != 0.0;
         }
         if let Some(obj) = self.get(v) {
             return match obj {
@@ -714,6 +1076,9 @@ impl ActorHeap {
     fn as_f64(&self, v: RedValue) -> Result<f64, HeapError> {
         if let Some(n) = v.as_int() {
             return Ok(n as f64);
+        }
+        if let Some(f) = v.as_flonum() {
+            return Ok(f);
         }
         match self.get(v) {
             Some(HeapObject::Float(f)) => Ok(*f),
@@ -858,6 +1223,9 @@ impl ActorHeap {
         if let Some(n) = v.as_int() {
             return n.to_string();
         }
+        if let Some(f) = v.as_flonum() {
+            return format_ruby_float(f);
+        }
         if let Some(sym_id) = v.as_symbol() {
             return symbol_name(sym_id).unwrap_or_else(|| format!("sym#{sym_id}"));
         }
@@ -881,8 +1249,9 @@ impl ActorHeap {
                     .collect();
                 format!("[{}]", parts.join(", "))
             }
-            HeapObject::Map(entries) => {
-                let parts: Vec<String> = entries
+            HeapObject::Map(map) => {
+                let parts: Vec<String> = map
+                    .entries
                     .iter()
                     .map(|&(k, val)| {
                         format!(
@@ -994,6 +1363,9 @@ impl ActorHeap {
         if v.0 == RED_TRUE {
             return Ok(RedValue::from_int(1));
         }
+        if let Some(f) = v.as_flonum() {
+            return Ok(RedValue::from_int(f as i64));
+        }
         match self.get(v) {
             Some(HeapObject::Float(f)) => Ok(RedValue::from_int(*f as i64)),
             Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => {
@@ -1022,6 +1394,8 @@ impl ActorHeap {
     pub fn val_to_f(&mut self, v: RedValue) -> Result<RedValue, HeapError> {
         let f = if let Some(n) = v.as_int() {
             n as f64
+        } else if let Some(f) = v.as_flonum() {
+            f
         } else if v.is_nil() || v.0 == RED_FALSE {
             0.0
         } else if v.0 == RED_TRUE {
@@ -1040,7 +1414,7 @@ impl ActorHeap {
 
     pub fn map_keys(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
         let keys: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(entries) => entries.iter().map(|&(k, _)| k).collect(),
+            HeapObject::Map(m) => m.entries.iter().map(|&(k, _)| k).collect(),
             _ => return Err(HeapError::TypeMismatch),
         };
         self.alloc_array(keys)
@@ -1048,40 +1422,65 @@ impl ActorHeap {
 
     pub fn map_values(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
         let vals: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(entries) => entries.iter().map(|&(_, v)| v).collect(),
+            HeapObject::Map(m) => m.entries.iter().map(|&(_, v)| v).collect(),
             _ => return Err(HeapError::TypeMismatch),
         };
         self.alloc_array(vals)
     }
 
     pub fn map_has_key(&self, map: RedValue, key: RedValue) -> Result<bool, HeapError> {
-        let entries = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(e) => e,
+        let m = match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(m) => m,
             _ => return Err(HeapError::TypeMismatch),
         };
-        Ok(entries.iter().any(|&(k, _)| self.values_equal(k, key)))
+        let key_hash = if m.index.is_empty() {
+            0
+        } else {
+            self.hash_value(key)
+        };
+        Ok(self.map_find_pos(m, key, key_hash).is_some())
     }
 
     pub fn map_delete(&mut self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
         let idx = map.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
-        let entries_len = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(e) => e.len(),
-            _ => return Err(HeapError::TypeMismatch),
-        };
-        let mut found_pos = None;
-        for pos in 0..entries_len {
-            let ek = match &self.objects[idx] {
-                HeapObject::Map(e) => e[pos].0,
-                _ => unreachable!(),
+        let key_hash = self.hash_value(key);
+        let found_pos = {
+            let m = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
+                HeapObject::Map(m) => m,
+                _ => return Err(HeapError::TypeMismatch),
             };
-            if self.values_equal(ek, key) {
-                found_pos = Some(pos);
-                break;
-            }
-        }
+            self.map_find_pos(m, key, key_hash)
+        };
         if let Some(pos) = found_pos {
-            if let HeapObject::Map(e) = &mut self.objects[idx] {
-                return Ok(e.remove(pos).1);
+            if let HeapObject::Map(m) = &mut self.objects[idx] {
+                let removed = m.entries.remove(pos).1;
+                if !m.index.is_empty() {
+                    if m.entries.len() <= RED_MAP_INDEX_THRESHOLD {
+                        m.index.clear();
+                        m.tombstones = 0;
+                    } else {
+                        let target = (pos as u32) + 1;
+                        let mut cleared = false;
+                        for slot in m.index.iter_mut() {
+                            let cur = *slot;
+                            if cur == 0 || cur == RED_MAP_TOMBSTONE {
+                                continue;
+                            }
+                            if cur == target {
+                                *slot = RED_MAP_TOMBSTONE;
+                                m.tombstones += 1;
+                                cleared = true;
+                            } else if cur > target {
+                                *slot = cur - 1;
+                            }
+                        }
+                        if !cleared || m.tombstones > m.entries.len() / 2 {
+                            m.index.clear();
+                            m.tombstones = 0;
+                        }
+                    }
+                }
+                return Ok(removed);
             }
         }
         Ok(RedValue::nil())
@@ -1096,6 +1495,9 @@ impl ActorHeap {
     }
 
     fn detach_depth(&self, v: RedValue, depth: usize) -> Result<DetachedValue, HeapError> {
+        if let Some(f) = v.as_flonum() {
+            return Ok(DetachedValue::Float(f));
+        }
         if !v.is_heap_handle() {
             return Ok(DetachedValue::Imm(v.0));
         }
@@ -1117,9 +1519,9 @@ impl ActorHeap {
                 }
                 Ok(DetachedValue::Array(out))
             }
-            HeapObject::Map(entries) => {
-                let mut out = Vec::with_capacity(entries.len());
-                for &(k, val) in entries {
+            HeapObject::Map(map) => {
+                let mut out = Vec::with_capacity(map.entries.len());
+                for &(k, val) in &map.entries {
                     out.push((
                         self.detach_depth(k, depth + 1)?,
                         self.detach_depth(val, depth + 1)?,
@@ -1248,11 +1650,13 @@ impl ActorHeap {
                         *item = copy_val(*item, &mut old_objs, &mut fwd, &mut new_objs);
                     }
                 }
-                HeapObject::Map(entries) => {
-                    for (k, v) in entries.iter_mut() {
+                HeapObject::Map(map) => {
+                    for (k, v) in map.entries.iter_mut() {
                         *k = copy_val(*k, &mut old_objs, &mut fwd, &mut new_objs);
                         *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
                     }
+                    map.index.clear();
+                    map.tombstones = 0;
                 }
                 HeapObject::Object { fields, .. } => {
                     for (_, v) in fields.iter_mut() {

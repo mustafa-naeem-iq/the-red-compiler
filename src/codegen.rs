@@ -13,7 +13,7 @@ pub struct RegAllocPlan {
     pub frame_bytes: usize,
 }
 
-const AARCH64_CALLEE_SAVED: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+const AARCH64_CALLEE_SAVED: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27];
 const X86_64_CALLEE_SAVED: &[u8] = &[3, 12, 13, 14, 15]; // rbx, r12, r13, r14, r15
 
 pub fn allocate_registers(func: &IrFunction, phys_pool: &[u8]) -> RegAllocPlan {
@@ -67,6 +67,8 @@ pub fn allocate_registers(func: &IrFunction, phys_pool: &[u8]) -> RegAllocPlan {
             Inst::Add { dst, lhs, rhs }
             | Inst::Sub { dst, lhs, rhs }
             | Inst::Mul { dst, lhs, rhs }
+            | Inst::Div { dst, lhs, rhs }
+            | Inst::Mod { dst, lhs, rhs }
             | Inst::BitAnd { dst, lhs, rhs }
             | Inst::BitOr { dst, lhs, rhs } => {
                 bump(dst);
@@ -267,6 +269,7 @@ mod aarch64 {
     }
 
     fn emit_epilogue(out: &mut Vec<u8>, frame_bytes: usize, saved_regs: &[u8]) {
+        ldr_sp(out, 28, 0);
         for (i, &reg) in saved_regs.iter().enumerate() {
             ldr_sp(out, reg, (3 + i) * 8);
         }
@@ -298,7 +301,8 @@ mod aarch64 {
             mov_imm64(&mut out, 11, frame_bytes as u64);
             emit_u32(&mut out, 0xCB2B_63FF); // sub sp, sp, x11, uxtx
         }
-        str_sp(&mut out, 0, 0);
+        str_sp(&mut out, 28, 0);
+        mov_reg(&mut out, 28, 0);
         str_sp(&mut out, 1, 8);
         str_sp(&mut out, 2, 16);
         for (i, &reg) in plan.saved_regs.iter().enumerate() {
@@ -309,11 +313,10 @@ mod aarch64 {
             match *inst {
                 Inst::Param { dst, index } => {
                     if index == 2 {
-                        ldr_sp(&mut out, 9, 0); // ctx
                         match loc(dst) {
-                            VRegLoc::Reg(r) => ldr_base(&mut out, r, 9, 40),
+                            VRegLoc::Reg(r) => ldr_base(&mut out, r, 28, 40),
                             VRegLoc::StackOffset(off) => {
-                                ldr_base(&mut out, 9, 9, 40);
+                                ldr_base(&mut out, 9, 28, 40);
                                 str_sp(&mut out, 9, off);
                             }
                         }
@@ -352,6 +355,34 @@ mod aarch64 {
                 }
                 Inst::Mul { dst, lhs, rhs } => {
                     emit_binop(&mut out, 0x9B00_7C00, loc(dst), loc(lhs), loc(rhs));
+                }
+                Inst::Div { dst, lhs, rhs } => {
+                    emit_binop(&mut out, 0x9AC0_0C00, loc(dst), loc(lhs), loc(rhs));
+                }
+                Inst::Mod { dst, lhs, rhs } => {
+                    let lh = ensure_reg(&mut out, loc(lhs), 9);
+                    let rh = ensure_reg(&mut out, loc(rhs), 10);
+                    let d = match loc(dst) {
+                        VRegLoc::Reg(r) => r,
+                        VRegLoc::StackOffset(_) => 9,
+                    };
+                    // x11 = sdiv(lh, rh)
+                    emit_u32(
+                        &mut out,
+                        0x9AC0_0C00 | ((rh as u32) << 16) | ((lh as u32) << 5) | 11,
+                    );
+                    // d = msub(x11, rh, lh) = lh - x11 * rh
+                    emit_u32(
+                        &mut out,
+                        0x9B00_8000
+                            | ((rh as u32) << 16)
+                            | ((lh as u32) << 10)
+                            | (11u32 << 5)
+                            | (d as u32),
+                    );
+                    if let VRegLoc::StackOffset(off) = loc(dst) {
+                        str_sp(&mut out, 9, off);
+                    }
                 }
                 Inst::BitAnd { dst, lhs, rhs } => {
                     emit_binop(&mut out, 0x8A00_0000, loc(dst), loc(lhs), loc(rhs));
@@ -532,7 +563,7 @@ mod aarch64 {
                     arg0,
                     arg1,
                 } => {
-                    ldr_sp(&mut out, 0, 0); // ctx
+                    mov_reg(&mut out, 0, 28); // ctx
                     match loc(arg0) {
                         VRegLoc::Reg(r) => mov_reg(&mut out, 1, r),
                         VRegLoc::StackOffset(off) => ldr_sp(&mut out, 1, off),
@@ -541,10 +572,14 @@ mod aarch64 {
                         VRegLoc::Reg(r) => mov_reg(&mut out, 2, r),
                         VRegLoc::StackOffset(off) => ldr_sp(&mut out, 2, off),
                     }
-                    ldr_base(&mut out, 9, 0, 8); // x9 = ctx->rt_helpers
-                    mov_imm64(&mut out, 10, (helper_idx as u64) * 8);
-                    emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
-                    ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
+                    ldr_base(&mut out, 9, 28, 8); // x9 = ctx->rt_helpers
+                    if (helper_idx as usize) < 4096 {
+                        ldr_base(&mut out, 11, 9, (helper_idx as usize) * 8);
+                    } else {
+                        mov_imm64(&mut out, 10, (helper_idx as u64) * 8);
+                        emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
+                        ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
+                    }
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
                     store_loc(&mut out, 0, loc(dst));
                 }
@@ -554,7 +589,7 @@ mod aarch64 {
                     arg0,
                     arg1,
                 } => {
-                    ldr_sp(&mut out, 0, 0); // ctx
+                    mov_reg(&mut out, 0, 28); // ctx
                     match loc(arg0) {
                         VRegLoc::Reg(r) => mov_reg(&mut out, 1, r),
                         VRegLoc::StackOffset(off) => ldr_sp(&mut out, 1, off),
@@ -563,26 +598,29 @@ mod aarch64 {
                         VRegLoc::Reg(r) => mov_reg(&mut out, 2, r),
                         VRegLoc::StackOffset(off) => ldr_sp(&mut out, 2, off),
                     }
-                    ldr_base(&mut out, 9, 0, 0); // x9 = ctx->dispatch_base
-                    mov_imm64(&mut out, 10, (slot_id as u64) * 8);
-                    emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
-                    ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
+                    ldr_base(&mut out, 9, 28, 0); // x9 = ctx->dispatch_base
+                    if (slot_id as usize) < 4096 {
+                        ldr_base(&mut out, 11, 9, (slot_id as usize) * 8);
+                    } else {
+                        mov_imm64(&mut out, 10, (slot_id as u64) * 8);
+                        emit_u32(&mut out, 0x8B0A_0129); // add x9, x9, x10
+                        ldr_base(&mut out, 11, 9, 0); // x11 = *(x9)
+                    }
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
                     store_loc(&mut out, 0, loc(dst));
                 }
                 Inst::Reduce { cost } => {
                     has_guards = true;
-                    ldr_sp(&mut out, 9, 0); // x9 = ctx
-                    ldr_base(&mut out, 10, 9, 56); // x10 = ctx->reductions
+                    ldr_base(&mut out, 10, 28, 56); // x10 = ctx->reductions
                     emit_u32(&mut out, 0xF100_014A | (((cost as u32) & 0xFFF) << 10)); // subs x10, x10, #cost
-                    str_base(&mut out, 10, 9, 56);
+                    str_base(&mut out, 10, 28, 56);
                     let skip_pos = out.len();
                     emit_u32(&mut out, 0);
                     // Slow path: ctx->yield_trampoline(ctx, 0, 0)
-                    mov_reg(&mut out, 0, 9);
+                    mov_reg(&mut out, 0, 28);
                     mov_imm64(&mut out, 1, 0);
                     mov_imm64(&mut out, 2, 0);
-                    ldr_base(&mut out, 11, 9, 64);
+                    ldr_base(&mut out, 11, 28, 64);
                     emit_u32(&mut out, 0xD63F_0160); // blr x11
                     let abort_pos = out.len();
                     emit_u32(&mut out, 0);
@@ -610,10 +648,10 @@ mod aarch64 {
 
         let deopt_off = out.len();
         if has_guards {
-            ldr_sp(&mut out, 0, 0); // ctx
+            mov_reg(&mut out, 0, 28); // ctx
             ldr_sp(&mut out, 1, 8); // orig_a
             ldr_sp(&mut out, 2, 16); // orig_b
-            ldr_base(&mut out, 11, 0, 32); // ctx->deopt_trampoline (offset 0x20)
+            ldr_base(&mut out, 11, 28, 32); // ctx->deopt_trampoline (offset 0x20)
             emit_u32(&mut out, 0xD63F_0160); // blr x11
             emit_epilogue(&mut out, frame_bytes, &plan.saved_regs);
         }
@@ -759,6 +797,14 @@ mod x86_64 {
         store_reg_to_loc(out, 0, dst);
     }
 
+    fn emit_div_mod(out: &mut Vec<u8>, is_mod: bool, dst: VRegLoc, lhs: VRegLoc, rhs: VRegLoc) {
+        move_loc_to_reg(out, lhs, 0); // rax = lhs
+        let rh = load_to_reg(out, rhs, 1); // rcx if spilled
+        out.extend_from_slice(&[0x48, 0x99]); // cqo
+        out.extend_from_slice(&[rex(0, 0, rh), 0xF7, modrm_reg(7, rh)]); // idiv rh
+        store_reg_to_loc(out, if is_mod { 2 } else { 0 }, dst);
+    }
+
     fn emit_cmp(out: &mut Vec<u8>, lhs: VRegLoc, rhs: VRegLoc) {
         let lh = load_to_reg(out, lhs, 0);
         let rh = load_to_reg(out, rhs, 1);
@@ -836,6 +882,12 @@ mod x86_64 {
                 }
                 Inst::Mul { dst, lhs, rhs } => {
                     emit_mul(&mut out, loc(dst), loc(lhs), loc(rhs));
+                }
+                Inst::Div { dst, lhs, rhs } => {
+                    emit_div_mod(&mut out, false, loc(dst), loc(lhs), loc(rhs));
+                }
+                Inst::Mod { dst, lhs, rhs } => {
+                    emit_div_mod(&mut out, true, loc(dst), loc(lhs), loc(rhs));
                 }
                 Inst::BitAnd { dst, lhs, rhs } => {
                     emit_alu_op(&mut out, 0x21, loc(dst), loc(lhs), loc(rhs));

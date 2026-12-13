@@ -123,6 +123,9 @@ pub const ACTOR_HELPER_NODE_CONNECT: u16 = 93;
 pub const ACTOR_HELPER_WHEREIS_REMOTE: u16 = 94;
 pub const ACTOR_HELPER_NODE_SELF: u16 = 95;
 pub const ACTOR_HELPER_NODES: u16 = 96;
+pub const ACTOR_HELPER_OBJ_NEW_SIZED: u16 = 97;
+pub const ACTOR_HELPER_OBJ_GET_SLOT: u16 = 98;
+pub const ACTOR_HELPER_OBJ_SET_SLOT: u16 = 99;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -229,7 +232,9 @@ impl ReceiveFilter {
         if rv.is_nil() {
             return Ok(Self::Any);
         }
-        let detached = if rv.is_heap_handle() && heap.get(rv).is_some() {
+        let detached = if let Some(f) = rv.as_flonum() {
+            DetachedValue::Float(f)
+        } else if rv.is_heap_handle() && heap.get(rv).is_some() {
             heap.detach(rv).map_err(|_| ())?
         } else {
             DetachedValue::Imm(raw)
@@ -451,7 +456,9 @@ fn decode_actor_id(raw: i64) -> Option<ActorId> {
 
 fn detach_value_for_send(e: &ActorExecCtx, val: i64) -> Result<DetachedValue, ()> {
     let rv = RedValue(val);
-    if rv.is_heap_handle() && e.heap.get(rv).is_some() {
+    if let Some(f) = rv.as_flonum() {
+        Ok(DetachedValue::Float(f))
+    } else if rv.is_heap_handle() && e.heap.get(rv).is_some() {
         e.heap.detach(rv).map_err(|_| ())
     } else {
         Ok(DetachedValue::Imm(val))
@@ -705,6 +712,56 @@ unsafe extern "C" fn helper_obj_set_field(ctx: *mut VmContext, obj: i64, field_r
     let field_id = decode_sym_or_id(field_raw);
     e.heap
         .obj_set_field(RedValue(obj), field_id, RedValue(val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_obj_new_sized(
+    ctx: *mut VmContext,
+    class_raw: i64,
+    shape_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let class_id = decode_sym_or_id(class_raw);
+    let Some(shape_i) = RedValue(shape_raw).as_int() else {
+        return fail_actor(ctx, e, -9);
+    };
+    if shape_i < 0 || shape_i > u32::MAX as i64 {
+        return fail_actor(ctx, e, -9);
+    }
+    e.heap
+        .alloc_object_with_shape(class_id, shape_i as u32)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_obj_get_slot(ctx: *mut VmContext, obj: i64, slot_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(slot_idx) = RedValue(slot_raw).as_int() else {
+        return fail_actor(ctx, e, -9);
+    };
+    if slot_idx < 0 {
+        return fail_actor(ctx, e, -9);
+    }
+    e.heap
+        .obj_get_slot(RedValue(obj), slot_idx as usize)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+}
+
+unsafe extern "C" fn helper_obj_set_slot(ctx: *mut VmContext, obj: i64, slot_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(val) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    let Some(slot_idx) = RedValue(slot_raw).as_int() else {
+        return fail_actor(ctx, e, -9);
+    };
+    if slot_idx < 0 {
+        return fail_actor(ctx, e, -9);
+    }
+    e.heap
+        .obj_set_slot(RedValue(obj), slot_idx as usize, RedValue(val))
         .map(|rv| rv.0)
         .unwrap_or_else(|_| fail_actor(ctx, e, -9))
 }
@@ -1700,7 +1757,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 97] = [
+        let helpers: [SlotFn; 100] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1798,6 +1855,9 @@ impl ActorSystem {
             helper_whereis_remote,
             helper_node_self,
             helper_nodes,
+            helper_obj_new_sized,
+            helper_obj_get_slot,
+            helper_obj_set_slot,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);

@@ -16,7 +16,8 @@ use crate::actor::{
     ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES, ACTOR_HELPER_MONITOR,
     ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_NODES,
     ACTOR_HELPER_NODE_CONNECT, ACTOR_HELPER_NODE_SELF, ACTOR_HELPER_OBJ_CLASS,
-    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
+    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_GET_SLOT, ACTOR_HELPER_OBJ_NEW,
+    ACTOR_HELPER_OBJ_NEW_SIZED, ACTOR_HELPER_OBJ_SET_FIELD, ACTOR_HELPER_OBJ_SET_SLOT,
     ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
     ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RECV_TRY,
     ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
@@ -35,7 +36,7 @@ use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::slab::CoatQuality;
 use crate::value::{
-    intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
+    intern_shape, intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2471,6 +2472,488 @@ fn flatten_class_methods(
     Ok(ordered)
 }
 
+#[derive(Clone, Debug)]
+struct ClassShapeLayout {
+    shape_id: u32,
+    field_slots: HashMap<String, usize>,
+    field_syms: Vec<u32>,
+}
+
+fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    match expr {
+        Expr::Ivar(name) => {
+            if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Array(items) | Expr::Yield(items) => {
+            for e in items {
+                collect_ivars_in_expr(e, seen, out);
+            }
+        }
+        Expr::Hash(entries) => {
+            for (k, v) in entries {
+                collect_ivars_in_expr(k, seen, out);
+                collect_ivars_in_expr(v, seen, out);
+            }
+        }
+        Expr::Unary(_, inner) => collect_ivars_in_expr(inner, seen, out),
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            collect_ivars_in_expr(l, seen, out);
+            collect_ivars_in_expr(r, seen, out);
+        }
+        Expr::Call {
+            args,
+            block,
+            block_arg,
+            ..
+        } => {
+            for a in args {
+                collect_ivars_in_expr(a, seen, out);
+            }
+            if let Some(b) = block {
+                collect_ivars_in_stmts(&b.body, seen, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_ivars_in_expr(ba, seen, out);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            args,
+            block,
+            block_arg,
+            ..
+        } => {
+            collect_ivars_in_expr(receiver, seen, out);
+            for a in args {
+                collect_ivars_in_expr(a, seen, out);
+            }
+            if let Some(b) = block {
+                collect_ivars_in_stmts(&b.body, seen, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_ivars_in_expr(ba, seen, out);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_ivars_in_stmts(body, seen, out),
+        Expr::NewObject { args, .. } => {
+            for a in args {
+                collect_ivars_in_expr(a, seen, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_ivars_in_expr(cond, seen, out);
+            collect_ivars_in_stmts(then_body, seen, out);
+            collect_ivars_in_stmts(else_body, seen, out);
+        }
+        Expr::Case {
+            subject,
+            whens,
+            else_body,
+        } => {
+            collect_ivars_in_expr(subject, seen, out);
+            for (pats, body) in whens {
+                for p in pats {
+                    collect_ivars_in_expr(p, seen, out);
+                }
+                collect_ivars_in_stmts(body, seen, out);
+            }
+            collect_ivars_in_stmts(else_body, seen, out);
+        }
+        Expr::Begin {
+            body,
+            rescue_body,
+            ensure_body,
+            ..
+        } => {
+            collect_ivars_in_stmts(body, seen, out);
+            collect_ivars_in_stmts(rescue_body, seen, out);
+            collect_ivars_in_stmts(ensure_body, seen, out);
+        }
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::Nil
+        | Expr::Sym(_)
+        | Expr::Const(_)
+        | Expr::Str(_)
+        | Expr::Var(_)
+        | Expr::SelfRef
+        | Expr::BlockGiven => {}
+    }
+}
+
+fn collect_ivars_in_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::IvarAssign { name, value } | Stmt::IvarCompoundAssign { name, value, .. } => {
+                if seen.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+                collect_ivars_in_expr(value, seen, out);
+            }
+            Stmt::Assign { value, .. } | Stmt::CompoundAssign { value, .. } => {
+                collect_ivars_in_expr(value, seen, out);
+            }
+            Stmt::IndexAssign { target, key, value } => {
+                collect_ivars_in_expr(target, seen, out);
+                collect_ivars_in_expr(key, seen, out);
+                collect_ivars_in_expr(value, seen, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_ivars_in_expr(cond, seen, out);
+                collect_ivars_in_stmts(then_body, seen, out);
+                collect_ivars_in_stmts(else_body, seen, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_ivars_in_expr(cond, seen, out);
+                collect_ivars_in_stmts(body, seen, out);
+            }
+            Stmt::Raise(e) | Stmt::Expr(e) => collect_ivars_in_expr(e, seen, out),
+            Stmt::Return(Some(e)) => collect_ivars_in_expr(e, seen, out),
+            Stmt::Return(None) | Stmt::Break | Stmt::Next => {}
+        }
+    }
+}
+
+fn resolve_class_ivar_order(
+    class_name: &str,
+    class_map: &HashMap<String, &ClassDef>,
+    cache: &mut HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    if let Some(ordered) = cache.get(class_name) {
+        return ordered.clone();
+    }
+    let Some(cdef) = class_map.get(class_name) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    if let Some(parent_name) = &cdef.parent {
+        for iv in resolve_class_ivar_order(parent_name, class_map, cache) {
+            if seen.insert(iv.clone()) {
+                ordered.push(iv);
+            }
+        }
+    }
+    for m in &cdef.methods {
+        for p in &m.params {
+            if let Some(d) = &p.default {
+                collect_ivars_in_expr(d, &mut seen, &mut ordered);
+            }
+        }
+        collect_ivars_in_stmts(&m.body, &mut seen, &mut ordered);
+    }
+    cache.insert(class_name.to_string(), ordered.clone());
+    ordered
+}
+
+fn compute_class_shapes(prog: &Program) -> HashMap<String, ClassShapeLayout> {
+    let class_map: HashMap<String, &ClassDef> =
+        prog.classes.iter().map(|c| (c.name.clone(), c)).collect();
+    let mut cache = HashMap::new();
+    let mut layouts = HashMap::new();
+    for c in &prog.classes {
+        let ivars = resolve_class_ivar_order(&c.name, &class_map, &mut cache);
+        let mut field_slots = HashMap::with_capacity(ivars.len());
+        let mut field_syms = Vec::with_capacity(ivars.len());
+        for (idx, iv) in ivars.into_iter().enumerate() {
+            field_syms.push(intern_symbol(&iv));
+            field_slots.insert(iv, idx);
+        }
+        let shape_id = intern_shape(&field_syms);
+        layouts.insert(
+            c.name.clone(),
+            ClassShapeLayout {
+                shape_id,
+                field_slots,
+                field_syms,
+            },
+        );
+    }
+    layouts
+}
+
+fn expr_is_known_int_static(expr: &Expr, known_ints: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Int(_) => true,
+        Expr::Var(name) => known_ints.contains(name),
+        Expr::Unary(UnaryOp::Neg, inner) => expr_is_known_int_static(inner, known_ints),
+        Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, lhs, rhs) => {
+            expr_is_known_int_static(lhs, known_ints) && expr_is_known_int_static(rhs, known_ints)
+        }
+        _ => false,
+    }
+}
+
+struct KnownIntScan<'a> {
+    excluded: &'a HashSet<String>,
+    bad: HashSet<String>,
+    assigns: Vec<(String, &'a Expr, Option<BinOp>)>,
+}
+
+impl<'a> KnownIntScan<'a> {
+    fn scan_expr(&mut self, expr: &'a Expr, assigned: &mut HashSet<String>) {
+        match expr {
+            Expr::Var(name) => {
+                if !assigned.contains(name) {
+                    self.bad.insert(name.clone());
+                }
+            }
+            Expr::Array(items) | Expr::Yield(items) => {
+                for e in items {
+                    self.scan_expr(e, assigned);
+                }
+            }
+            Expr::Hash(entries) => {
+                for (k, v) in entries {
+                    self.scan_expr(k, assigned);
+                    self.scan_expr(v, assigned);
+                }
+            }
+            Expr::Unary(_, inner) => self.scan_expr(inner, assigned),
+            Expr::Binary(op, l, r) => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    self.scan_expr(l, assigned);
+                    let mut branch_a = assigned.clone();
+                    self.scan_expr(r, &mut branch_a);
+                } else {
+                    self.scan_expr(l, assigned);
+                    self.scan_expr(r, assigned);
+                }
+            }
+            Expr::Index(l, r) => {
+                self.scan_expr(l, assigned);
+                self.scan_expr(r, assigned);
+            }
+            Expr::Call {
+                args,
+                block,
+                block_arg,
+                ..
+            } => {
+                for a in args {
+                    self.scan_expr(a, assigned);
+                }
+                if let Some(ba) = block_arg {
+                    self.scan_expr(ba, assigned);
+                }
+                if let Some(b) = block {
+                    for p in &b.params {
+                        self.bad.insert(p.name.clone());
+                    }
+                    let mut sub = assigned.clone();
+                    self.scan_stmts(&b.body, &mut sub);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                args,
+                block,
+                block_arg,
+                ..
+            } => {
+                self.scan_expr(receiver, assigned);
+                for a in args {
+                    self.scan_expr(a, assigned);
+                }
+                if let Some(ba) = block_arg {
+                    self.scan_expr(ba, assigned);
+                }
+                if let Some(b) = block {
+                    for p in &b.params {
+                        self.bad.insert(p.name.clone());
+                    }
+                    let mut sub = assigned.clone();
+                    self.scan_stmts(&b.body, &mut sub);
+                }
+            }
+            Expr::Lambda { params, body, .. } => {
+                for p in params {
+                    self.bad.insert(p.name.clone());
+                }
+                let mut sub = assigned.clone();
+                self.scan_stmts(body, &mut sub);
+            }
+            Expr::NewObject { args, .. } => {
+                for a in args {
+                    self.scan_expr(a, assigned);
+                }
+            }
+            Expr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.scan_expr(cond, assigned);
+                let mut then_a = assigned.clone();
+                self.scan_stmts(then_body, &mut then_a);
+                let mut else_a = assigned.clone();
+                self.scan_stmts(else_body, &mut else_a);
+                for k in then_a.intersection(&else_a) {
+                    assigned.insert(k.clone());
+                }
+            }
+            Expr::Case {
+                subject,
+                whens,
+                else_body,
+            } => {
+                self.scan_expr(subject, assigned);
+                for (pats, body) in whens {
+                    for p in pats {
+                        self.scan_expr(p, assigned);
+                    }
+                    let mut sub = assigned.clone();
+                    self.scan_stmts(body, &mut sub);
+                }
+                let mut sub_else = assigned.clone();
+                self.scan_stmts(else_body, &mut sub_else);
+            }
+            Expr::Begin {
+                body,
+                rescue_var,
+                rescue_body,
+                ensure_body,
+            } => {
+                if let Some(rv) = rescue_var {
+                    self.bad.insert(rv.clone());
+                }
+                let mut b_a = assigned.clone();
+                self.scan_stmts(body, &mut b_a);
+                let mut r_a = assigned.clone();
+                self.scan_stmts(rescue_body, &mut r_a);
+                let mut e_a = assigned.clone();
+                self.scan_stmts(ensure_body, &mut e_a);
+            }
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bool(_)
+            | Expr::Nil
+            | Expr::Sym(_)
+            | Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::Ivar(_)
+            | Expr::SelfRef
+            | Expr::BlockGiven => {}
+        }
+    }
+
+    fn scan_stmts(&mut self, stmts: &'a [Stmt], assigned: &mut HashSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Assign { name, value } => {
+                    self.scan_expr(value, assigned);
+                    self.assigns.push((name.clone(), value, None));
+                    if !self.excluded.contains(name) {
+                        assigned.insert(name.clone());
+                    }
+                }
+                Stmt::CompoundAssign { name, op, value } => {
+                    if !assigned.contains(name) {
+                        self.bad.insert(name.clone());
+                    }
+                    self.scan_expr(value, assigned);
+                    self.assigns.push((name.clone(), value, Some(*op)));
+                }
+                Stmt::IvarAssign { value, .. } | Stmt::IvarCompoundAssign { value, .. } => {
+                    self.scan_expr(value, assigned);
+                }
+                Stmt::IndexAssign { target, key, value } => {
+                    self.scan_expr(target, assigned);
+                    self.scan_expr(key, assigned);
+                    self.scan_expr(value, assigned);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.scan_expr(cond, assigned);
+                    let mut then_a = assigned.clone();
+                    self.scan_stmts(then_body, &mut then_a);
+                    let mut else_a = assigned.clone();
+                    self.scan_stmts(else_body, &mut else_a);
+                    for k in then_a.intersection(&else_a) {
+                        assigned.insert(k.clone());
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    self.scan_expr(cond, assigned);
+                    let mut loop_a = assigned.clone();
+                    self.scan_stmts(body, &mut loop_a);
+                }
+                Stmt::Raise(e) | Stmt::Expr(e) => self.scan_expr(e, assigned),
+                Stmt::Return(Some(e)) => self.scan_expr(e, assigned),
+                Stmt::Return(None) | Stmt::Break | Stmt::Next => {}
+            }
+        }
+    }
+}
+
+fn compute_known_int_locals(
+    stmts: &[Stmt],
+    params: &[ParamSpec],
+    block_param: Option<&str>,
+    boxed_vars: &HashSet<String>,
+) -> HashSet<String> {
+    let mut excluded = boxed_vars.clone();
+    excluded.insert("self".to_string());
+    for p in params {
+        excluded.insert(p.name.clone());
+    }
+    if let Some(bp) = block_param {
+        excluded.insert(bp.to_string());
+    }
+
+    let mut scanner = KnownIntScan {
+        excluded: &excluded,
+        bad: HashSet::new(),
+        assigns: Vec::new(),
+    };
+    let mut assigned = HashSet::new();
+    scanner.scan_stmts(stmts, &mut assigned);
+
+    let mut known: HashSet<String> = scanner
+        .assigns
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .filter(|n| !excluded.contains(n) && !scanner.bad.contains(n))
+        .collect();
+
+    loop {
+        let prev = known.clone();
+        known.retain(|cand| {
+            scanner.assigns.iter().all(|(name, rhs, compound_op)| {
+                if name != cand {
+                    return true;
+                }
+                let op_ok = compound_op.is_none_or(|op| {
+                    matches!(
+                        op,
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                    )
+                });
+                op_ok && expr_is_known_int_static(rhs, &prev)
+            })
+        });
+        if known.len() == prev.len() {
+            break;
+        }
+    }
+
+    known
+}
+
 fn resolve_program_classes(prog: &mut Program) -> Result<(), RubyFrontendError> {
     let mut module_map = HashMap::new();
     for m in &prog.modules {
@@ -2504,10 +2987,20 @@ fn resolve_program_classes(prog: &mut Program) -> Result<(), RubyFrontendError> 
     Ok(())
 }
 
-fn compute_program_salt(prog: &Program) -> Vec<u8> {
+fn compute_program_salt(
+    prog: &Program,
+    class_shapes: &HashMap<String, ClassShapeLayout>,
+) -> Vec<u8> {
     let mut syms = Vec::new();
+    let mut out = Vec::new();
     for c in &prog.classes {
         syms.push((c.name.clone(), intern_symbol(&c.name)));
+        if let Some(shape) = class_shapes.get(&c.name) {
+            out.extend_from_slice(&shape.shape_id.to_le_bytes());
+            for &fsym in &shape.field_syms {
+                out.extend_from_slice(&fsym.to_le_bytes());
+            }
+        }
         for m in &c.methods {
             collect_symbols_in_fn(m, &mut syms);
         }
@@ -2517,7 +3010,7 @@ fn compute_program_salt(prog: &Program) -> Vec<u8> {
     }
     collect_symbols_in_stmts(&prog.top_level, &mut syms);
 
-    let mut out = Vec::with_capacity(syms.len() * 8);
+    out.reserve(syms.len() * 8);
     for (_, id) in syms {
         out.extend_from_slice(&id.to_le_bytes());
     }
@@ -4000,6 +4493,7 @@ struct SlotLayout {
     slot_names: Vec<String>,
     fn_sigs: HashMap<String, FnSig>,
     class_sigs: HashMap<(String, String), FnSig>,
+    class_shapes: HashMap<String, ClassShapeLayout>,
     method_dispatch: HashMap<String, Vec<(u32, FnSig)>>,
     entry_slot: SlotId,
     closures: Vec<ClosurePlan>,
@@ -4077,10 +4571,13 @@ fn build_slot_layout(
         closure_slots.push(sid);
     }
 
+    let class_shapes = compute_class_shapes(prog);
+
     Ok(SlotLayout {
         slot_names,
         fn_sigs,
         class_sigs,
+        class_shapes,
         method_dispatch,
         entry_slot,
         closures: analysis.closures,
@@ -4103,6 +4600,7 @@ struct FnLowerer<'a> {
     b: IrBuilder,
     locals: HashMap<String, VReg>,
     boxed_locals: HashSet<String>,
+    known_ints: HashSet<String>,
     var_classes: HashMap<String, String>,
     current_class: Option<String>,
     loop_stack: Vec<LoopFrame>,
@@ -4141,6 +4639,7 @@ impl<'a> FnLowerer<'a> {
             b,
             locals: HashMap::new(),
             boxed_locals: HashSet::new(),
+            known_ints: HashSet::new(),
             var_classes: HashMap::new(),
             current_class,
             loop_stack: Vec::new(),
@@ -4432,14 +4931,13 @@ impl<'a> FnLowerer<'a> {
         then_body: &[Stmt],
         else_body: &[Stmt],
     ) -> Result<VReg, RubyFrontendError> {
-        let cond_v = self.lower_expr(cond)?;
         let l_then = self.b.new_label();
         let l_else = self.b.new_label();
         let l_end = self.b.new_label();
         let res = self.b.new_vreg();
         self.b.mov(res, self.nil);
 
-        self.branch_on_ruby_truthy(cond_v, l_then, l_else);
+        self.lower_cond_branch(cond, l_then, l_else)?;
 
         let before_vc = self.var_classes.clone();
 
@@ -4612,7 +5110,8 @@ impl<'a> FnLowerer<'a> {
             Stmt::CompoundAssign { name, op, value } => {
                 let lhs_v = self.read_local_var(name)?;
                 let rhs_v = self.lower_expr(value)?;
-                let res = self.lower_binop(*op, lhs_v, rhs_v, None)?;
+                let lhs_hint = Expr::Var(name.clone());
+                let res = self.lower_binop(*op, lhs_v, rhs_v, Some((&lhs_hint, value)))?;
                 self.write_local_var(name, res);
                 Ok(res)
             }
@@ -4623,11 +5122,18 @@ impl<'a> FnLowerer<'a> {
                     )));
                 };
                 let rv = self.lower_expr(value)?;
-                let fld = self
-                    .b
-                    .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
-                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
-                self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
+                if let Some(slot_idx) = self.current_ivar_slot(name) {
+                    let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
+                    self.b
+                        .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
+                } else {
+                    let fld = self
+                        .b
+                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
+                    self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
+                }
                 Ok(rv)
             }
             Stmt::IvarCompoundAssign { name, op, value } => {
@@ -4636,15 +5142,29 @@ impl<'a> FnLowerer<'a> {
                         "instance variable {name} used outside class method"
                     )));
                 };
-                let fld = self
-                    .b
-                    .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
-                let cur = self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld);
-                let rhs = self.lower_expr(value)?;
-                let res = self.lower_binop(*op, cur, rhs, None)?;
-                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, res, self.zero);
-                let _ = self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
-                Ok(res)
+                if let Some(slot_idx) = self.current_ivar_slot(name) {
+                    let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+                    let cur = self
+                        .b
+                        .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v);
+                    let rhs = self.lower_expr(value)?;
+                    let res = self.lower_binop(*op, cur, rhs, None)?;
+                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, res, self.zero);
+                    let _ = self
+                        .b
+                        .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
+                    Ok(res)
+                } else {
+                    let fld = self
+                        .b
+                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+                    let cur = self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld);
+                    let rhs = self.lower_expr(value)?;
+                    let res = self.lower_binop(*op, cur, rhs, None)?;
+                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, res, self.zero);
+                    let _ = self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
+                    Ok(res)
+                }
             }
             Stmt::IndexAssign { target, key, value } => {
                 let tv = self.lower_expr(target)?;
@@ -4665,8 +5185,7 @@ impl<'a> FnLowerer<'a> {
                 let before_vc = self.var_classes.clone();
 
                 self.b.bind_label(l_head);
-                let cv = self.lower_expr(cond)?;
-                self.branch_on_ruby_truthy(cv, l_body, l_exit);
+                self.lower_cond_branch(cond, l_body, l_exit)?;
 
                 self.b.bind_label(l_body);
                 self.loop_stack.push(LoopFrame {
@@ -4752,6 +5271,138 @@ impl<'a> FnLowerer<'a> {
         Ok(last)
     }
 
+    fn current_ivar_slot(&self, name: &str) -> Option<usize> {
+        let cls = self.current_class.as_deref()?;
+        self.layout
+            .class_shapes
+            .get(cls)
+            .and_then(|s| s.field_slots.get(name).copied())
+    }
+
+    fn expr_is_known_int(&self, expr: &Expr) -> bool {
+        expr_is_known_int_static(expr, &self.known_ints)
+    }
+
+    fn expr_is_known_imm_non_float(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Int(_) | Expr::Bool(_) | Expr::Nil | Expr::Sym(_) | Expr::Const(_) => true,
+            Expr::Var(name) => self.known_ints.contains(name),
+            Expr::Unary(UnaryOp::Neg, inner) => self.expr_is_known_int(inner),
+            Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, l, r) => {
+                self.expr_is_known_int(l) && self.expr_is_known_int(r)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_is_float_or_str(expr: &Expr) -> bool {
+        matches!(expr, Expr::Float(_) | Expr::Str(_))
+    }
+
+    fn lower_cond_branch(
+        &mut self,
+        cond: &Expr,
+        l_true: LabelId,
+        l_false: LabelId,
+    ) -> Result<(), RubyFrontendError> {
+        match cond {
+            Expr::Unary(UnaryOp::Not, inner) => self.lower_cond_branch(inner, l_false, l_true),
+            Expr::Binary(BinOp::And, lhs, rhs) => {
+                let l_rhs = self.b.new_label();
+                self.lower_cond_branch(lhs, l_rhs, l_false)?;
+                self.b.bind_label(l_rhs);
+                self.lower_cond_branch(rhs, l_true, l_false)
+            }
+            Expr::Binary(BinOp::Or, lhs, rhs) => {
+                let l_rhs = self.b.new_label();
+                self.lower_cond_branch(lhs, l_true, l_rhs)?;
+                self.b.bind_label(l_rhs);
+                self.lower_cond_branch(rhs, l_true, l_false)
+            }
+            Expr::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), lhs, rhs) => {
+                let lv = self.lower_expr(lhs)?;
+                let rv = self.lower_expr(rhs)?;
+                let (x, y, true_on_lt) = match op {
+                    BinOp::Lt => (lv, rv, true),
+                    BinOp::Gt => (rv, lv, true),
+                    BinOp::Le => (rv, lv, false),
+                    BinOp::Ge => (lv, rv, false),
+                    _ => unreachable!(),
+                };
+                if self.expr_is_known_int(lhs) && self.expr_is_known_int(rhs) {
+                    if true_on_lt {
+                        self.b.branch_lt(x, y, l_true, l_false);
+                    } else {
+                        self.b.branch_lt(x, y, l_false, l_true);
+                    }
+                    return Ok(());
+                }
+                if matches!(lhs.as_ref(), Expr::Float(_)) || matches!(rhs.as_ref(), Expr::Float(_))
+                {
+                    let raw_lt = self.b.call_helper(ACTOR_HELPER_RUBY_LT, x, y);
+                    if true_on_lt {
+                        self.b.branch_eq(raw_lt, self.v_true, l_true, l_false);
+                    } else {
+                        self.b.branch_eq(raw_lt, self.v_true, l_false, l_true);
+                    }
+                    return Ok(());
+                }
+                let and_bits = self.b.bit_and(x, y);
+                let tag_bits = self.b.bit_and(and_bits, self.one_raw);
+                let l_int = self.b.new_label();
+                let l_slow = self.b.new_label();
+                self.b.branch_eq(tag_bits, self.one_raw, l_int, l_slow);
+
+                self.b.bind_label(l_int);
+                if true_on_lt {
+                    self.b.branch_lt(x, y, l_true, l_false);
+                } else {
+                    self.b.branch_lt(x, y, l_false, l_true);
+                }
+
+                self.b.bind_label(l_slow);
+                let raw_lt = self.b.call_helper(ACTOR_HELPER_RUBY_LT, x, y);
+                if true_on_lt {
+                    self.b.branch_eq(raw_lt, self.v_true, l_true, l_false);
+                } else {
+                    self.b.branch_eq(raw_lt, self.v_true, l_false, l_true);
+                }
+                Ok(())
+            }
+            Expr::Binary(op @ (BinOp::Eq | BinOp::Ne), lhs, rhs) => {
+                let lv = self.lower_expr(lhs)?;
+                let rv = self.lower_expr(rhs)?;
+                let (eq_t, eq_f) = if matches!(op, BinOp::Eq) {
+                    (l_true, l_false)
+                } else {
+                    (l_false, l_true)
+                };
+                if self.expr_is_known_imm_non_float(lhs) && self.expr_is_known_imm_non_float(rhs) {
+                    self.b.branch_eq(lv, rv, eq_t, eq_f);
+                    return Ok(());
+                }
+                let and_bits = self.b.bit_and(lv, rv);
+                let tag_bits = self.b.bit_and(and_bits, self.one_raw);
+                let l_int = self.b.new_label();
+                let l_slow = self.b.new_label();
+                self.b.branch_eq(tag_bits, self.one_raw, l_int, l_slow);
+
+                self.b.bind_label(l_int);
+                self.b.branch_eq(lv, rv, eq_t, eq_f);
+
+                self.b.bind_label(l_slow);
+                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, lv, rv);
+                self.b.branch_eq(eq, self.v_true, eq_t, eq_f);
+                Ok(())
+            }
+            _ => {
+                let cv = self.lower_expr(cond)?;
+                self.branch_on_ruby_truthy(cv, l_true, l_false);
+                Ok(())
+            }
+        }
+    }
+
     fn lower_int_or_ruby_helper(
         &mut self,
         lhs: VReg,
@@ -4761,12 +5412,10 @@ impl<'a> FnLowerer<'a> {
         fast_op: impl FnOnce(&mut Self, VReg, VReg) -> VReg,
     ) -> VReg {
         if let Some((le, re)) = expr_hint {
-            if matches!(le, Expr::Int(_)) && matches!(re, Expr::Int(_)) {
+            if self.expr_is_known_int(le) && self.expr_is_known_int(re) {
                 return fast_op(self, lhs, rhs);
             }
-            if matches!(le, Expr::Float(_) | Expr::Str(_))
-                || matches!(re, Expr::Float(_) | Expr::Str(_))
-            {
+            if Self::expr_is_float_or_str(le) || Self::expr_is_float_or_str(re) {
                 return self.b.call_helper(helper_idx, lhs, rhs);
             }
         }
@@ -4792,6 +5441,130 @@ impl<'a> FnLowerer<'a> {
         out
     }
 
+    fn lower_div_mod(
+        &mut self,
+        is_mod: bool,
+        lhs: VReg,
+        rhs: VReg,
+        expr_hint: Option<(&Expr, &Expr)>,
+    ) -> VReg {
+        let helper_idx = if is_mod {
+            ACTOR_HELPER_INT_MOD
+        } else {
+            ACTOR_HELPER_RUBY_DIV
+        };
+        if let Some((le, re)) = expr_hint {
+            if Self::expr_is_float_or_str(le) || Self::expr_is_float_or_str(re) {
+                return self.b.call_helper(helper_idx, lhs, rhs);
+            }
+        }
+        let both_ints = expr_hint
+            .is_some_and(|(le, re)| self.expr_is_known_int(le) && self.expr_is_known_int(re));
+        let l_nz_check = self.b.new_label();
+        let l_fast = self.b.new_label();
+        let l_slow = self.b.new_label();
+        let l_done = self.b.new_label();
+        let out = self.b.new_vreg();
+
+        if both_ints {
+            self.b.branch_eq(rhs, self.one_raw, l_slow, l_fast);
+        } else {
+            let and_bits = self.b.bit_and(lhs, rhs);
+            let tag_bits = self.b.bit_and(and_bits, self.one_raw);
+            self.b.branch_eq(tag_bits, self.one_raw, l_nz_check, l_slow);
+
+            self.b.bind_label(l_nz_check);
+            self.b.branch_eq(rhs, self.one_raw, l_slow, l_fast);
+        }
+
+        self.b.bind_label(l_fast);
+        let a = self.b.sar_imm(lhs, 1);
+        let b = self.b.sar_imm(rhs, 1);
+        let raw_q = if is_mod {
+            self.b.rem(a, b)
+        } else {
+            self.b.div(a, b)
+        };
+        let shifted = self.b.shl_imm(raw_q, 1);
+        let tagged = self.b.bit_or(shifted, self.one_raw);
+        self.b.mov(out, tagged);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_slow);
+        let slow_v = self.b.call_helper(helper_idx, lhs, rhs);
+        self.b.mov(out, slow_v);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_done);
+        out
+    }
+
+    fn lower_eq(
+        &mut self,
+        lhs: VReg,
+        rhs: VReg,
+        expr_hint: Option<(&Expr, &Expr)>,
+        invert: bool,
+    ) -> VReg {
+        let (on_eq, on_ne) = if invert {
+            (self.v_false, self.v_true)
+        } else {
+            (self.v_true, self.v_false)
+        };
+        if let Some((le, re)) = expr_hint {
+            if self.expr_is_known_imm_non_float(le) && self.expr_is_known_imm_non_float(re) {
+                return self.b.select(SelectCond::Eq, lhs, rhs, on_eq, on_ne);
+            }
+        }
+        let l_check_non_heap = self.b.new_label();
+        let l_check_both_int = self.b.new_label();
+        let l_ret_eq = self.b.new_label();
+        let l_ret_ne = self.b.new_label();
+        let l_slow = self.b.new_label();
+        let l_done = self.b.new_label();
+        let out = self.b.new_vreg();
+
+        self.b
+            .branch_eq(lhs, rhs, l_check_non_heap, l_check_both_int);
+
+        self.b.bind_label(l_check_non_heap);
+        let mask7 = self.b.const_i64(0x7);
+        let tag7 = self.b.bit_and(lhs, mask7);
+        self.b.branch_eq(tag7, self.two_raw, l_slow, l_ret_eq);
+
+        self.b.bind_label(l_check_both_int);
+        let and_bits = self.b.bit_and(lhs, rhs);
+        let tag1 = self.b.bit_and(and_bits, self.one_raw);
+        self.b.branch_eq(tag1, self.one_raw, l_ret_ne, l_slow);
+
+        self.b.bind_label(l_ret_eq);
+        self.b.mov(out, on_eq);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_ret_ne);
+        self.b.mov(out, on_ne);
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_slow);
+        let slow_eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, lhs, rhs);
+        if invert {
+            let flipped = self.b.select(
+                SelectCond::Eq,
+                slow_eq,
+                self.v_true,
+                self.v_false,
+                self.v_true,
+            );
+            self.b.mov(out, flipped);
+        } else {
+            self.b.mov(out, slow_eq);
+        }
+        self.b.jump(l_done);
+
+        self.b.bind_label(l_done);
+        out
+    }
+
     fn lower_cmp(
         &mut self,
         lhs: VReg,
@@ -4807,7 +5580,7 @@ impl<'a> FnLowerer<'a> {
             (self.v_true, self.v_false)
         };
         if let Some((le, re)) = expr_hint {
-            if matches!(le, Expr::Int(_)) && matches!(re, Expr::Int(_)) {
+            if self.expr_is_known_int(le) && self.expr_is_known_int(re) {
                 return self.b.select(SelectCond::Lt, x, y, on_t, on_f);
             }
         }
@@ -4885,15 +5658,10 @@ impl<'a> FnLowerer<'a> {
                     this.b.bit_or(shifted, this.one_raw)
                 },
             )),
-            BinOp::Div => Ok(self.b.call_helper(ACTOR_HELPER_RUBY_DIV, lhs, rhs)),
-            BinOp::Mod => Ok(self.b.call_helper(ACTOR_HELPER_INT_MOD, lhs, rhs)),
-            BinOp::Eq => Ok(self.b.call_helper(ACTOR_HELPER_VAL_EQ, lhs, rhs)),
-            BinOp::Ne => {
-                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, lhs, rhs);
-                Ok(self
-                    .b
-                    .select(SelectCond::Eq, eq, self.v_true, self.v_false, self.v_true))
-            }
+            BinOp::Div => Ok(self.lower_div_mod(false, lhs, rhs, expr_hint)),
+            BinOp::Mod => Ok(self.lower_div_mod(true, lhs, rhs, expr_hint)),
+            BinOp::Eq => Ok(self.lower_eq(lhs, rhs, expr_hint, false)),
+            BinOp::Ne => Ok(self.lower_eq(lhs, rhs, expr_hint, true)),
             BinOp::Lt => Ok(self.lower_cmp(lhs, rhs, expr_hint, false, false)),
             BinOp::Le => Ok(self.lower_cmp(lhs, rhs, expr_hint, true, true)),
             BinOp::Gt => Ok(self.lower_cmp(lhs, rhs, expr_hint, true, false)),
@@ -4907,10 +5675,14 @@ impl<'a> FnLowerer<'a> {
         match expr {
             Expr::Int(n) => Ok(self.b.const_i64(RedValue::from_int(*n).0)),
             Expr::Float(f) => {
-                let bits = self.b.const_i64(f.to_bits() as i64);
-                Ok(self
-                    .b
-                    .call_helper(ACTOR_HELPER_FLOAT_FROM_BITS, bits, self.zero))
+                if let Some(rv) = RedValue::from_flonum(*f) {
+                    Ok(self.b.const_i64(rv.0))
+                } else {
+                    let bits = self.b.const_i64(f.to_bits() as i64);
+                    Ok(self
+                        .b
+                        .call_helper(ACTOR_HELPER_FLOAT_FROM_BITS, bits, self.zero))
+                }
             }
             Expr::Bool(true) => Ok(self.v_true),
             Expr::Bool(false) => Ok(self.v_false),
@@ -4952,10 +5724,17 @@ impl<'a> FnLowerer<'a> {
                         "instance variable {name} used outside class method"
                     )));
                 };
-                let fld = self
-                    .b
-                    .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
-                Ok(self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld))
+                if let Some(slot_idx) = self.current_ivar_slot(name) {
+                    let slot_v = self.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+                    Ok(self
+                        .b
+                        .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v))
+                } else {
+                    let fld = self
+                        .b
+                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+                    Ok(self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld))
+                }
             }
             Expr::Array(items) => {
                 let arr = self
@@ -4981,12 +5760,19 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Unary(UnaryOp::Neg, inner) => {
                 if let Expr::Float(f) = inner.as_ref() {
-                    let bits = self.b.const_i64((-f).to_bits() as i64);
+                    let neg_f = -f;
+                    if let Some(rv) = RedValue::from_flonum(neg_f) {
+                        return Ok(self.b.const_i64(rv.0));
+                    }
+                    let bits = self.b.const_i64(neg_f.to_bits() as i64);
                     return Ok(self
                         .b
                         .call_helper(ACTOR_HELPER_FLOAT_FROM_BITS, bits, self.zero));
                 }
                 let v = self.lower_expr(inner)?;
+                if self.expr_is_known_int(inner) {
+                    return Ok(self.b.sub(self.two_raw, v));
+                }
                 let tag_bit = self.b.bit_and(v, self.one_raw);
                 let l_int = self.b.new_label();
                 let l_float = self.b.new_label();
@@ -5114,7 +5900,19 @@ impl<'a> FnLowerer<'a> {
                 let cls_v = self
                     .b
                     .const_i64(RedValue::from_symbol(intern_symbol(class_name)).0);
-                let obj = self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero);
+                let obj = if let Some(shape) = self.layout.class_shapes.get(class_name) {
+                    if !shape.field_syms.is_empty() {
+                        let shape_v = self
+                            .b
+                            .const_i64(RedValue::from_int(shape.shape_id as i64).0);
+                        self.b
+                            .call_helper(ACTOR_HELPER_OBJ_NEW_SIZED, cls_v, shape_v)
+                    } else {
+                        self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
+                    }
+                } else {
+                    self.b.call_helper(ACTOR_HELPER_OBJ_NEW, cls_v, self.zero)
+                };
                 if let Some(init_sig) = self
                     .layout
                     .class_sigs
@@ -6397,6 +7195,14 @@ fn lower_function(
         }
     }
     lowerer.prebox_locals(&boxed_vars);
+    if !lowerer.coro_enabled {
+        lowerer.known_ints = compute_known_int_locals(
+            &def.body,
+            &def.params,
+            def.block_param.as_deref(),
+            &boxed_vars,
+        );
+    }
 
     lowerer.finish(&def.body)
 }
@@ -6516,8 +7322,8 @@ pub fn load_ruby_program(
     resolve_program_classes(&mut prog)?;
     hoist_program_receives(&mut prog);
     let analysis = assign_and_analyze_closures(&mut prog);
-    let salt = compute_program_salt(&prog);
     let layout = build_slot_layout(&prog, analysis)?;
+    let salt = compute_program_salt(&prog, &layout.class_shapes);
 
     let mut slot_defs: Vec<(SlotId, &str, SlotSource<'_>)> =
         Vec::with_capacity(layout.slot_names.len());
@@ -6580,6 +7386,10 @@ pub fn load_ruby_program(
                 let _ = lowerer.b.param(0);
                 let _ = lowerer.b.param(1);
                 lowerer.prebox_locals(&layout.top_boxed);
+                if !lowerer.coro_enabled {
+                    lowerer.known_ints =
+                        compute_known_int_locals(&prog.top_level, &[], None, &layout.top_boxed);
+                }
                 lowerer.finish(&prog.top_level)?
             }
             SlotSource::Closure(plan) => lower_closure_slot(&layout, plan)?,

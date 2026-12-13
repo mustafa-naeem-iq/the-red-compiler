@@ -207,6 +207,16 @@ fn emit_spliced_inst(
             lhs: map_v(lhs),
             rhs: map_v(rhs),
         }),
+        Inst::Div { dst, lhs, rhs } => b.emit(Inst::Div {
+            dst: map_v(dst),
+            lhs: map_v(lhs),
+            rhs: map_v(rhs),
+        }),
+        Inst::Mod { dst, lhs, rhs } => b.emit(Inst::Mod {
+            dst: map_v(dst),
+            lhs: map_v(lhs),
+            rhs: map_v(rhs),
+        }),
         Inst::BitAnd { dst, lhs, rhs } => b.emit(Inst::BitAnd {
             dst: map_v(dst),
             lhs: map_v(lhs),
