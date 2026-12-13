@@ -1190,20 +1190,21 @@ impl ActorHeap {
         }
     }
 
-    /// Reclaims unreachable heap objects using fast $O(1)$ clear when `root` is
-    /// an immediate or Cheney copying/compacting GC preserving cycles when `root`
-    /// is a heap handle. Returns `(remapped_root, reclaimed_count)`.
-    pub fn collect_garbage(&mut self, root: RedValue) -> (RedValue, usize) {
+    /// Reclaims unreachable heap objects using fast $O(1)$ clear when all
+    /// `roots` are immediates, or Cheney copying/compacting GC preserving cycles
+    /// when any root is a heap handle. Remaps every handle in `roots` in place
+    /// and returns `reclaimed_count`.
+    pub fn collect_garbage_roots(&mut self, roots: &mut [RedValue]) -> usize {
         let old_len = self.objects.len();
         if old_len == 0 {
-            return (root, 0);
+            return 0;
         }
-        if !root.is_heap_handle() {
+        if !roots.iter().any(|r| r.is_heap_handle()) {
             self.objects.clear();
             if self.objects.capacity() > 1024 {
                 self.objects.shrink_to(256);
             }
-            return (root, old_len);
+            return old_len;
         }
 
         fn copy_val(
@@ -1235,7 +1236,9 @@ impl ActorHeap {
         let mut fwd = vec![u32::MAX; old_len];
         let mut new_objs = Vec::with_capacity(old_len.min(256));
 
-        let new_root = copy_val(root, &mut old_objs, &mut fwd, &mut new_objs);
+        for root in roots.iter_mut() {
+            *root = copy_val(*root, &mut old_objs, &mut fwd, &mut new_objs);
+        }
         let mut scan = 0usize;
         while scan < new_objs.len() {
             let mut obj = std::mem::replace(&mut new_objs[scan], HeapObject::Float(0.0));
@@ -1269,6 +1272,15 @@ impl ActorHeap {
 
         let reclaimed = old_len.saturating_sub(new_objs.len());
         self.objects = new_objs;
-        (new_root, reclaimed)
+        reclaimed
+    }
+
+    /// Reclaims unreachable heap objects using fast $O(1)$ clear when `root` is
+    /// an immediate or Cheney copying/compacting GC preserving cycles when `root`
+    /// is a heap handle. Returns `(remapped_root, reclaimed_count)`.
+    pub fn collect_garbage(&mut self, root: RedValue) -> (RedValue, usize) {
+        let mut roots = [root];
+        let reclaimed = self.collect_garbage_roots(&mut roots);
+        (roots[0], reclaimed)
     }
 }

@@ -1,14 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::actor::{
-    ActorId, ActorSystem, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_JOIN, ACTOR_HELPER_ARR_NEW,
-    ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_ARR_SET, ACTOR_HELPER_BLOCK_CURRENT,
+    ActorId, ActorStatus, ActorSystem, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_JOIN,
+    ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_ARR_SET, ACTOR_HELPER_BLOCK_CURRENT,
     ACTOR_HELPER_BLOCK_POP, ACTOR_HELPER_BLOCK_PUSH, ACTOR_HELPER_CLOSURE_CALL,
-    ACTOR_HELPER_CLOSURE_ENV_GET, ACTOR_HELPER_CLOSURE_NEW, ACTOR_HELPER_CRASH, ACTOR_HELPER_EMPTY,
+    ACTOR_HELPER_CLOSURE_ENV_GET, ACTOR_HELPER_CLOSURE_NEW, ACTOR_HELPER_CORO_SUSPEND,
+    ACTOR_HELPER_CORO_TAKE_FRAME, ACTOR_HELPER_CRASH, ACTOR_HELPER_EMPTY,
     ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY,
     ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD, ACTOR_HELPER_LEN,
     ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_GET, ACTOR_HELPER_MAP_KEYS,
@@ -16,17 +17,18 @@ use crate::actor::{
     ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_CLASS,
     ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
     ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
-    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_REGISTER,
-    ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT, ACTOR_HELPER_RUBY_ADD,
-    ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB,
-    ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN,
-    ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS, ACTOR_HELPER_STR_ENDS_WITH,
-    ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_REPLACE,
-    ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP,
-    ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT,
-    ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE,
-    ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
-    ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
+    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RECV_TRY,
+    ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
+    ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL,
+    ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
+    ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_CONTAINS,
+    ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM,
+    ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH,
+    ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE,
+    ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT,
+    ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I,
+    ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ,
+    ACTOR_HELPER_WHEREIS,
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{IrBuilder, IrFunction, LabelId, SelectCond, VReg};
@@ -2525,6 +2527,7 @@ fn compute_program_salt(prog: &Program) -> Vec<u8> {
 struct FnSig {
     slot: SlotId,
     params: Vec<ParamSpec>,
+    is_coroutine: bool,
 }
 
 impl FnSig {
@@ -2681,6 +2684,779 @@ fn should_inline_iter_block(
         && block.params.len() <= 1
         && block.params.first().is_none_or(|p| p.default.is_none())
         && !stmts_contain_closure(&block.body)
+        && !stmts_contain_receive(&block.body)
+}
+
+fn stmts_contain_receive(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_contains_receive)
+}
+
+fn stmt_contains_receive(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Assign { value, .. }
+        | Stmt::CompoundAssign { value, .. }
+        | Stmt::IvarAssign { value, .. }
+        | Stmt::IvarCompoundAssign { value, .. }
+        | Stmt::Raise(value)
+        | Stmt::Return(Some(value))
+        | Stmt::Expr(value) => expr_contains_receive(value),
+        Stmt::IndexAssign { target, key, value } => {
+            expr_contains_receive(target)
+                || expr_contains_receive(key)
+                || expr_contains_receive(value)
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_contains_receive(cond)
+                || stmts_contain_receive(then_body)
+                || stmts_contain_receive(else_body)
+        }
+        Stmt::While { cond, body } => expr_contains_receive(cond) || stmts_contain_receive(body),
+        Stmt::Break | Stmt::Next | Stmt::Return(None) => false,
+    }
+}
+
+fn expr_contains_receive(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(name) => name == "receive",
+        Expr::Call {
+            name,
+            args,
+            block,
+            block_arg,
+        } => {
+            (name == "receive" && block.is_none() && block_arg.is_none())
+                || args.iter().any(expr_contains_receive)
+                || block_arg.as_deref().is_some_and(expr_contains_receive)
+        }
+        Expr::Array(items) | Expr::Yield(items) => items.iter().any(expr_contains_receive),
+        Expr::Hash(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_contains_receive(k) || expr_contains_receive(v)),
+        Expr::Unary(_, e) => expr_contains_receive(e),
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            expr_contains_receive(l) || expr_contains_receive(r)
+        }
+        Expr::MethodCall {
+            receiver,
+            args,
+            block,
+            block_arg,
+            ..
+        } => {
+            expr_contains_receive(receiver)
+                || args.iter().any(expr_contains_receive)
+                || block_arg.as_deref().is_some_and(expr_contains_receive)
+                || block
+                    .as_ref()
+                    .is_some_and(|b| b.closure_id.is_none() && stmts_contain_receive(&b.body))
+        }
+        Expr::NewObject { args, .. } => args.iter().any(expr_contains_receive),
+        Expr::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_contains_receive(cond)
+                || stmts_contain_receive(then_body)
+                || stmts_contain_receive(else_body)
+        }
+        Expr::Case {
+            subject,
+            whens,
+            else_body,
+        } => {
+            expr_contains_receive(subject)
+                || whens.iter().any(|(pats, b)| {
+                    pats.iter().any(expr_contains_receive) || stmts_contain_receive(b)
+                })
+                || stmts_contain_receive(else_body)
+        }
+        Expr::Begin {
+            body,
+            rescue_body,
+            ensure_body,
+            ..
+        } => {
+            stmts_contain_receive(body)
+                || stmts_contain_receive(rescue_body)
+                || stmts_contain_receive(ensure_body)
+        }
+        Expr::Lambda { .. }
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::Nil
+        | Expr::Sym(_)
+        | Expr::Const(_)
+        | Expr::Str(_)
+        | Expr::Ivar(_)
+        | Expr::SelfRef
+        | Expr::BlockGiven => false,
+    }
+}
+
+fn is_direct_receive_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(name) => name == "receive",
+        Expr::Call {
+            name,
+            args,
+            block: None,
+            block_arg: None,
+        } if name == "receive" => !args.iter().any(expr_contains_receive),
+        _ => false,
+    }
+}
+
+fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Array(items) | Expr::Yield(items) => {
+            for e in items {
+                collect_all_locals_in_expr(e, out);
+            }
+        }
+        Expr::Hash(entries) => {
+            for (k, v) in entries {
+                collect_all_locals_in_expr(k, out);
+                collect_all_locals_in_expr(v, out);
+            }
+        }
+        Expr::Unary(_, e) => collect_all_locals_in_expr(e, out),
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            collect_all_locals_in_expr(l, out);
+            collect_all_locals_in_expr(r, out);
+        }
+        Expr::Call {
+            args, block_arg, ..
+        } => {
+            for a in args {
+                collect_all_locals_in_expr(a, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_all_locals_in_expr(ba, out);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            args,
+            block_arg,
+            ..
+        } => {
+            collect_all_locals_in_expr(receiver, out);
+            for a in args {
+                collect_all_locals_in_expr(a, out);
+            }
+            if let Some(ba) = block_arg {
+                collect_all_locals_in_expr(ba, out);
+            }
+        }
+        Expr::NewObject { args, .. } => {
+            for a in args {
+                collect_all_locals_in_expr(a, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_all_locals_in_expr(cond, out);
+            collect_all_locals_in_stmts(then_body, out);
+            collect_all_locals_in_stmts(else_body, out);
+        }
+        Expr::Case {
+            subject,
+            whens,
+            else_body,
+        } => {
+            collect_all_locals_in_expr(subject, out);
+            for (pats, body) in whens {
+                for p in pats {
+                    collect_all_locals_in_expr(p, out);
+                }
+                collect_all_locals_in_stmts(body, out);
+            }
+            collect_all_locals_in_stmts(else_body, out);
+        }
+        Expr::Begin {
+            body,
+            rescue_var,
+            rescue_body,
+            ensure_body,
+        } => {
+            collect_all_locals_in_stmts(body, out);
+            if let Some(rv) = rescue_var {
+                out.insert(rv.clone());
+            }
+            collect_all_locals_in_stmts(rescue_body, out);
+            collect_all_locals_in_stmts(ensure_body, out);
+        }
+        Expr::Lambda { .. }
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::Nil
+        | Expr::Sym(_)
+        | Expr::Const(_)
+        | Expr::Str(_)
+        | Expr::Var(_)
+        | Expr::Ivar(_)
+        | Expr::SelfRef
+        | Expr::BlockGiven => {}
+    }
+}
+
+fn collect_all_locals_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { name, value } | Stmt::CompoundAssign { name, value, .. } => {
+                out.insert(name.clone());
+                collect_all_locals_in_expr(value, out);
+            }
+            Stmt::IvarAssign { value, .. }
+            | Stmt::IvarCompoundAssign { value, .. }
+            | Stmt::Raise(value)
+            | Stmt::Return(Some(value))
+            | Stmt::Expr(value) => collect_all_locals_in_expr(value, out),
+            Stmt::IndexAssign { target, key, value } => {
+                collect_all_locals_in_expr(target, out);
+                collect_all_locals_in_expr(key, out);
+                collect_all_locals_in_expr(value, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_all_locals_in_expr(cond, out);
+                collect_all_locals_in_stmts(then_body, out);
+                collect_all_locals_in_stmts(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_all_locals_in_expr(cond, out);
+                collect_all_locals_in_stmts(body, out);
+            }
+            Stmt::Break | Stmt::Next | Stmt::Return(None) => {}
+        }
+    }
+}
+
+struct ReceiveHoister {
+    next_tmp: usize,
+}
+
+impl ReceiveHoister {
+    fn new() -> Self {
+        Self { next_tmp: 0 }
+    }
+
+    fn fresh_tmp(&mut self) -> String {
+        let name = format!("__coro_tmp_{}", self.next_tmp);
+        self.next_tmp += 1;
+        name
+    }
+
+    fn bind_tmp(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
+        let hoisted = self.hoist_expr(&expr, out);
+        if let Expr::Var(ref existing) = hoisted {
+            if existing.starts_with("__coro_tmp_") {
+                return hoisted;
+            }
+        }
+        let tmp = self.fresh_tmp();
+        out.push(Stmt::Assign {
+            name: tmp.clone(),
+            value: hoisted,
+        });
+        Expr::Var(tmp)
+    }
+
+    fn hoist_list_prefix(&mut self, exprs: &[Expr], out: &mut Vec<Stmt>) -> Vec<Expr> {
+        let mut res = Vec::with_capacity(exprs.len());
+        for (i, item) in exprs.iter().enumerate() {
+            let later_has_recv = exprs[i + 1..].iter().any(expr_contains_receive);
+            if later_has_recv {
+                res.push(self.bind_tmp(item.clone(), out));
+            } else {
+                res.push(self.hoist_expr(item, out));
+            }
+        }
+        res
+    }
+
+    fn hoist_stmts(&mut self, stmts: &[Stmt]) -> Vec<Stmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            self.hoist_stmt(stmt, &mut out);
+        }
+        out
+    }
+
+    fn hoist_stmts_assign_last(&mut self, stmts: &[Stmt], dst: &str) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        if let Some((last, prefix)) = stmts.split_last() {
+            for s in prefix {
+                self.hoist_stmt(s, &mut out);
+            }
+            match last {
+                Stmt::Expr(e) => {
+                    let v = self.hoist_expr(e, &mut out);
+                    out.push(Stmt::Assign {
+                        name: dst.to_string(),
+                        value: v,
+                    });
+                }
+                other => {
+                    self.hoist_stmt(other, &mut out);
+                    out.push(Stmt::Assign {
+                        name: dst.to_string(),
+                        value: Expr::Nil,
+                    });
+                }
+            }
+        } else {
+            out.push(Stmt::Assign {
+                name: dst.to_string(),
+                value: Expr::Nil,
+            });
+        }
+        out
+    }
+
+    fn hoist_stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) {
+        if !stmt_contains_receive(stmt) {
+            out.push(stmt.clone());
+            return;
+        }
+        match stmt {
+            Stmt::Assign { name, value } => {
+                if is_direct_receive_call(value) {
+                    let norm = match value {
+                        Expr::Var(_) => Expr::Call {
+                            name: "receive".to_string(),
+                            args: Vec::new(),
+                            block: None,
+                            block_arg: None,
+                        },
+                        other => other.clone(),
+                    };
+                    out.push(Stmt::Assign {
+                        name: name.clone(),
+                        value: norm,
+                    });
+                } else {
+                    let v = self.hoist_expr(value, out);
+                    out.push(Stmt::Assign {
+                        name: name.clone(),
+                        value: v,
+                    });
+                }
+            }
+            Stmt::CompoundAssign { name, op, value } => {
+                let lhs = self.bind_tmp(Expr::Var(name.clone()), out);
+                let rhs = self.hoist_expr(value, out);
+                out.push(Stmt::Assign {
+                    name: name.clone(),
+                    value: Expr::Binary(*op, Box::new(lhs), Box::new(rhs)),
+                });
+            }
+            Stmt::IvarAssign { name, value } => {
+                let v = self.hoist_expr(value, out);
+                out.push(Stmt::IvarAssign {
+                    name: name.clone(),
+                    value: v,
+                });
+            }
+            Stmt::IvarCompoundAssign { name, op, value } => {
+                let lhs = self.bind_tmp(Expr::Ivar(name.clone()), out);
+                let rhs = self.hoist_expr(value, out);
+                out.push(Stmt::IvarAssign {
+                    name: name.clone(),
+                    value: Expr::Binary(*op, Box::new(lhs), Box::new(rhs)),
+                });
+            }
+            Stmt::IndexAssign { target, key, value } => {
+                let k_recv = expr_contains_receive(key);
+                let v_recv = expr_contains_receive(value);
+                let t = if k_recv || v_recv {
+                    self.bind_tmp(target.clone(), out)
+                } else {
+                    self.hoist_expr(target, out)
+                };
+                let k = if v_recv {
+                    self.bind_tmp(key.clone(), out)
+                } else {
+                    self.hoist_expr(key, out)
+                };
+                let v = self.hoist_expr(value, out);
+                out.push(Stmt::IndexAssign {
+                    target: t,
+                    key: k,
+                    value: v,
+                });
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c = self.hoist_expr(cond, out);
+                let tb = self.hoist_stmts(then_body);
+                let eb = self.hoist_stmts(else_body);
+                out.push(Stmt::If {
+                    cond: c,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            Stmt::While { cond, body } => {
+                if expr_contains_receive(cond) {
+                    let mut loop_body = Vec::new();
+                    let c = self.hoist_expr(cond, &mut loop_body);
+                    loop_body.push(Stmt::If {
+                        cond: Expr::Unary(UnaryOp::Not, Box::new(c)),
+                        then_body: vec![Stmt::Break],
+                        else_body: Vec::new(),
+                    });
+                    loop_body.extend(self.hoist_stmts(body));
+                    out.push(Stmt::While {
+                        cond: Expr::Bool(true),
+                        body: loop_body,
+                    });
+                } else {
+                    out.push(Stmt::While {
+                        cond: cond.clone(),
+                        body: self.hoist_stmts(body),
+                    });
+                }
+            }
+            Stmt::Raise(e) => {
+                let v = self.hoist_expr(e, out);
+                out.push(Stmt::Raise(v));
+            }
+            Stmt::Return(Some(e)) => {
+                if is_direct_receive_call(e) {
+                    let norm = match e {
+                        Expr::Var(_) => Expr::Call {
+                            name: "receive".to_string(),
+                            args: Vec::new(),
+                            block: None,
+                            block_arg: None,
+                        },
+                        other => other.clone(),
+                    };
+                    out.push(Stmt::Return(Some(norm)));
+                } else {
+                    let v = self.bind_tmp(e.clone(), out);
+                    out.push(Stmt::Return(Some(v)));
+                }
+            }
+            Stmt::Expr(e) => match e {
+                Expr::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.hoist_expr(cond, out);
+                    let tb = self.hoist_stmts(then_body);
+                    let eb = self.hoist_stmts(else_body);
+                    out.push(Stmt::If {
+                        cond: c,
+                        then_body: tb,
+                        else_body: eb,
+                    });
+                }
+                Expr::Case {
+                    subject,
+                    whens,
+                    else_body,
+                } => {
+                    let s = self.hoist_expr(subject, out);
+                    let new_whens = whens
+                        .iter()
+                        .map(|(pats, b)| {
+                            (
+                                pats.iter().map(|p| self.hoist_expr(p, out)).collect(),
+                                self.hoist_stmts(b),
+                            )
+                        })
+                        .collect();
+                    let new_else = self.hoist_stmts(else_body);
+                    out.push(Stmt::Expr(Expr::Case {
+                        subject: Box::new(s),
+                        whens: new_whens,
+                        else_body: new_else,
+                    }));
+                }
+                Expr::Begin {
+                    body,
+                    rescue_var,
+                    rescue_body,
+                    ensure_body,
+                } => {
+                    out.push(Stmt::Expr(Expr::Begin {
+                        body: self.hoist_stmts(body),
+                        rescue_var: rescue_var.clone(),
+                        rescue_body: self.hoist_stmts(rescue_body),
+                        ensure_body: self.hoist_stmts(ensure_body),
+                    }));
+                }
+                other if is_direct_receive_call(other) => {
+                    let norm = match other {
+                        Expr::Var(_) => Expr::Call {
+                            name: "receive".to_string(),
+                            args: Vec::new(),
+                            block: None,
+                            block_arg: None,
+                        },
+                        val => val.clone(),
+                    };
+                    out.push(Stmt::Expr(norm));
+                }
+                other => {
+                    let v = self.hoist_expr(other, out);
+                    out.push(Stmt::Expr(v));
+                }
+            },
+            Stmt::Break | Stmt::Next | Stmt::Return(None) => out.push(stmt.clone()),
+        }
+    }
+
+    fn hoist_expr(&mut self, expr: &Expr, out: &mut Vec<Stmt>) -> Expr {
+        if !expr_contains_receive(expr) {
+            return expr.clone();
+        }
+        match expr {
+            Expr::Var(name) if name == "receive" => {
+                let tmp = self.fresh_tmp();
+                out.push(Stmt::Assign {
+                    name: tmp.clone(),
+                    value: Expr::Call {
+                        name: "receive".to_string(),
+                        args: Vec::new(),
+                        block: None,
+                        block_arg: None,
+                    },
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Call {
+                name,
+                args,
+                block: None,
+                block_arg: None,
+            } if name == "receive" => {
+                let hargs = self.hoist_list_prefix(args, out);
+                let tmp = self.fresh_tmp();
+                out.push(Stmt::Assign {
+                    name: tmp.clone(),
+                    value: Expr::Call {
+                        name: "receive".to_string(),
+                        args: hargs,
+                        block: None,
+                        block_arg: None,
+                    },
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Unary(op, inner) => {
+                let hi = self.hoist_expr(inner, out);
+                Expr::Unary(*op, Box::new(hi))
+            }
+            Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
+                if expr_contains_receive(rhs) {
+                    let lv = self.bind_tmp((**lhs).clone(), out);
+                    let tmp = self.fresh_tmp();
+                    let mut rhs_stmts = Vec::new();
+                    let rv = self.hoist_expr(rhs, &mut rhs_stmts);
+                    rhs_stmts.push(Stmt::Assign {
+                        name: tmp.clone(),
+                        value: rv,
+                    });
+                    let short_stmts = vec![Stmt::Assign {
+                        name: tmp.clone(),
+                        value: lv.clone(),
+                    }];
+                    let (tb, eb) = if matches!(op, BinOp::And) {
+                        (rhs_stmts, short_stmts)
+                    } else {
+                        (short_stmts, rhs_stmts)
+                    };
+                    out.push(Stmt::If {
+                        cond: lv,
+                        then_body: tb,
+                        else_body: eb,
+                    });
+                    Expr::Var(tmp)
+                } else {
+                    let hl = self.hoist_expr(lhs, out);
+                    Expr::Binary(*op, Box::new(hl), rhs.clone())
+                }
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                let hl = if expr_contains_receive(rhs) {
+                    self.bind_tmp((**lhs).clone(), out)
+                } else {
+                    self.hoist_expr(lhs, out)
+                };
+                let hr = self.hoist_expr(rhs, out);
+                Expr::Binary(*op, Box::new(hl), Box::new(hr))
+            }
+            Expr::Index(target, key) => {
+                let ht = if expr_contains_receive(key) {
+                    self.bind_tmp((**target).clone(), out)
+                } else {
+                    self.hoist_expr(target, out)
+                };
+                let hk = self.hoist_expr(key, out);
+                Expr::Index(Box::new(ht), Box::new(hk))
+            }
+            Expr::Array(items) => Expr::Array(self.hoist_list_prefix(items, out)),
+            Expr::Yield(items) => Expr::Yield(self.hoist_list_prefix(items, out)),
+            Expr::Hash(entries) => {
+                let mut flat = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    flat.push(k.clone());
+                    flat.push(v.clone());
+                }
+                let hflat = self.hoist_list_prefix(&flat, out);
+                let mut out_entries = Vec::with_capacity(entries.len());
+                for chunk in hflat.chunks_exact(2) {
+                    out_entries.push((chunk[0].clone(), chunk[1].clone()));
+                }
+                Expr::Hash(out_entries)
+            }
+            Expr::NewObject { class_name, args } => Expr::NewObject {
+                class_name: class_name.clone(),
+                args: self.hoist_list_prefix(args, out),
+            },
+            Expr::Call {
+                name,
+                args,
+                block,
+                block_arg,
+            } => {
+                let mut seq = Vec::with_capacity(args.len() + 1);
+                seq.extend_from_slice(args);
+                if let Some(ba) = block_arg {
+                    seq.push((**ba).clone());
+                }
+                let mut hseq = self.hoist_list_prefix(&seq, out);
+                let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
+                Expr::Call {
+                    name: name.clone(),
+                    args: hseq,
+                    block: block.clone(),
+                    block_arg: hba,
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                block,
+                block_arg,
+            } => {
+                let mut seq = Vec::with_capacity(args.len() + 2);
+                seq.push((**receiver).clone());
+                seq.extend_from_slice(args);
+                if let Some(ba) = block_arg {
+                    seq.push((**ba).clone());
+                }
+                let mut hseq = self.hoist_list_prefix(&seq, out);
+                let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
+                let hrecv = Box::new(hseq.remove(0));
+                Expr::MethodCall {
+                    receiver: hrecv,
+                    method: method.clone(),
+                    args: hseq,
+                    block: block.clone(),
+                    block_arg: hba,
+                }
+            }
+            Expr::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c = self.hoist_expr(cond, out);
+                let tmp = self.fresh_tmp();
+                let tb = self.hoist_stmts_assign_last(then_body, &tmp);
+                let eb = self.hoist_stmts_assign_last(else_body, &tmp);
+                out.push(Stmt::If {
+                    cond: c,
+                    then_body: tb,
+                    else_body: eb,
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Case {
+                subject,
+                whens,
+                else_body,
+            } => {
+                let s = self.hoist_expr(subject, out);
+                let tmp = self.fresh_tmp();
+                let new_whens = whens
+                    .iter()
+                    .map(|(pats, b)| {
+                        (
+                            pats.iter().map(|p| self.hoist_expr(p, out)).collect(),
+                            self.hoist_stmts_assign_last(b, &tmp),
+                        )
+                    })
+                    .collect();
+                let new_else = self.hoist_stmts_assign_last(else_body, &tmp);
+                out.push(Stmt::Expr(Expr::Case {
+                    subject: Box::new(s),
+                    whens: new_whens,
+                    else_body: new_else,
+                }));
+                Expr::Var(tmp)
+            }
+            Expr::Begin {
+                body,
+                rescue_var,
+                rescue_body,
+                ensure_body,
+            } => {
+                let tmp = self.fresh_tmp();
+                out.push(Stmt::Expr(Expr::Begin {
+                    body: self.hoist_stmts_assign_last(body, &tmp),
+                    rescue_var: rescue_var.clone(),
+                    rescue_body: self.hoist_stmts_assign_last(rescue_body, &tmp),
+                    ensure_body: self.hoist_stmts(ensure_body),
+                }));
+                Expr::Var(tmp)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+fn hoist_program_receives(prog: &mut Program) {
+    for c in &mut prog.classes {
+        for m in &mut c.methods {
+            if stmts_contain_receive(&m.body) {
+                let mut h = ReceiveHoister::new();
+                m.body = h.hoist_stmts(&m.body);
+            }
+        }
+    }
+    for f in &mut prog.functions {
+        if stmts_contain_receive(&f.body) {
+            let mut h = ReceiveHoister::new();
+            f.body = h.hoist_stmts(&f.body);
+        }
+    }
+    if stmts_contain_receive(&prog.top_level) {
+        let mut h = ReceiveHoister::new();
+        prog.top_level = h.hoist_stmts(&prog.top_level);
+    }
 }
 
 fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
@@ -3250,6 +4026,7 @@ fn build_slot_layout(
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
+                is_coroutine: stmts_contain_receive(&m.body),
             };
             class_sigs.insert((c.name.clone(), m.name.clone()), sig.clone());
             method_dispatch
@@ -3273,6 +4050,7 @@ fn build_slot_layout(
             FnSig {
                 slot: sid,
                 params: f.params.clone(),
+                is_coroutine: stmts_contain_receive(&f.body),
             },
         );
     }
@@ -3337,6 +4115,11 @@ struct FnLowerer<'a> {
     v_false: VReg,
     ret_val: VReg,
     ret_label: LabelId,
+    coro_enabled: bool,
+    coro_locals: Vec<String>,
+    coro_frame: Option<VReg>,
+    coro_dispatch_label: Option<LabelId>,
+    coro_resume_points: Vec<(i64, LabelId, usize)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -3369,7 +4152,31 @@ impl<'a> FnLowerer<'a> {
             v_false,
             ret_val,
             ret_label,
+            coro_enabled: false,
+            coro_locals: Vec::new(),
+            coro_frame: None,
+            coro_dispatch_label: None,
+            coro_resume_points: Vec::new(),
         }
+    }
+
+    fn begin_coroutine(&mut self, all_locals: Vec<String>) {
+        self.coro_enabled = true;
+        self.coro_locals = all_locals;
+        for name in &self.coro_locals {
+            let v = self.b.new_vreg();
+            self.b.mov(v, self.nil);
+            self.locals.insert(name.clone(), v);
+        }
+        let frame = self
+            .b
+            .call_helper(ACTOR_HELPER_CORO_TAKE_FRAME, self.zero, self.zero);
+        let l_fresh = self.b.new_label();
+        let l_dispatch = self.b.new_label();
+        self.b.branch_eq(frame, self.nil, l_fresh, l_dispatch);
+        self.b.bind_label(l_fresh);
+        self.coro_frame = Some(frame);
+        self.coro_dispatch_label = Some(l_dispatch);
     }
 
     fn get_or_alloc_local(&mut self, name: &str) -> VReg {
@@ -3411,7 +4218,12 @@ impl<'a> FnLowerer<'a> {
             .b
             .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
         let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, cell, init_val);
-        self.locals.insert(name.to_string(), cell);
+        if self.coro_enabled {
+            let dst = self.get_or_alloc_local(name);
+            self.b.mov(dst, cell);
+        } else {
+            self.locals.insert(name.to_string(), cell);
+        }
         self.boxed_locals.insert(name.to_string());
     }
 
@@ -3468,6 +4280,11 @@ impl<'a> FnLowerer<'a> {
         user_args: &[VReg],
         block_v: Option<VReg>,
     ) -> Result<VReg, RubyFrontendError> {
+        if sig.is_coroutine {
+            return Err(RubyFrontendError::new(format!(
+                "cannot call coroutine function '{label}' synchronously; spawn it as an actor instead"
+            )));
+        }
         let min_a = sig.min_args();
         let max_a = sig.max_args();
         if user_args.len() < min_a || user_args.len() > max_a {
@@ -4106,7 +4923,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Var(name) => {
                 if self.locals.contains_key(name) {
                     self.read_local_var(name)
-                } else if matches!(name.as_str(), "self_pid" | "sender_pid") {
+                } else if matches!(name.as_str(), "self_pid" | "sender_pid" | "receive") {
                     self.lower_builtin_call(name, &[])
                 } else if self.current_class.as_ref().is_some_and(|c| {
                     self.layout
@@ -4646,6 +5463,91 @@ impl<'a> FnLowerer<'a> {
                 let flag = self.lower_expr(&args[0])?;
                 Ok(self.b.call_helper(ACTOR_HELPER_TRAP_EXIT, flag, self.zero))
             }
+            "receive" => {
+                if !self.coro_enabled {
+                    return Err(RubyFrontendError::new(
+                        "receive is not supported inside closures/blocks; call it directly in an actor handler",
+                    ));
+                }
+                if args.len() > 2 {
+                    return Err(RubyFrontendError::new(
+                        "receive expects (), (tag), or (tag, timeout_ms)",
+                    ));
+                }
+                let filter_v = if let Some(pat) = args.first() {
+                    self.lower_expr(pat)?
+                } else {
+                    self.nil
+                };
+                let timeout_v = if let Some(to) = args.get(1) {
+                    self.lower_expr(to)?
+                } else {
+                    self.nil
+                };
+
+                let try_v = self
+                    .b
+                    .call_helper(ACTOR_HELPER_RECV_TRY, filter_v, self.zero);
+                let undef_v = self.b.const_i64(RED_UNDEF);
+                let l_suspend = self.b.new_label();
+                let l_fast_hit = self.b.new_label();
+                let l_do_suspend = self.b.new_label();
+                let l_timeout_zero = self.b.new_label();
+                let l_resume = self.b.new_label();
+                let l_after = self.b.new_label();
+                let out = self.b.new_vreg();
+                self.b.mov(out, self.nil);
+
+                self.b.branch_eq(try_v, undef_v, l_suspend, l_fast_hit);
+
+                self.b.bind_label(l_fast_hit);
+                self.b.mov(out, try_v);
+                self.b.jump(l_after);
+
+                self.b.bind_label(l_suspend);
+                let frame = self
+                    .b
+                    .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                let resume_id = self.coro_resume_points.len() as i64;
+                let rid_v = self.b.const_i64(RedValue::from_int(resume_id).0);
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, frame, rid_v);
+                for lname in &self.coro_locals {
+                    let lv = self.locals[lname];
+                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, frame, lv);
+                }
+                let _ = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARG, timeout_v, self.zero);
+                let did_suspend = self
+                    .b
+                    .call_helper(ACTOR_HELPER_CORO_SUSPEND, frame, filter_v);
+                self.b
+                    .branch_eq(did_suspend, self.v_true, l_do_suspend, l_timeout_zero);
+
+                self.b.bind_label(l_do_suspend);
+                self.b.mov(self.ret_val, self.nil);
+                self.b.jump(self.ret_label);
+
+                self.b.bind_label(l_timeout_zero);
+                self.b.mov(out, self.nil);
+                self.b.jump(l_after);
+
+                self.b.bind_label(l_resume);
+                let rescue_depth = self.rescue_stack.len();
+                for _ in 0..rescue_depth {
+                    let _ = self
+                        .b
+                        .call_helper(ACTOR_HELPER_RESCUE_ENTER, self.zero, self.zero);
+                }
+                let resumed_val = self.b.param(1);
+                self.b.mov(out, resumed_val);
+                self.b.jump(l_after);
+
+                self.coro_resume_points
+                    .push((resume_id, l_resume, rescue_depth));
+                self.b.bind_label(l_after);
+                Ok(out)
+            }
             "puts" => {
                 if args.is_empty() {
                     return Ok(self.b.call_helper(ACTOR_HELPER_PUTS, self.nil, self.zero));
@@ -4696,6 +5598,7 @@ impl<'a> FnLowerer<'a> {
                     | "type_of"
                     | "link"
                     | "trap_exit"
+                    | "receive"
                     | "puts"
             )
         {
@@ -5273,6 +6176,33 @@ impl<'a> FnLowerer<'a> {
         let last = self.lower_stmts(body)?;
         self.b.mov(self.ret_val, last);
         self.b.jump(self.ret_label);
+
+        if self.coro_enabled {
+            let l_dispatch = self.coro_dispatch_label.expect("dispatch label missing");
+            let frame = self.coro_frame.expect("coro frame vreg missing");
+            self.b.bind_label(l_dispatch);
+
+            for (slot_idx, lname) in self.coro_locals.iter().enumerate() {
+                let idx_v = self
+                    .b
+                    .const_i64(RedValue::from_int((slot_idx + 1) as i64).0);
+                let loaded = self.b.call_helper(ACTOR_HELPER_ARR_GET, frame, idx_v);
+                let dst = self.locals[lname];
+                self.b.mov(dst, loaded);
+            }
+
+            let rid_idx = self.b.const_i64(RedValue::from_int(0).0);
+            let rid = self.b.call_helper(ACTOR_HELPER_ARR_GET, frame, rid_idx);
+            for &(id, l_resume, _) in &self.coro_resume_points {
+                let id_v = self.b.const_i64(RedValue::from_int(id).0);
+                let l_next = self.b.new_label();
+                self.b.branch_eq(rid, id_v, l_resume, l_next);
+                self.b.bind_label(l_next);
+            }
+            self.b.mov(self.ret_val, self.nil);
+            self.b.jump(self.ret_label);
+        }
+
         self.b.bind_label(self.ret_label);
         self.b.ret(self.ret_val);
         self.b
@@ -5287,9 +6217,33 @@ fn lower_function(
     current_class: Option<&str>,
 ) -> Result<IrFunction, RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, current_class.map(|s| s.to_string()));
+    let is_coro = stmts_contain_receive(&def.body);
+    if is_coro {
+        let mut all_set = BTreeSet::new();
+        if current_class.is_some() {
+            all_set.insert("self".to_string());
+        }
+        for p in &def.params {
+            all_set.insert(p.name.clone());
+            if let Some(d) = &p.default {
+                collect_all_locals_in_expr(d, &mut all_set);
+            }
+        }
+        if let Some(bname) = &def.block_param {
+            all_set.insert(bname.clone());
+        }
+        collect_all_locals_in_stmts(&def.body, &mut all_set);
+        lowerer.begin_coroutine(all_set.into_iter().collect());
+    }
+
     let fixed_offset = if current_class.is_some() {
         let self_v = lowerer.b.param(0);
-        lowerer.locals.insert("self".to_string(), self_v);
+        if lowerer.coro_enabled {
+            let dst = lowerer.locals["self"];
+            lowerer.b.mov(dst, self_v);
+        } else {
+            lowerer.locals.insert("self".to_string(), self_v);
+        }
         1usize
     } else {
         0usize
@@ -5314,15 +6268,27 @@ fn lower_function(
                 .b
                 .call_helper(ACTOR_HELPER_POP_ARG, lowerer.zero, lowerer.zero)
         };
-        lowerer.locals.insert(p.name.clone(), pv);
-        bound_params.push(pv);
+        let slot_v = if lowerer.coro_enabled {
+            let dst = lowerer.locals[&p.name];
+            lowerer.b.mov(dst, pv);
+            dst
+        } else {
+            lowerer.locals.insert(p.name.clone(), pv);
+            pv
+        };
+        bound_params.push(slot_v);
     }
 
     if let Some(bname) = &def.block_param {
         let bv = lowerer
             .b
             .call_helper(ACTOR_HELPER_BLOCK_CURRENT, lowerer.zero, lowerer.zero);
-        lowerer.locals.insert(bname.clone(), bv);
+        if lowerer.coro_enabled {
+            let dst = lowerer.locals[bname];
+            lowerer.b.mov(dst, bv);
+        } else {
+            lowerer.locals.insert(bname.clone(), bv);
+        }
     }
 
     let undef_v = lowerer.b.const_i64(RED_UNDEF);
@@ -5470,6 +6436,7 @@ pub fn load_ruby_program(
     let mut parser = Parser::new(tokens);
     let mut prog = parser.parse_program()?;
     resolve_program_classes(&mut prog)?;
+    hoist_program_receives(&mut prog);
     let analysis = assign_and_analyze_closures(&mut prog);
     let salt = compute_program_salt(&prog);
     let layout = build_slot_layout(&prog, analysis)?;
@@ -5527,6 +6494,11 @@ pub fn load_ruby_program(
             SlotSource::Fn(def, maybe_class) => lower_function(&layout, def, maybe_class)?,
             SlotSource::TopLevel => {
                 let mut lowerer = FnLowerer::new(&layout, None);
+                if stmts_contain_receive(&prog.top_level) {
+                    let mut all_set = BTreeSet::new();
+                    collect_all_locals_in_stmts(&prog.top_level, &mut all_set);
+                    lowerer.begin_coroutine(all_set.into_iter().collect());
+                }
                 let _ = lowerer.b.param(0);
                 let _ = lowerer.b.param(1);
                 lowerer.prebox_locals(&layout.top_boxed);
@@ -5562,10 +6534,24 @@ pub fn run_ruby_main(
             "failed to send initial message to main actor",
         ));
     }
-    if !sys.wait_idle(timeout) {
-        return Err(RubyFrontendError::new(
-            "timed out waiting for Ruby actors to finish",
-        ));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() || !sys.wait_idle(rem) {
+            return Err(RubyFrontendError::new(
+                "timed out waiting for Ruby actors to finish",
+            ));
+        }
+        if matches!(sys.actor_status(pid), Some(ActorStatus::WaitingReceive)) {
+            if std::time::Instant::now() >= deadline {
+                return Err(RubyFrontendError::new(
+                    "timed out waiting for Ruby main coroutine to resume",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        break;
     }
     sys.actor_detached_state(pid)
         .ok_or_else(|| RubyFrontendError::new("main actor state missing"))

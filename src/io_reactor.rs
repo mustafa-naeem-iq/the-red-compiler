@@ -37,12 +37,23 @@ pub(crate) enum AcceptMode {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum TimerAction {
+    Deliver {
+        from: ActorId,
+        to: ActorId,
+        payload: DetachedValue,
+    },
+    ReceiveTimeout {
+        pid: ActorId,
+        wait_seq: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct TimerEntry {
     deadline: Instant,
     seq: u64,
-    from: ActorId,
-    to: ActorId,
-    payload: DetachedValue,
+    action: TimerAction,
 }
 
 impl Eq for TimerEntry {}
@@ -455,14 +466,7 @@ impl IoReactor {
         }
     }
 
-    pub fn schedule_timer(
-        &self,
-        from: ActorId,
-        to: ActorId,
-        delay: Duration,
-        payload: DetachedValue,
-    ) {
-        let deadline = Instant::now() + delay;
+    fn push_timer(&self, deadline: Instant, action: TimerAction) {
         let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
         let should_wake = {
             let mut st = self.state.lock().unwrap();
@@ -470,9 +474,7 @@ impl IoReactor {
             st.timers.push(Reverse(TimerEntry {
                 deadline,
                 seq,
-                from,
-                to,
-                payload,
+                action,
             }));
             prev_earliest.map_or(true, |earliest| deadline < earliest)
         };
@@ -482,6 +484,26 @@ impl IoReactor {
         if should_wake {
             self.wake();
         }
+    }
+
+    pub fn schedule_timer(
+        &self,
+        from: ActorId,
+        to: ActorId,
+        delay: Duration,
+        payload: DetachedValue,
+    ) {
+        self.push_timer(
+            Instant::now() + delay,
+            TimerAction::Deliver { from, to, payload },
+        );
+    }
+
+    pub fn schedule_receive_timeout(&self, pid: ActorId, wait_seq: u64, delay: Duration) {
+        self.push_timer(
+            Instant::now() + delay,
+            TimerAction::ReceiveTimeout { pid, wait_seq },
+        );
     }
 
     pub fn tcp_listen(&self, addr: &str, mode: AcceptMode) -> io::Result<(SocketId, SocketAddr)> {
@@ -810,7 +832,14 @@ impl IoReactor {
             out
         };
         for t in due {
-            let _ = system.send_detached(t.from, t.to, t.payload);
+            match t.action {
+                TimerAction::Deliver { from, to, payload } => {
+                    let _ = system.send_detached(from, to, payload);
+                }
+                TimerAction::ReceiveTimeout { pid, wait_seq } => {
+                    system.deliver_receive_timeout(pid, wait_seq);
+                }
+            }
             self.metrics.timers_fired.fetch_add(1, Ordering::Relaxed);
         }
     }

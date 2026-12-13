@@ -114,6 +114,9 @@ pub const ACTOR_HELPER_CLOSURE_CALL: u16 = 85;
 pub const ACTOR_HELPER_BLOCK_PUSH: u16 = 86;
 pub const ACTOR_HELPER_BLOCK_POP: u16 = 87;
 pub const ACTOR_HELPER_BLOCK_CURRENT: u16 = 88;
+pub const ACTOR_HELPER_RECV_TRY: u16 = 89;
+pub const ACTOR_HELPER_CORO_SUSPEND: u16 = 90;
+pub const ACTOR_HELPER_CORO_TAKE_FRAME: u16 = 91;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -136,9 +139,91 @@ pub enum ExitReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorStatus {
     Waiting,
+    WaitingReceive,
     Runnable,
     Running,
     Dead(ExitReason),
+}
+
+#[derive(Clone, Debug)]
+enum ReceiveFilter {
+    Any,
+    Match(DetachedValue),
+}
+
+fn detached_values_match(a: &DetachedValue, b: &DetachedValue) -> bool {
+    match (a, b) {
+        (DetachedValue::Str(sa), DetachedValue::FrozenBin(bb)) => sa.as_bytes() == bb.as_ref(),
+        (DetachedValue::FrozenBin(ba), DetachedValue::Str(sb)) => ba.as_ref() == sb.as_bytes(),
+        (DetachedValue::FrozenBin(ba), DetachedValue::FrozenBin(bb)) => ba.as_ref() == bb.as_ref(),
+        (DetachedValue::Imm(ra), DetachedValue::Float(fb)) => {
+            RedValue(*ra).as_int().is_some_and(|ia| (ia as f64) == *fb)
+        }
+        (DetachedValue::Float(fa), DetachedValue::Imm(rb)) => {
+            RedValue(*rb).as_int().is_some_and(|ib| *fa == (ib as f64))
+        }
+        (DetachedValue::Array(va), DetachedValue::Array(vb)) => {
+            va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(x, y)| detached_values_match(x, y))
+        }
+        (DetachedValue::Map(ma), DetachedValue::Map(mb)) => {
+            ma.len() == mb.len()
+                && ma.iter().all(|(ka, va)| {
+                    mb.iter().any(|(kb, vb)| {
+                        detached_values_match(ka, kb) && detached_values_match(va, vb)
+                    })
+                })
+        }
+        _ => a == b,
+    }
+}
+
+impl ReceiveFilter {
+    fn from_heap_val(heap: &ActorHeap, raw: i64) -> Result<Self, ()> {
+        let rv = RedValue(raw);
+        if rv.is_nil() {
+            return Ok(Self::Any);
+        }
+        let detached = if rv.is_heap_handle() && heap.get(rv).is_some() {
+            heap.detach(rv).map_err(|_| ())?
+        } else {
+            DetachedValue::Imm(raw)
+        };
+        Ok(Self::Match(detached))
+    }
+
+    fn matches(&self, payload: &DetachedValue) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Match(pat) => {
+                if detached_values_match(pat, payload) {
+                    return true;
+                }
+                if let DetachedValue::Array(items) = payload {
+                    if let Some(first) = items.first() {
+                        return detached_values_match(pat, first);
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+struct CoroWait {
+    frame: RedValue,
+    filter: ReceiveFilter,
+    wait_seq: u64,
+    has_timeout_token: bool,
+}
+
+struct SuspendRequest {
+    frame: RedValue,
+    filter: ReceiveFilter,
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +290,9 @@ struct Actor {
     trap_exit: bool,
     supervisor: Option<SupervisorPolicy>,
     sup_group: Option<SupervisorGroupId>,
+    coro_wait: Option<CoroWait>,
+    pending_resume: Option<(RedValue, ActorMessage)>,
+    wait_seq: u64,
 }
 
 struct AtomicActorMetrics {
@@ -268,6 +356,8 @@ struct ActorExecCtx<'a> {
     yield_depth: u8,
     rescue_depth: u32,
     exception_pending: Option<RedValue>,
+    resume_frame: Option<RedValue>,
+    suspended: Option<SuspendRequest>,
 }
 
 static MRI_CATALOG: OnceLock<RuntimeCatalog> = OnceLock::new();
@@ -1340,6 +1430,73 @@ unsafe extern "C" fn helper_block_current(ctx: *mut VmContext, _a: i64, _b: i64)
     *e.block_stack.last().unwrap_or(&RED_NIL)
 }
 
+unsafe extern "C" fn helper_recv_try(ctx: *mut VmContext, filter_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(filter) = ReceiveFilter::from_heap_val(&e.heap, filter_raw) else {
+        return fail_actor(ctx, e, -3);
+    };
+    let actor_arc = { e.system.actors.lock().unwrap().get(&e.pid).cloned() };
+    let Some(arc) = actor_arc else {
+        return RED_UNDEF;
+    };
+    let matched = {
+        let mut actor = arc.lock().unwrap();
+        let pos = actor
+            .mailbox
+            .iter()
+            .position(|m| filter.matches(&m.payload));
+        pos.and_then(|idx| actor.mailbox.remove(idx))
+    };
+    let Some(msg) = matched else {
+        return RED_UNDEF;
+    };
+    e.system
+        .metrics
+        .messages_processed
+        .fetch_add(1, Ordering::Relaxed);
+    (*ctx).self_val = msg.from.0 as i64;
+    match e.heap.attach(msg.payload) {
+        Ok(rv) => rv.0,
+        Err(_) => fail_actor(ctx, e, -2),
+    }
+}
+
+unsafe extern "C" fn helper_coro_suspend(
+    ctx: *mut VmContext,
+    frame_raw: i64,
+    filter_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let timeout_raw = e.arg_stack.pop().unwrap_or(RED_NIL);
+    let timeout_rv = RedValue(timeout_raw);
+    let timeout_ms = if timeout_rv.is_nil() {
+        None
+    } else if let Some(ms) = timeout_rv.as_int() {
+        if ms <= 0 {
+            return RED_FALSE;
+        }
+        Some(ms as u64)
+    } else {
+        let _ = fail_actor(ctx, e, -3);
+        return RED_FALSE;
+    };
+    let Ok(filter) = ReceiveFilter::from_heap_val(&e.heap, filter_raw) else {
+        let _ = fail_actor(ctx, e, -3);
+        return RED_FALSE;
+    };
+    e.suspended = Some(SuspendRequest {
+        frame: RedValue(frame_raw),
+        filter,
+        timeout_ms,
+    });
+    RED_TRUE
+}
+
+unsafe extern "C" fn helper_coro_take_frame(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.resume_frame.take().map_or(RED_NIL, |r| r.0)
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -1425,7 +1582,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 89] = [
+        let helpers: [SlotFn; 92] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1515,6 +1672,9 @@ impl ActorSystem {
             helper_block_push,
             helper_block_pop,
             helper_block_current,
+            helper_recv_try,
+            helper_coro_suspend,
+            helper_coro_take_frame,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -2251,6 +2411,9 @@ impl ActorSystemInner {
             trap_exit: false,
             supervisor,
             sup_group,
+            coro_wait: None,
+            pending_resume: None,
+            wait_seq: 0,
         }));
         self.actors.lock().unwrap().insert(pid, actor);
         self.metrics.spawned.fetch_add(1, Ordering::Relaxed);
@@ -2414,13 +2577,57 @@ impl ActorSystemInner {
         self.send_detached(from, to, DetachedValue::Imm(value))
     }
 
+    pub(crate) fn deliver_receive_timeout(&self, pid: ActorId, wait_seq: u64) {
+        let target_arc = self.actors.lock().unwrap().get(&pid).cloned();
+        let Some(arc) = target_arc else {
+            return;
+        };
+
+        let wake_mode = {
+            let mut actor = arc.lock().unwrap();
+            if actor.status != ActorStatus::WaitingReceive || actor.killed.load(Ordering::Acquire) {
+                return;
+            }
+            if actor
+                .coro_wait
+                .as_ref()
+                .is_none_or(|w| w.wait_seq != wait_seq)
+            {
+                return;
+            }
+            let wait = actor.coro_wait.take().unwrap();
+            actor.pending_resume = Some((
+                wait.frame,
+                ActorMessage {
+                    from: ActorId(0),
+                    payload: DetachedValue::Imm(RED_NIL),
+                },
+            ));
+            actor.status = ActorStatus::Runnable;
+            wait.has_timeout_token
+        };
+
+        if wake_mode {
+            self.push_run_queue_existing_token(pid);
+        } else {
+            self.enqueue_runnable(pid);
+        }
+    }
+
     pub fn send_detached(&self, from: ActorId, to: ActorId, payload: DetachedValue) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum EnqueueAction {
+            None,
+            NewToken,
+            ReuseToken,
+        }
+
         let target_arc = self.actors.lock().unwrap().get(&to).cloned();
         let Some(arc) = target_arc else {
             return false;
         };
 
-        let should_enqueue = {
+        let action = {
             let mut actor = arc.lock().unwrap();
             if matches!(actor.status, ActorStatus::Dead(_)) || actor.killed.load(Ordering::Acquire)
             {
@@ -2434,15 +2641,35 @@ impl ActorSystemInner {
             actor.mailbox.push_back(ActorMessage { from, payload });
             if actor.status == ActorStatus::Waiting {
                 actor.status = ActorStatus::Runnable;
-                true
+                EnqueueAction::NewToken
+            } else if actor.status == ActorStatus::WaitingReceive {
+                let matches = actor
+                    .coro_wait
+                    .as_ref()
+                    .is_some_and(|w| w.filter.matches(&actor.mailbox.back().unwrap().payload));
+                if matches {
+                    let msg = actor.mailbox.pop_back().unwrap();
+                    let wait = actor.coro_wait.take().unwrap();
+                    actor.pending_resume = Some((wait.frame, msg));
+                    actor.status = ActorStatus::Runnable;
+                    if wait.has_timeout_token {
+                        EnqueueAction::ReuseToken
+                    } else {
+                        EnqueueAction::NewToken
+                    }
+                } else {
+                    EnqueueAction::None
+                }
             } else {
-                false
+                EnqueueAction::None
             }
         };
 
         self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
-        if should_enqueue {
-            self.enqueue_runnable(to);
+        match action {
+            EnqueueAction::None => {}
+            EnqueueAction::NewToken => self.enqueue_runnable(to),
+            EnqueueAction::ReuseToken => self.push_run_queue_existing_token(to),
         }
         true
     }
@@ -2453,19 +2680,25 @@ impl ActorSystemInner {
             return false;
         };
 
-        let (monitors_to_notify, links_to_notify) = {
+        let (monitors_to_notify, links_to_notify, release_token) = {
             let mut actor = arc.lock().unwrap();
             if matches!(actor.status, ActorStatus::Dead(_)) {
                 return false;
             }
             actor.killed.store(true, Ordering::Release);
-            if actor.status == ActorStatus::Waiting {
+            if matches!(
+                actor.status,
+                ActorStatus::Waiting | ActorStatus::WaitingReceive
+            ) {
+                let release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
+                actor.pending_resume = None;
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
                 actor.heap.clear();
                 actor.mailbox.clear();
                 (
                     std::mem::take(&mut actor.monitors),
                     std::mem::take(&mut actor.links),
+                    release_token,
                 )
             } else {
                 return true;
@@ -2478,6 +2711,9 @@ impl ActorSystemInner {
             let _ = self.send(pid, watcher, Self::down_message(pid));
         }
         self.notify_links(pid, ExitReason::Killed, links_to_notify);
+        if release_token {
+            self.mark_turn_finished_no_requeue();
+        }
         true
     }
 
@@ -2540,6 +2776,12 @@ impl ActorSystemInner {
 
     fn enqueue_runnable(&self, pid: ActorId) {
         self.pending_turns.fetch_add(1, Ordering::AcqRel);
+        let mut q = self.run_queue.lock().unwrap();
+        q.push_back(pid);
+        self.run_cv.notify_one();
+    }
+
+    fn push_run_queue_existing_token(&self, pid: ActorId) {
         let mut q = self.run_queue.lock().unwrap();
         q.push_back(pid);
         self.run_cv.notify_one();
@@ -2636,6 +2878,7 @@ impl ActorSystemInner {
                 slot_id: SlotId,
                 state: i64,
                 msg: ActorMessage,
+                resume_frame: Option<RedValue>,
                 heap: ActorHeap,
                 gc_threshold: usize,
                 killed: Arc<AtomicBool>,
@@ -2652,13 +2895,29 @@ impl ActorSystemInner {
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
                 actor.heap.clear();
                 actor.mailbox.clear();
+                actor.coro_wait = None;
+                actor.pending_resume = None;
                 Prep::KilledInQueue(std::mem::take(&mut actor.monitors))
+            } else if let Some((frame, msg)) = actor.pending_resume.take() {
+                actor.status = ActorStatus::Running;
+                Prep::Run {
+                    slot_id: actor.slot_id,
+                    state: actor.state,
+                    msg,
+                    resume_frame: Some(frame),
+                    heap: std::mem::take(&mut actor.heap),
+                    gc_threshold: actor.gc_threshold,
+                    killed: Arc::clone(&actor.killed),
+                    max_total_reductions: actor.max_total_reductions,
+                    used_reductions: actor.used_reductions,
+                }
             } else if let Some(msg) = actor.mailbox.pop_front() {
                 actor.status = ActorStatus::Running;
                 Prep::Run {
                     slot_id: actor.slot_id,
                     state: actor.state,
                     msg,
+                    resume_frame: None,
                     heap: std::mem::take(&mut actor.heap),
                     gc_threshold: actor.gc_threshold,
                     killed: Arc::clone(&actor.killed),
@@ -2685,8 +2944,9 @@ impl ActorSystemInner {
             }
             Prep::Run {
                 slot_id,
-                state,
+                mut state,
                 msg,
+                resume_frame,
                 heap,
                 gc_threshold,
                 killed,
@@ -2706,6 +2966,8 @@ impl ActorSystemInner {
                     yield_depth,
                     rescue_depth: 0,
                     exception_pending: None,
+                    resume_frame,
+                    suspended: None,
                 };
 
                 let slice_budget = self.reductions_per_slice as i64;
@@ -2752,30 +3014,50 @@ impl ActorSystemInner {
                 let _ = &mut fail_reason;
 
                 let mut next_gc_threshold = gc_threshold;
+                let mut suspended_req = ectx.suspended.take();
                 if fail_reason.is_none() {
-                    let obj_cnt = ectx.heap.object_count();
-                    if !RedValue(res).is_heap_handle() {
-                        if obj_cnt > 0 {
-                            let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
-                            res = nr.0;
+                    if let Some(susp) = suspended_req.as_mut() {
+                        let obj_cnt = ectx.heap.object_count();
+                        if obj_cnt >= gc_threshold {
+                            let mut roots = [RedValue(state), susp.frame];
+                            let reclaimed = ectx.heap.collect_garbage_roots(&mut roots);
+                            state = roots[0].0;
+                            susp.frame = roots[1];
+                            next_gc_threshold = ectx
+                                .heap
+                                .object_count()
+                                .saturating_mul(2)
+                                .clamp(128, 32_768);
                             self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
                             self.metrics
                                 .gc_objects_reclaimed
                                 .fetch_add(reclaimed as u64, Ordering::Relaxed);
                         }
-                        next_gc_threshold = 128;
-                    } else if obj_cnt >= gc_threshold {
-                        let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
-                        res = nr.0;
-                        next_gc_threshold = ectx
-                            .heap
-                            .object_count()
-                            .saturating_mul(2)
-                            .clamp(128, 32_768);
-                        self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
-                        self.metrics
-                            .gc_objects_reclaimed
-                            .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                    } else {
+                        let obj_cnt = ectx.heap.object_count();
+                        if !RedValue(res).is_heap_handle() {
+                            if obj_cnt > 0 {
+                                let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
+                                res = nr.0;
+                                self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
+                                self.metrics
+                                    .gc_objects_reclaimed
+                                    .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                            }
+                            next_gc_threshold = 128;
+                        } else if obj_cnt >= gc_threshold {
+                            let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
+                            res = nr.0;
+                            next_gc_threshold = ectx
+                                .heap
+                                .object_count()
+                                .saturating_mul(2)
+                                .clamp(128, 32_768);
+                            self.metrics.gc_collections.fetch_add(1, Ordering::Relaxed);
+                            self.metrics
+                                .gc_objects_reclaimed
+                                .fetch_add(reclaimed as u64, Ordering::Relaxed);
+                        }
                     }
                 }
 
@@ -2786,6 +3068,10 @@ impl ActorSystemInner {
                 enum NextStep {
                     RequeueSameTurn,
                     Idle,
+                    ParkedReceive {
+                        timeout_ms: Option<u64>,
+                        wait_seq: u64,
+                    },
                     Dead(ExitReason, Vec<ActorId>, HashSet<ActorId>),
                     GroupCrash {
                         gid: SupervisorGroupId,
@@ -2800,6 +3086,8 @@ impl ActorSystemInner {
                     if let Some(reason) = fail_reason {
                         self.metrics.crashes.fetch_add(1, Ordering::Relaxed);
                         actor.heap.clear();
+                        actor.coro_wait = None;
+                        actor.pending_resume = None;
                         let group_gid = if reason != ExitReason::Killed {
                             actor.sup_group.filter(|gid| {
                                 self.sup_groups.lock().unwrap().get(gid).is_some_and(|g| {
@@ -2848,6 +3136,46 @@ impl ActorSystemInner {
                                 )
                             }
                         }
+                    } else if let Some(susp) = suspended_req.take() {
+                        actor.state = state;
+                        actor.heap = ectx.heap;
+                        actor.gc_threshold = next_gc_threshold;
+                        if actor.killed.load(Ordering::Acquire) {
+                            actor.status = ActorStatus::Dead(ExitReason::Killed);
+                            actor.heap.clear();
+                            actor.mailbox.clear();
+                            actor.coro_wait = None;
+                            actor.pending_resume = None;
+                            NextStep::Dead(
+                                ExitReason::Killed,
+                                std::mem::take(&mut actor.monitors),
+                                std::mem::take(&mut actor.links),
+                            )
+                        } else if let Some(idx) = actor
+                            .mailbox
+                            .iter()
+                            .position(|m| susp.filter.matches(&m.payload))
+                        {
+                            let matched = actor.mailbox.remove(idx).unwrap();
+                            actor.pending_resume = Some((susp.frame, matched));
+                            actor.status = ActorStatus::Runnable;
+                            NextStep::RequeueSameTurn
+                        } else {
+                            actor.wait_seq = actor.wait_seq.wrapping_add(1);
+                            let wait_seq = actor.wait_seq;
+                            let has_timeout_token = susp.timeout_ms.is_some();
+                            actor.coro_wait = Some(CoroWait {
+                                frame: susp.frame,
+                                filter: susp.filter,
+                                wait_seq,
+                                has_timeout_token,
+                            });
+                            actor.status = ActorStatus::WaitingReceive;
+                            NextStep::ParkedReceive {
+                                timeout_ms: susp.timeout_ms,
+                                wait_seq,
+                            }
+                        }
                     } else {
                         actor.state = res;
                         actor.heap = ectx.heap;
@@ -2870,6 +3198,20 @@ impl ActorSystemInner {
                     }
                     NextStep::Idle => {
                         self.mark_turn_finished_no_requeue();
+                    }
+                    NextStep::ParkedReceive {
+                        timeout_ms,
+                        wait_seq,
+                    } => {
+                        if let Some(ms) = timeout_ms {
+                            self.reactor.schedule_receive_timeout(
+                                pid,
+                                wait_seq,
+                                Duration::from_millis(ms),
+                            );
+                        } else {
+                            self.mark_turn_finished_no_requeue();
+                        }
                     }
                     NextStep::Dead(reason, monitors, links) => {
                         self.reactor.close_for_owner(pid);
@@ -2924,8 +3266,11 @@ impl ActorSystemInner {
             for (child_pid, spec_slot, spec_init) in children {
                 self.reactor.close_for_owner(child_pid);
                 let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                let mut release_token = false;
                 if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
+                    release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
+                    actor.pending_resume = None;
                     actor.heap.clear();
                     actor.gc_threshold = 128;
                     actor.mailbox.clear();
@@ -2937,15 +3282,21 @@ impl ActorSystemInner {
                         actor.status = ActorStatus::Waiting;
                     }
                 }
+                if release_token {
+                    self.mark_turn_finished_no_requeue();
+                }
             }
         } else {
             for (child_pid, _, _) in children {
                 self.reactor.close_for_owner(child_pid);
                 self.unregister_pid(child_pid);
                 let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                let mut release_token = false;
                 let (monitors, links) = if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
                     if child_pid == crashed_pid || !matches!(actor.status, ActorStatus::Dead(_)) {
+                        release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
+                        actor.pending_resume = None;
                         actor.status = ActorStatus::Dead(reason);
                         actor.heap.clear();
                         actor.mailbox.clear();
@@ -2959,6 +3310,9 @@ impl ActorSystemInner {
                 } else {
                     (Vec::new(), HashSet::new())
                 };
+                if release_token {
+                    self.mark_turn_finished_no_requeue();
+                }
                 for watcher in monitors {
                     let _ = self.send(child_pid, watcher, Self::down_message(child_pid));
                 }
