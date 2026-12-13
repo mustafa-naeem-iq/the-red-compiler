@@ -29,6 +29,7 @@ pub mod os {
     pub const O_NONBLOCK: i32 = 0x0004;
 
     pub const POLLIN: i16 = 0x0001;
+    pub const POLLOUT: i16 = 0x0004;
     #[allow(dead_code)]
     pub const POLLERR: i16 = 0x0008;
     #[allow(dead_code)]
@@ -143,6 +144,7 @@ pub mod os {
     pub const O_NONBLOCK: i32 = 0x0800;
 
     pub const POLLIN: i16 = 0x0001;
+    pub const POLLOUT: i16 = 0x0004;
     #[allow(dead_code)]
     pub const POLLERR: i16 = 0x0008;
     #[allow(dead_code)]

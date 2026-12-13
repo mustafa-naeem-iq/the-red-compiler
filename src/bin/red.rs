@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use red_compiler::{
     install_shutdown_signal_flag, load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality,
-    DetachedValue, PortPoolConfig, RED_NIL,
+    DetachedValue, NodeConfig, PortPoolConfig, RED_NIL,
 };
 
 static SERVE_STOP: AtomicBool = AtomicBool::new(false);
@@ -18,7 +18,7 @@ fn print_usage() {
         "red — Standalone RedActor + red.dust Ruby runtime (zero CRuby dependency)\n\
          \n\
          USAGE:\n\
-         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--serve] <file.rb>\n\
+         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--node <name> --cookie <secret> --node-listen <addr> --node-cert <pem> --node-key <pem> [--connect <addr>]...] [--serve] <file.rb>\n\
          \tred build [--slab <path>] <file.rb>\n\
          \n\
          OPTIONS:\n\
@@ -27,6 +27,12 @@ fn print_usage() {
          \t--timeout-ms <ms>          Idle wait timeout for run mode (default: 5000)\n\
          \t--port <name>=<n>:<p>[:a]  Register supervised Brick 3 Port pool (repeatable)\n\
          \t--port-timeout-ms <ms>     Default Port RPC deadline in ms (default: 3000)\n\
+         \t--node <name>              Enable distributed cluster node over TLS\n\
+         \t--cookie <secret>          Cluster shared authentication cookie\n\
+         \t--node-listen <addr>       Cluster TLS listener address (e.g. 127.0.0.1:4369)\n\
+         \t--node-cert <pem>          Cluster node TLS certificate PEM path\n\
+         \t--node-key <pem>           Cluster node TLS private key PEM path\n\
+         \t--connect <addr>           Connect to remote peer node TLS address (repeatable)\n\
          \t--serve                    Keep runtime alive serving async kqueue/epoll I/O\n"
     );
 }
@@ -73,6 +79,8 @@ enum Cmd {
         timeout_ms: u64,
         serve: bool,
         ports: Vec<PortPoolConfig>,
+        node: Option<NodeConfig>,
+        connect: Vec<String>,
     },
     Build {
         file: PathBuf,
@@ -96,6 +104,12 @@ fn parse_args() -> Result<Cmd, String> {
     let mut port_timeout_ms: u64 = 3000;
     let mut port_specs: Vec<String> = Vec::new();
     let mut serve = false;
+    let mut node_name: Option<String> = None;
+    let mut node_cookie: Option<String> = None;
+    let mut node_listen: Option<String> = None;
+    let mut node_cert: Option<String> = None;
+    let mut node_key: Option<String> = None;
+    let mut connect: Vec<String> = Vec::new();
     let mut file: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -140,6 +154,42 @@ fn parse_args() -> Result<Cmd, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --port-timeout-ms value '{ms}'"))?;
             }
+            "--node" => {
+                let n = args
+                    .next()
+                    .ok_or_else(|| "--node requires a node name".to_string())?;
+                node_name = Some(n);
+            }
+            "--cookie" => {
+                let c = args
+                    .next()
+                    .ok_or_else(|| "--cookie requires a cluster secret".to_string())?;
+                node_cookie = Some(c);
+            }
+            "--node-listen" => {
+                let a = args
+                    .next()
+                    .ok_or_else(|| "--node-listen requires an address".to_string())?;
+                node_listen = Some(a);
+            }
+            "--node-cert" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--node-cert requires a PEM path".to_string())?;
+                node_cert = Some(p);
+            }
+            "--node-key" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--node-key requires a key PEM path".to_string())?;
+                node_key = Some(p);
+            }
+            "--connect" => {
+                let a = args
+                    .next()
+                    .ok_or_else(|| "--connect requires a peer address".to_string())?;
+                connect.push(a);
+            }
             "--serve" => {
                 serve = true;
             }
@@ -167,6 +217,37 @@ fn parse_args() -> Result<Cmd, String> {
         ports.push(parse_port_spec(spec, port_timeout_ms)?);
     }
 
+    let node = if let Some(name) = node_name {
+        let cookie =
+            node_cookie.ok_or_else(|| "--cookie is required when --node is set".to_string())?;
+        let listen_addr = node_listen
+            .ok_or_else(|| "--node-listen is required when --node is set".to_string())?;
+        let cert_path =
+            node_cert.ok_or_else(|| "--node-cert is required when --node is set".to_string())?;
+        let key_path =
+            node_key.ok_or_else(|| "--node-key is required when --node is set".to_string())?;
+        Some(NodeConfig::new(
+            name,
+            cookie,
+            listen_addr,
+            cert_path,
+            key_path,
+        ))
+    } else {
+        if node_cookie.is_some()
+            || node_listen.is_some()
+            || node_cert.is_some()
+            || node_key.is_some()
+            || !connect.is_empty()
+        {
+            return Err(
+                "--cookie/--node-listen/--node-cert/--node-key/--connect require --node"
+                    .to_string(),
+            );
+        }
+        None
+    };
+
     match sub.as_str() {
         "run" => Ok(Cmd::Run {
             file,
@@ -175,6 +256,8 @@ fn parse_args() -> Result<Cmd, String> {
             timeout_ms,
             serve,
             ports,
+            node,
+            connect,
         }),
         "build" => Ok(Cmd::Build { file, slab }),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -221,12 +304,31 @@ fn main() {
             timeout_ms,
             serve,
             ports,
+            node,
+            connect,
         } => {
             let sys =
                 ActorSystem::open(&slab, 512, 4 * 1024 * 1024, workers, 2000).unwrap_or_else(|e| {
                     eprintln!("error opening {}: {e}", slab.display());
                     process::exit(1);
                 });
+            if let Some(cfg) = node {
+                let nname = cfg.name.clone();
+                let addr = sys.start_node(cfg).unwrap_or_else(|e| {
+                    eprintln!("error starting cluster node '{nname}': {e}");
+                    process::exit(1);
+                });
+                eprintln!("[red node] name={nname} listen={addr}");
+                for peer in &connect {
+                    match sys.connect_node(peer) {
+                        Ok(pname) => eprintln!("[red node] connected peer={pname} addr={peer}"),
+                        Err(e) => {
+                            eprintln!("error connecting to peer '{peer}': {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+            }
             for cfg in ports {
                 let pname = cfg.name.clone();
                 if let Err(e) = sys.register_port_pool(cfg) {

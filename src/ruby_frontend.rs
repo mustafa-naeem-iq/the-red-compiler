@@ -13,8 +13,9 @@ use crate::actor::{
     ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY,
     ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD, ACTOR_HELPER_LEN,
     ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_GET, ACTOR_HELPER_MAP_KEYS,
-    ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
-    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_OBJ_CLASS,
+    ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES, ACTOR_HELPER_MONITOR,
+    ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC, ACTOR_HELPER_NODES,
+    ACTOR_HELPER_NODE_CONNECT, ACTOR_HELPER_NODE_SELF, ACTOR_HELPER_OBJ_CLASS,
     ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_SET_FIELD,
     ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
     ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RECV_TRY,
@@ -28,10 +29,10 @@ use crate::actor::{
     ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT,
     ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I,
     ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ,
-    ACTOR_HELPER_WHEREIS,
+    ACTOR_HELPER_WHEREIS, ACTOR_HELPER_WHEREIS_REMOTE,
 };
 use crate::hash::{SlotId, SlotKey};
-use crate::ir::{IrBuilder, IrFunction, LabelId, SelectCond, VReg};
+use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::slab::CoatQuality;
 use crate::value::{
     intern_symbol, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
@@ -4118,6 +4119,7 @@ struct FnLowerer<'a> {
     coro_enabled: bool,
     coro_locals: Vec<String>,
     coro_frame: Option<VReg>,
+    coro_fresh_label: Option<LabelId>,
     coro_dispatch_label: Option<LabelId>,
     coro_resume_points: Vec<(i64, LabelId, usize)>,
 }
@@ -4155,6 +4157,7 @@ impl<'a> FnLowerer<'a> {
             coro_enabled: false,
             coro_locals: Vec::new(),
             coro_frame: None,
+            coro_fresh_label: None,
             coro_dispatch_label: None,
             coro_resume_points: Vec::new(),
         }
@@ -4176,6 +4179,7 @@ impl<'a> FnLowerer<'a> {
         self.b.branch_eq(frame, self.nil, l_fresh, l_dispatch);
         self.b.bind_label(l_fresh);
         self.coro_frame = Some(frame);
+        self.coro_fresh_label = Some(l_fresh);
         self.coro_dispatch_label = Some(l_dispatch);
     }
 
@@ -4923,7 +4927,10 @@ impl<'a> FnLowerer<'a> {
             Expr::Var(name) => {
                 if self.locals.contains_key(name) {
                     self.read_local_var(name)
-                } else if matches!(name.as_str(), "self_pid" | "sender_pid" | "receive") {
+                } else if matches!(
+                    name.as_str(),
+                    "self_pid" | "sender_pid" | "receive" | "node_self" | "nodes"
+                ) {
                     self.lower_builtin_call(name, &[])
                 } else if self.current_class.as_ref().is_some_and(|c| {
                     self.layout
@@ -5548,6 +5555,48 @@ impl<'a> FnLowerer<'a> {
                 self.b.bind_label(l_after);
                 Ok(out)
             }
+            "monitor" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("monitor expects (pid)"));
+                }
+                let pid = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_MONITOR, pid, self.zero))
+            }
+            "node_connect" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("node_connect expects (addr)"));
+                }
+                let addr = self.lower_expr(&args[0])?;
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_NODE_CONNECT, addr, self.zero))
+            }
+            "whereis_remote" => {
+                if args.len() != 2 {
+                    return Err(RubyFrontendError::new(
+                        "whereis_remote expects (node_name, :name)",
+                    ));
+                }
+                let node_v = self.lower_expr(&args[0])?;
+                let reg_v = self.lower_expr(&args[1])?;
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_WHEREIS_REMOTE, node_v, reg_v))
+            }
+            "node_self" => {
+                if !args.is_empty() {
+                    return Err(RubyFrontendError::new("node_self takes 0 arguments"));
+                }
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_NODE_SELF, self.zero, self.zero))
+            }
+            "nodes" => {
+                if !args.is_empty() {
+                    return Err(RubyFrontendError::new("nodes takes 0 arguments"));
+                }
+                Ok(self.b.call_helper(ACTOR_HELPER_NODES, self.zero, self.zero))
+            }
             "puts" => {
                 if args.is_empty() {
                     return Ok(self.b.call_helper(ACTOR_HELPER_PUTS, self.nil, self.zero));
@@ -5599,6 +5648,11 @@ impl<'a> FnLowerer<'a> {
                     | "link"
                     | "trap_exit"
                     | "receive"
+                    | "monitor"
+                    | "node_connect"
+                    | "whereis_remote"
+                    | "node_self"
+                    | "nodes"
                     | "puts"
             )
         {
@@ -6205,9 +6259,33 @@ impl<'a> FnLowerer<'a> {
 
         self.b.bind_label(self.ret_label);
         self.b.ret(self.ret_val);
-        self.b
+        let mut ir = self
+            .b
             .build()
-            .map_err(|e| RubyFrontendError::new(format!("IR build error: {e:?}")))
+            .map_err(|e| RubyFrontendError::new(format!("IR build error: {e:?}")))?;
+        if let (Some(l_fresh), Some(l_dispatch)) = (self.coro_fresh_label, self.coro_dispatch_label)
+        {
+            // Place the resume dispatcher right after entry and before l_fresh so every
+            // dispatch -> l_resume jump is strictly forward (no spurious loop backedges).
+            let fresh_pos = ir
+                .insts
+                .iter()
+                .position(|i| *i == Inst::Label(l_fresh))
+                .expect("fresh label missing");
+            let disp_pos = ir
+                .insts
+                .iter()
+                .position(|i| *i == Inst::Label(l_dispatch))
+                .expect("dispatch label missing");
+            let ret_pos = ir
+                .insts
+                .iter()
+                .position(|i| *i == Inst::Label(self.ret_label))
+                .expect("ret label missing");
+            let dispatch_block: Vec<Inst> = ir.insts.drain(disp_pos..ret_pos).collect();
+            ir.insts.splice(fresh_pos..fresh_pos, dispatch_block);
+        }
+        Ok(ir)
     }
 }
 

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::dispatch::{default_interpreter_trampoline, SlotFn, VmContext};
+use crate::dist::{DistRuntime, NodeConfig};
 use crate::engine::{CodeKvEngine, PaintOutcome};
 use crate::hash::{SlotId, SlotKey};
 use crate::io_reactor::{AcceptMode, IoMetrics, IoReactor, SocketId};
@@ -117,6 +118,11 @@ pub const ACTOR_HELPER_BLOCK_CURRENT: u16 = 88;
 pub const ACTOR_HELPER_RECV_TRY: u16 = 89;
 pub const ACTOR_HELPER_CORO_SUSPEND: u16 = 90;
 pub const ACTOR_HELPER_CORO_TAKE_FRAME: u16 = 91;
+pub const ACTOR_HELPER_MONITOR: u16 = 92;
+pub const ACTOR_HELPER_NODE_CONNECT: u16 = 93;
+pub const ACTOR_HELPER_WHEREIS_REMOTE: u16 = 94;
+pub const ACTOR_HELPER_NODE_SELF: u16 = 95;
+pub const ACTOR_HELPER_NODES: u16 = 96;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -128,12 +134,48 @@ const MAX_PREEMPT_YIELD_DEPTH: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActorId(pub u64);
 
+const NODE_SLOT_MASK: u64 = 0x03FF_FFFF;
+
+impl ActorId {
+    #[inline]
+    pub const fn local(local_pid: u32) -> Self {
+        Self(local_pid as u64)
+    }
+
+    #[inline]
+    pub const fn remote(node_slot: u32, local_pid: u32) -> Self {
+        Self((((node_slot as u64) & NODE_SLOT_MASK) << 32) | (local_pid as u64))
+    }
+
+    #[inline]
+    pub const fn node_slot(self) -> u32 {
+        ((self.0 >> 32) & NODE_SLOT_MASK) as u32
+    }
+
+    #[inline]
+    pub const fn local_part(self) -> u32 {
+        (self.0 & 0xFFFF_FFFF) as u32
+    }
+
+    #[inline]
+    pub const fn is_remote(self) -> bool {
+        self.node_slot() != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitReason {
     Normal,
     Killed,
     ReductionLimit,
+    NoConnection,
     Crashed(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonitorEntry {
+    watcher: ActorId,
+    structured: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,7 +327,7 @@ struct Actor {
     killed: Arc<AtomicBool>,
     max_total_reductions: Option<u64>,
     used_reductions: u64,
-    monitors: Vec<ActorId>,
+    monitors: Vec<MonitorEntry>,
     links: HashSet<ActorId>,
     trap_exit: bool,
     supervisor: Option<SupervisorPolicy>,
@@ -1497,6 +1539,81 @@ unsafe extern "C" fn helper_coro_take_frame(ctx: *mut VmContext, _a: i64, _b: i6
     e.resume_frame.take().map_or(RED_NIL, |r| r.0)
 }
 
+unsafe extern "C" fn helper_monitor(ctx: *mut VmContext, target_pid: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(target) = decode_actor_id(target_pid) else {
+        return fail_actor(ctx, e, -12);
+    };
+    let ok = e.system.monitor_structured(e.pid, target);
+    RedValue::from_bool(ok).0
+}
+
+unsafe extern "C" fn helper_node_connect(ctx: *mut VmContext, addr_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(addr) = e.heap.str_bytes(RedValue(addr_raw)) else {
+        return fail_actor(ctx, e, -13);
+    };
+    match e.system.dist.connect_node_from_inner(addr) {
+        Ok(name) => e
+            .heap
+            .alloc_str(name)
+            .map(|rv| rv.0)
+            .unwrap_or_else(|_| fail_actor(ctx, e, -2)),
+        Err(_) => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_whereis_remote(
+    ctx: *mut VmContext,
+    node_raw: i64,
+    reg_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(node_name) = extract_nif_name(e, node_raw) else {
+        return RED_NIL;
+    };
+    let Some(reg_name) = extract_nif_name(e, reg_raw) else {
+        return RED_NIL;
+    };
+    let sym_id = intern_symbol(&reg_name);
+    match e
+        .system
+        .dist
+        .whereis_remote(&node_name, sym_id, Duration::from_secs(2))
+    {
+        Some(pid) => RedValue::from_pid(pid.0).0,
+        None => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_node_self(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    match e.system.dist.node_name() {
+        Some(name) => e
+            .heap
+            .alloc_str(name)
+            .map(|rv| rv.0)
+            .unwrap_or_else(|_| fail_actor(ctx, e, -2)),
+        None => RED_NIL,
+    }
+}
+
+unsafe extern "C" fn helper_nodes(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let names = e.system.dist.connected_nodes();
+    let mut vals = Vec::with_capacity(names.len());
+    for n in names {
+        match e.heap.alloc_str(n) {
+            Ok(rv) => vals.push(rv),
+            Err(_) => return fail_actor(ctx, e, -2),
+        }
+    }
+    e.heap
+        .alloc_array(vals)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -2))
+}
+
 unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let sys = e.system;
@@ -1562,6 +1679,7 @@ pub(crate) struct ActorSystemInner {
     sup_groups: Mutex<HashMap<SupervisorGroupId, SupervisorGroup>>,
     capture_output: AtomicBool,
     captured_output: Mutex<Vec<String>>,
+    dist: Arc<DistRuntime>,
 }
 
 /// BEAM-style share-nothing preemptive actor runtime backed by `CodeKvEngine`.
@@ -1582,7 +1700,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 92] = [
+        let helpers: [SlotFn; 97] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1675,6 +1793,11 @@ impl ActorSystem {
             helper_recv_try,
             helper_coro_suspend,
             helper_coro_take_frame,
+            helper_monitor,
+            helper_node_connect,
+            helper_whereis_remote,
+            helper_node_self,
+            helper_nodes,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -1709,7 +1832,9 @@ impl ActorSystem {
             sup_groups: Mutex::new(HashMap::new()),
             capture_output: AtomicBool::new(false),
             captured_output: Mutex::new(Vec::new()),
+            dist: DistRuntime::new(),
         });
+        inner.dist.bind_system(&inner);
 
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
@@ -1803,7 +1928,40 @@ impl ActorSystem {
     }
 
     pub fn monitor(&self, watcher: ActorId, target: ActorId) -> bool {
-        self.inner.monitor(watcher, target)
+        self.inner.monitor_internal(watcher, target, false)
+    }
+
+    pub fn monitor_structured(&self, watcher: ActorId, target: ActorId) -> bool {
+        self.inner.monitor_internal(watcher, target, true)
+    }
+
+    pub fn start_node(&self, cfg: NodeConfig) -> io::Result<SocketAddr> {
+        self.inner.dist.start_node(cfg, Arc::clone(&self.inner))
+    }
+
+    pub fn connect_node(&self, addr: &str) -> io::Result<String> {
+        self.inner.dist.connect_node(addr, Arc::clone(&self.inner))
+    }
+
+    pub fn disconnect_node(&self, peer_name: &str) -> bool {
+        self.inner.dist.disconnect_node(peer_name)
+    }
+
+    pub fn connected_nodes(&self) -> Vec<String> {
+        self.inner.dist.connected_nodes()
+    }
+
+    pub fn node_name(&self) -> Option<String> {
+        self.inner.dist.node_name()
+    }
+
+    pub fn whereis_remote(
+        &self,
+        node_name: &str,
+        sym_id: u32,
+        timeout: Duration,
+    ) -> Option<ActorId> {
+        self.inner.dist.whereis_remote(node_name, sym_id, timeout)
     }
 
     pub fn link(&self, a: ActorId, b: ActorId) -> bool {
@@ -2024,6 +2182,7 @@ impl ActorSystem {
 
 impl Drop for ActorSystem {
     fn drop(&mut self) {
+        self.inner.dist.shutdown();
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.reactor.wake();
         if let Some(handle) = self.reactor_thread.lock().unwrap().take() {
@@ -2420,19 +2579,57 @@ impl ActorSystemInner {
         pid
     }
 
-    pub fn monitor(&self, watcher: ActorId, target: ActorId) -> bool {
+    pub(crate) fn monitor_structured(&self, watcher: ActorId, target: ActorId) -> bool {
+        self.monitor_internal(watcher, target, true)
+    }
+
+    fn monitor_internal(&self, watcher: ActorId, target: ActorId, structured: bool) -> bool {
+        if target.is_remote() {
+            if self.dist.send_monitor(watcher, target, structured) {
+                return true;
+            }
+            if structured {
+                let _ = self.send_detached(
+                    target,
+                    watcher,
+                    Self::structured_down_message(target, ExitReason::NoConnection),
+                );
+            } else {
+                let _ = self.send(target, watcher, Self::down_message(target));
+            }
+            return false;
+        }
         let target_arc = self.actors.lock().unwrap().get(&target).cloned();
         let Some(arc) = target_arc else {
-            let _ = self.send(target, watcher, Self::down_message(target));
+            if structured {
+                let _ = self.send_detached(
+                    target,
+                    watcher,
+                    Self::structured_down_message(target, ExitReason::Crashed(-1)),
+                );
+            } else {
+                let _ = self.send(target, watcher, Self::down_message(target));
+            }
             return false;
         };
         let mut guard = arc.lock().unwrap();
-        if matches!(guard.status, ActorStatus::Dead(_)) {
+        if let ActorStatus::Dead(reason) = guard.status {
             drop(guard);
-            let _ = self.send(target, watcher, Self::down_message(target));
+            if structured {
+                let _ = self.send_detached(
+                    target,
+                    watcher,
+                    Self::structured_down_message(target, reason),
+                );
+            } else {
+                let _ = self.send(target, watcher, Self::down_message(target));
+            }
             return true;
         }
-        guard.monitors.push(watcher);
+        guard.monitors.push(MonitorEntry {
+            watcher,
+            structured,
+        });
         true
     }
 
@@ -2441,8 +2638,157 @@ impl ActorSystemInner {
             ExitReason::Normal => 0,
             ExitReason::Killed => -9,
             ExitReason::ReductionLimit => -10,
+            ExitReason::NoConnection => -11,
             ExitReason::Crashed(c) => c,
         }
+    }
+
+    fn exit_reason_from_code(code: i64) -> ExitReason {
+        match code {
+            0 => ExitReason::Normal,
+            -9 => ExitReason::Killed,
+            -10 => ExitReason::ReductionLimit,
+            -11 => ExitReason::NoConnection,
+            other => ExitReason::Crashed(other),
+        }
+    }
+
+    fn structured_down_message_code(dead_pid: ActorId, code: i64) -> DetachedValue {
+        DetachedValue::Array(vec![
+            DetachedValue::Str("DOWN".to_string()),
+            DetachedValue::Imm(RedValue::from_pid(dead_pid.0).0),
+            DetachedValue::Imm(RedValue::from_int(code).0),
+        ])
+    }
+
+    fn structured_down_message(dead_pid: ActorId, reason: ExitReason) -> DetachedValue {
+        Self::structured_down_message_code(dead_pid, Self::exit_reason_code(reason))
+    }
+
+    fn notify_monitors(&self, dead_pid: ActorId, reason: ExitReason, monitors: Vec<MonitorEntry>) {
+        let code = Self::exit_reason_code(reason);
+        for m in monitors {
+            if m.watcher.is_remote() {
+                let _ = self
+                    .dist
+                    .send_down_notify(m.watcher, dead_pid, code, m.structured);
+            } else if m.structured {
+                let _ = self.send_detached(
+                    dead_pid,
+                    m.watcher,
+                    Self::structured_down_message_code(dead_pid, code),
+                );
+            } else {
+                let _ = self.send(dead_pid, m.watcher, Self::down_message(dead_pid));
+            }
+        }
+    }
+
+    pub(crate) fn deliver_remote_message(
+        &self,
+        from: ActorId,
+        to: ActorId,
+        payload: DetachedValue,
+    ) {
+        let _ = self.send_detached(from, to, payload);
+    }
+
+    pub(crate) fn register_remote_monitor(
+        &self,
+        peer_slot: u32,
+        watcher_local: u32,
+        target_local: u32,
+        structured: bool,
+    ) {
+        let watcher = ActorId::remote(peer_slot, watcher_local);
+        let target = ActorId::local(target_local);
+        let target_arc = self.actors.lock().unwrap().get(&target).cloned();
+        let Some(arc) = target_arc else {
+            let _ = self.dist.send_down_notify(
+                watcher,
+                target,
+                Self::exit_reason_code(ExitReason::Crashed(-1)),
+                structured,
+            );
+            return;
+        };
+        let mut guard = arc.lock().unwrap();
+        if let ActorStatus::Dead(reason) = guard.status {
+            drop(guard);
+            let _ = self.dist.send_down_notify(
+                watcher,
+                target,
+                Self::exit_reason_code(reason),
+                structured,
+            );
+            return;
+        }
+        guard.monitors.push(MonitorEntry {
+            watcher,
+            structured,
+        });
+    }
+
+    pub(crate) fn deliver_remote_down(
+        &self,
+        watcher_local: u32,
+        dead_remote: ActorId,
+        reason_code: i64,
+        structured: bool,
+    ) {
+        let watcher = ActorId::local(watcher_local);
+        if structured {
+            let _ = self.send_detached(
+                dead_remote,
+                watcher,
+                Self::structured_down_message_code(dead_remote, reason_code),
+            );
+        } else {
+            let _ = self.send(dead_remote, watcher, Self::down_message(dead_remote));
+        }
+    }
+
+    pub(crate) fn register_remote_link(
+        &self,
+        peer_slot: u32,
+        remote_a_local: u32,
+        target_b_local: u32,
+    ) {
+        let remote_a = ActorId::remote(peer_slot, remote_a_local);
+        let b = ActorId::local(target_b_local);
+        let target_arc = self.actors.lock().unwrap().get(&b).cloned();
+        let Some(arc) = target_arc else {
+            let _ = self.dist.send_exit_signal(
+                b,
+                remote_a,
+                Self::exit_reason_code(ExitReason::Crashed(-1)),
+            );
+            return;
+        };
+        let mut guard = arc.lock().unwrap();
+        if let ActorStatus::Dead(reason) = guard.status {
+            drop(guard);
+            let _ = self
+                .dist
+                .send_exit_signal(b, remote_a, Self::exit_reason_code(reason));
+            return;
+        }
+        guard.links.insert(remote_a);
+        drop(guard);
+        self.dist.add_remote_link(peer_slot, b, remote_a_local);
+    }
+
+    pub(crate) fn deliver_remote_exit(
+        &self,
+        dead_remote: ActorId,
+        target_local: u32,
+        reason_code: i64,
+    ) {
+        self.deliver_exit_signal(
+            dead_remote,
+            Self::exit_reason_from_code(reason_code),
+            ActorId::local(target_local),
+        );
     }
 
     fn exit_message(dead_pid: ActorId, reason: ExitReason) -> DetachedValue {
@@ -2454,6 +2800,12 @@ impl ActorSystemInner {
     }
 
     fn deliver_exit_signal(&self, dead_pid: ActorId, reason: ExitReason, target: ActorId) {
+        if target.is_remote() {
+            let _ = self
+                .dist
+                .send_exit_signal(dead_pid, target, Self::exit_reason_code(reason));
+            return;
+        }
         let target_arc = self.actors.lock().unwrap().get(&target).cloned();
         let Some(arc) = target_arc else {
             return;
@@ -2506,6 +2858,37 @@ impl ActorSystemInner {
     pub fn link(&self, a: ActorId, b: ActorId) -> bool {
         if a == b {
             return true;
+        }
+        if !a.is_remote() && b.is_remote() {
+            let Some(arc_a) = self.actors.lock().unwrap().get(&a).cloned() else {
+                let _ = self.dist.send_exit_signal(
+                    a,
+                    b,
+                    Self::exit_reason_code(ExitReason::Crashed(-1)),
+                );
+                return false;
+            };
+            {
+                let mut ga = arc_a.lock().unwrap();
+                if let ActorStatus::Dead(ra) = ga.status {
+                    drop(ga);
+                    let _ = self.dist.send_exit_signal(a, b, Self::exit_reason_code(ra));
+                    return false;
+                }
+                ga.links.insert(b);
+            }
+            if !self.dist.send_link(a, b) {
+                {
+                    let mut ga = arc_a.lock().unwrap();
+                    ga.links.remove(&b);
+                }
+                self.deliver_exit_signal(b, ExitReason::NoConnection, a);
+                return false;
+            }
+            return true;
+        }
+        if a.is_remote() && !b.is_remote() {
+            return self.link(b, a);
         }
         let (arc_a, arc_b) = {
             let map = self.actors.lock().unwrap();
@@ -2615,6 +2998,13 @@ impl ActorSystemInner {
     }
 
     pub fn send_detached(&self, from: ActorId, to: ActorId, payload: DetachedValue) -> bool {
+        if to.is_remote() {
+            let ok = self.dist.send_remote(from, to, &payload);
+            if ok {
+                self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            return ok;
+        }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum EnqueueAction {
             None,
@@ -2707,9 +3097,7 @@ impl ActorSystemInner {
 
         self.reactor.close_for_owner(pid);
         self.unregister_pid(pid);
-        for watcher in monitors_to_notify {
-            let _ = self.send(pid, watcher, Self::down_message(pid));
-        }
+        self.notify_monitors(pid, ExitReason::Killed, monitors_to_notify);
         self.notify_links(pid, ExitReason::Killed, links_to_notify);
         if release_token {
             self.mark_turn_finished_no_requeue();
@@ -2885,7 +3273,7 @@ impl ActorSystemInner {
                 max_total_reductions: Option<u64>,
                 used_reductions: u64,
             },
-            KilledInQueue(Vec<ActorId>),
+            KilledInQueue(Vec<MonitorEntry>),
             EmptyMailbox,
         }
 
@@ -2937,9 +3325,7 @@ impl ActorSystemInner {
             Prep::KilledInQueue(monitors) => {
                 self.reactor.close_for_owner(pid);
                 self.unregister_pid(pid);
-                for watcher in monitors {
-                    let _ = self.send(pid, watcher, Self::down_message(pid));
-                }
+                self.notify_monitors(pid, ExitReason::Killed, monitors);
                 self.mark_turn_finished_no_requeue();
             }
             Prep::Run {
@@ -3072,7 +3458,7 @@ impl ActorSystemInner {
                         timeout_ms: Option<u64>,
                         wait_seq: u64,
                     },
-                    Dead(ExitReason, Vec<ActorId>, HashSet<ActorId>),
+                    Dead(ExitReason, Vec<MonitorEntry>, HashSet<ActorId>),
                     GroupCrash {
                         gid: SupervisorGroupId,
                         reason: ExitReason,
@@ -3216,9 +3602,7 @@ impl ActorSystemInner {
                     NextStep::Dead(reason, monitors, links) => {
                         self.reactor.close_for_owner(pid);
                         self.unregister_pid(pid);
-                        for watcher in monitors {
-                            let _ = self.send(pid, watcher, Self::down_message(pid));
-                        }
+                        self.notify_monitors(pid, reason, monitors);
                         self.notify_links(pid, reason, links);
                         self.mark_turn_finished_no_requeue();
                     }
@@ -3313,9 +3697,7 @@ impl ActorSystemInner {
                 if release_token {
                     self.mark_turn_finished_no_requeue();
                 }
-                for watcher in monitors {
-                    let _ = self.send(child_pid, watcher, Self::down_message(child_pid));
-                }
+                self.notify_monitors(child_pid, reason, monitors);
                 self.notify_links(child_pid, reason, links);
             }
         }

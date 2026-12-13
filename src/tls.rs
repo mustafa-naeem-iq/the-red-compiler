@@ -6,20 +6,26 @@ use std::sync::OnceLock;
 use crate::sys::os;
 
 const SSL_FILETYPE_PEM: c_int = 1;
+const SSL_VERIFY_NONE: c_int = 0;
+const SSL_VERIFY_PEER: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
 const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
 
-type TlsServerMethodFn = unsafe extern "C" fn() -> *const c_void;
+type TlsMethodFn = unsafe extern "C" fn() -> *const c_void;
 type SslCtxNewFn = unsafe extern "C" fn(method: *const c_void) -> *mut c_void;
 type SslCtxFreeFn = unsafe extern "C" fn(ctx: *mut c_void);
 type SslCtxUseFileFn =
     unsafe extern "C" fn(ctx: *mut c_void, file: *const c_char, typ: c_int) -> c_int;
 type SslCtxCheckKeyFn = unsafe extern "C" fn(ctx: *mut c_void) -> c_int;
+type SslCtxSetVerifyFn =
+    unsafe extern "C" fn(ctx: *mut c_void, mode: c_int, callback: *const c_void);
+type SslCtxLoadVerifyLocationsFn =
+    unsafe extern "C" fn(ctx: *mut c_void, ca_file: *const c_char, ca_path: *const c_char) -> c_int;
 type SslNewFn = unsafe extern "C" fn(ctx: *mut c_void) -> *mut c_void;
 type SslFreeFn = unsafe extern "C" fn(ssl: *mut c_void);
 type SslSetFdFn = unsafe extern "C" fn(ssl: *mut c_void, fd: c_int) -> c_int;
-type SslSetAcceptStateFn = unsafe extern "C" fn(ssl: *mut c_void);
+type SslSetStateFn = unsafe extern "C" fn(ssl: *mut c_void);
 type SslDoHandshakeFn = unsafe extern "C" fn(ssl: *mut c_void) -> c_int;
 type SslReadFn = unsafe extern "C" fn(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
 type SslWriteFn = unsafe extern "C" fn(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
@@ -27,16 +33,20 @@ type SslShutdownFn = unsafe extern "C" fn(ssl: *mut c_void) -> c_int;
 type SslGetErrorFn = unsafe extern "C" fn(ssl: *mut c_void, ret: c_int) -> c_int;
 
 struct OpenSslApi {
-    tls_server_method: TlsServerMethodFn,
+    tls_server_method: TlsMethodFn,
+    tls_client_method: TlsMethodFn,
     ssl_ctx_new: SslCtxNewFn,
     ssl_ctx_free: SslCtxFreeFn,
     ssl_ctx_use_cert_file: SslCtxUseFileFn,
     ssl_ctx_use_key_file: SslCtxUseFileFn,
     ssl_ctx_check_private_key: SslCtxCheckKeyFn,
+    ssl_ctx_set_verify: SslCtxSetVerifyFn,
+    ssl_ctx_load_verify_locations: SslCtxLoadVerifyLocationsFn,
     ssl_new: SslNewFn,
     ssl_free: SslFreeFn,
     ssl_set_fd: SslSetFdFn,
-    ssl_set_accept_state: SslSetAcceptStateFn,
+    ssl_set_accept_state: SslSetStateFn,
+    ssl_set_connect_state: SslSetStateFn,
     ssl_do_handshake: SslDoHandshakeFn,
     ssl_read: SslReadFn,
     ssl_write: SslWriteFn,
@@ -86,9 +96,13 @@ fn load_openssl() -> Result<&'static OpenSslApi, io::Error> {
 
         unsafe {
             Ok(OpenSslApi {
-                tls_server_method: core::mem::transmute::<*mut c_void, TlsServerMethodFn>(sym(
+                tls_server_method: core::mem::transmute::<*mut c_void, TlsMethodFn>(sym(
                     handle,
                     "TLS_server_method",
+                )?),
+                tls_client_method: core::mem::transmute::<*mut c_void, TlsMethodFn>(sym(
+                    handle,
+                    "TLS_client_method",
                 )?),
                 ssl_ctx_new: core::mem::transmute::<*mut c_void, SslCtxNewFn>(sym(
                     handle,
@@ -109,15 +123,31 @@ fn load_openssl() -> Result<&'static OpenSslApi, io::Error> {
                 ssl_ctx_check_private_key: core::mem::transmute::<*mut c_void, SslCtxCheckKeyFn>(
                     sym(handle, "SSL_CTX_check_private_key")?,
                 ),
+                ssl_ctx_set_verify: core::mem::transmute::<*mut c_void, SslCtxSetVerifyFn>(sym(
+                    handle,
+                    "SSL_CTX_set_verify",
+                )?),
+                ssl_ctx_load_verify_locations: core::mem::transmute::<
+                    *mut c_void,
+                    SslCtxLoadVerifyLocationsFn,
+                >(sym(
+                    handle,
+                    "SSL_CTX_load_verify_locations",
+                )?),
                 ssl_new: core::mem::transmute::<*mut c_void, SslNewFn>(sym(handle, "SSL_new")?),
                 ssl_free: core::mem::transmute::<*mut c_void, SslFreeFn>(sym(handle, "SSL_free")?),
                 ssl_set_fd: core::mem::transmute::<*mut c_void, SslSetFdFn>(sym(
                     handle,
                     "SSL_set_fd",
                 )?),
-                ssl_set_accept_state: core::mem::transmute::<*mut c_void, SslSetAcceptStateFn>(
-                    sym(handle, "SSL_set_accept_state")?,
-                ),
+                ssl_set_accept_state: core::mem::transmute::<*mut c_void, SslSetStateFn>(sym(
+                    handle,
+                    "SSL_set_accept_state",
+                )?),
+                ssl_set_connect_state: core::mem::transmute::<*mut c_void, SslSetStateFn>(sym(
+                    handle,
+                    "SSL_set_connect_state",
+                )?),
                 ssl_do_handshake: core::mem::transmute::<*mut c_void, SslDoHandshakeFn>(sym(
                     handle,
                     "SSL_do_handshake",
@@ -203,6 +233,58 @@ impl Drop for TlsServerCtx {
     }
 }
 
+pub(crate) struct TlsClientCtx {
+    raw: *mut c_void,
+    api: &'static OpenSslApi,
+}
+
+unsafe impl Send for TlsClientCtx {}
+unsafe impl Sync for TlsClientCtx {}
+
+impl TlsClientCtx {
+    pub fn new(ca_cert_path: Option<&str>) -> io::Result<Self> {
+        let api = load_openssl()?;
+        unsafe {
+            let method = (api.tls_client_method)();
+            let ctx = (api.ssl_ctx_new)(method);
+            if ctx.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "SSL_CTX_new (client) returned null",
+                ));
+            }
+            if let Some(ca_path) = ca_cert_path {
+                let ca_c = CString::new(ca_path).map_err(|_| {
+                    (api.ssl_ctx_free)(ctx);
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid CA cert path")
+                })?;
+                if (api.ssl_ctx_load_verify_locations)(ctx, ca_c.as_ptr(), core::ptr::null()) != 1 {
+                    (api.ssl_ctx_free)(ctx);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to load CA cert file '{ca_path}'"),
+                    ));
+                }
+                (api.ssl_ctx_set_verify)(ctx, SSL_VERIFY_PEER, core::ptr::null());
+            } else {
+                (api.ssl_ctx_set_verify)(ctx, SSL_VERIFY_NONE, core::ptr::null());
+            }
+            Ok(Self { raw: ctx, api })
+        }
+    }
+}
+
+impl Drop for TlsClientCtx {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.api.ssl_ctx_free)(self.raw);
+            }
+            self.raw = core::ptr::null_mut();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TlsHandshakeState {
     Done,
@@ -244,6 +326,29 @@ impl TlsConn {
                 return Err(io::Error::new(io::ErrorKind::Other, "SSL_set_fd failed"));
             }
             (ctx.api.ssl_set_accept_state)(ssl);
+            Ok(Self {
+                ssl,
+                api: ctx.api,
+                handshake_done: false,
+                io_error: false,
+            })
+        }
+    }
+
+    pub fn new_client(ctx: &TlsClientCtx, fd: c_int) -> io::Result<Self> {
+        unsafe {
+            let ssl = (ctx.api.ssl_new)(ctx.raw);
+            if ssl.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "SSL_new (client) returned null",
+                ));
+            }
+            if (ctx.api.ssl_set_fd)(ssl, fd) != 1 {
+                (ctx.api.ssl_free)(ssl);
+                return Err(io::Error::new(io::ErrorKind::Other, "SSL_set_fd failed"));
+            }
+            (ctx.api.ssl_set_connect_state)(ssl);
             Ok(Self {
                 ssl,
                 api: ctx.api,
