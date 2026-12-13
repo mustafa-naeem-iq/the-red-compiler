@@ -281,6 +281,185 @@ Dir.mktmpdir("red_cruby_test") do |dir|
   raise "actor child 2 failed: #{ao2}" unless as2.success?
   assert_eq("warm", ao2.strip, "actor child 2 runs warm from red.dust")
 
+  # 10. Option 4: Shape IVC, GC write-barrier stress, Constant IC, MRO DirectSlot,
+  # Builtin fast paths, and widened Rails YARV opcodes.
+  eval(<<~'RUBY')
+    module Opt4Mixin
+      def mod_add(x)
+        x + 7
+      end
+    end
+
+    class Opt4Demo
+      include Opt4Mixin
+      CONST_VAL = 100
+
+      def initialize(n)
+        @f0 = 0
+        @f1 = 1
+        @f2 = 2
+        if n > 4
+          @f3 = 3
+          @f4 = 4
+          @f5 = 5
+          @f6 = 6
+          @f7 = 7
+        end
+        @buf = nil
+        @map = {}
+      end
+
+      def rw_embedded(val)
+        @f1 = val
+        @f1
+      end
+
+      def rw_heap(val)
+        @f6 = val
+        @f6
+      end
+
+      def read_const
+        CONST_VAL
+      end
+
+      def target_inc(x)
+        x + 1
+      end
+
+      def call_other(other, x)
+        other.target_inc(x) + other.mod_add(x)
+      end
+
+      def hash_ops(h, k, v)
+        h[k] = v
+        [h[k], h.key?(k), h.size, h.empty?]
+      end
+
+      def ary_ops(a, x)
+        a << x
+        [a[0], a.length, a.empty?]
+      end
+
+      def str_ops(s1, s2)
+        s1 << "!"
+        [s1 == s2, s1.length, s1.bytesize, s1.empty?, s1.freeze.frozen?]
+      end
+
+      def pred_ops(x, n)
+        [!x, x.nil?, n.succ, x.is_a?(String)]
+      end
+
+      def dupn_memo(h, k, v)
+        h[k] ||= v
+        h[k]
+      end
+
+      def branchnil_safe(x)
+        x&.to_s
+      end
+
+      def def_ivar_ops
+        a = defined?(@f0)
+        b = defined?(@never_set)
+        c = defined?(@f0) ? 1 : 0
+        [a, b, c]
+      end
+
+      def interp_ops(a, b)
+        "x-#{a}-#{b}"
+      end
+
+      def dupary_and_uminus
+        [([1, :a, "b", 1.5]), (-"frozen").frozen?]
+      end
+
+      def sum5(a, b, c, d, e)
+        a + b + c + d + e
+      end
+
+      def opt_fn(a, b = 10, c = a + b)
+        a + b + c
+      end
+    end
+
+    class Opt4CustomToS
+      def to_s
+        12345
+      end
+    end
+  RUBY
+
+  %i[
+    initialize rw_embedded rw_heap read_const target_inc call_other
+    hash_ops ary_ops str_ops pred_ops dupn_memo branchnil_safe
+    def_ivar_ops interp_ops dupary_and_uminus sum5 opt_fn
+  ].each do |sym|
+    assert_eq(true, engine.compile(Opt4Demo, sym, quality: :sealed), "compile Opt4Demo##{sym}")
+  end
+  assert_eq(true, engine.compile(Opt4Mixin, :mod_add, quality: :sealed), "compile Opt4Mixin#mod_add")
+
+  emb = Opt4Demo.new(3)
+  hp = Opt4Demo.new(8)
+  assert_eq("abc", emb.rw_embedded("abc"), "embedded IVC write/read")
+  assert_eq("xyz", emb.rw_embedded("xyz"), "embedded IVC cache hit")
+  assert_eq(99, hp.rw_embedded(99), "polymorphic shape 2 IVC hit")
+  assert_eq("heap_str", hp.rw_heap("heap_str"), "heap ROBJECT_HEAP IVC write/read")
+  assert_eq(777, hp.rw_heap(777), "heap IVC overwrite")
+
+  emb.freeze
+  frozen_raised = false
+  begin
+    emb.rw_embedded("fail")
+  rescue FrozenError
+    frozen_raised = true
+  end
+  assert_eq(true, frozen_raised, "frozen object IVC write raises FrozenError")
+
+  prev_stress = GC.stress
+  begin
+    GC.stress = true
+    60.times do |i|
+      s = "gc_\#{i}"
+      assert_eq(s, hp.rw_heap(s), "GC.stress heap ivar write")
+    end
+  ensure
+    GC.stress = prev_stress
+  end
+
+  assert_eq(100, hp.read_const, "Constant IC initial read")
+  assert_eq(100, hp.read_const, "Constant IC cached read")
+  Opt4Demo.send(:remove_const, :CONST_VAL)
+  Opt4Demo.const_set(:CONST_VAL, 250)
+  engine.bump_const_epoch
+  assert_eq(250, hp.read_const, "Constant IC invalidated via bump_const_epoch")
+
+  other = Opt4Demo.new(3)
+  assert_eq(30, hp.call_other(other, 11), "DirectSlot + MRO Opt4Mixin call")
+  singleton_other = Opt4Demo.new(3)
+  singleton_other.define_singleton_method(:target_inc) { |x| x + 1000 }
+  assert_eq(1029, hp.call_other(singleton_other, 11), "singleton override bypasses base DirectSlot cache")
+
+  assert_eq([42, true, 1, false], hp.hash_ops({}, :k, 42), "Hash builtins")
+  assert_eq([10, 2, false], hp.ary_ops([10], 20), "Array builtins")
+  assert_eq([true, 6, 7, false, true], hp.str_ops(+"héllo", "héllo!"), "String UTF-8 length vs bytesize + << + freeze")
+  assert_eq([false, false, 6, true], hp.pred_ops("ok", 5), "Predicate builtins ! nil? succ is_a?")
+  assert_eq([true, true, 1, false], hp.pred_ops(nil, 0), "Predicate builtins on nil")
+
+  memo_h = {}
+  assert_eq({ nested: 1 }, hp.dupn_memo(memo_h, :a, { nested: 1 }), "dupn ||= miss")
+  assert_eq({ nested: 1 }, memo_h[:a], "dupn ||= stored")
+  assert_eq(nil, hp.branchnil_safe(nil), "branchnil nil")
+  assert_eq("42", hp.branchnil_safe(42), "branchnil non-nil")
+  assert_eq(["instance-variable", nil, 1], hp.def_ivar_ops, "definedivar bool and string")
+  assert_eq("x-hello-99", hp.interp_ops("hello", 99), "concatstrings + objtostring + anytostring")
+  assert_eq("x-#<Opt4CustomToS>-7", hp.interp_ops(Opt4CustomToS.new, 7).sub(/:0x[0-9a-f]+/, ""), "anytostring non-String to_s fallback")
+  assert_eq([[1, :a, "b", 1.5], true], hp.dupary_and_uminus, "duparray + putfloat + opt_str_uminus")
+  assert_eq(15, hp.sum5(1, 2, 3, 4, 5), "arity 5 direct vararg dispatch")
+  assert_eq(22, hp.opt_fn(1), "opt params default both")
+  assert_eq(8, hp.opt_fn(1, 3), "opt params default 1")
+  assert_eq(99, hp.opt_fn(1, 3, 95), "opt params pass all")
+
   engine.close
 end
 

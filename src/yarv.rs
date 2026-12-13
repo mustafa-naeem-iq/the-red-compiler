@@ -28,7 +28,23 @@ pub const RT_HELPER_OPT_LT: u16 = 15;
 pub const RT_HELPER_OPT_LE: u16 = 16;
 pub const RT_HELPER_OPT_GT: u16 = 17;
 pub const RT_HELPER_OPT_GE: u16 = 18;
-pub const RT_HELPER_COUNT: usize = 19;
+pub const RT_HELPER_OPT_AREF: u16 = 19;
+pub const RT_HELPER_OPT_ASET: u16 = 20;
+pub const RT_HELPER_OPT_NOT: u16 = 21;
+pub const RT_HELPER_OPT_NIL_P: u16 = 22;
+pub const RT_HELPER_OPT_EMPTY_P: u16 = 23;
+pub const RT_HELPER_OPT_LENGTH: u16 = 24;
+pub const RT_HELPER_OPT_SIZE: u16 = 25;
+pub const RT_HELPER_OPT_SUCC: u16 = 26;
+pub const RT_HELPER_OPT_LTLT: u16 = 27;
+pub const RT_HELPER_DEFINED_IVAR: u16 = 28;
+pub const RT_HELPER_OBJTOSTRING: u16 = 29;
+pub const RT_HELPER_ANYTOSTRING: u16 = 30;
+pub const RT_HELPER_CONCATSTRINGS: u16 = 31;
+pub const RT_HELPER_DUPARRAY: u16 = 32;
+pub const RT_HELPER_EXTRA_ARG: u16 = 33;
+pub const RT_HELPER_ARGC: u16 = 34;
+pub const RT_HELPER_COUNT: usize = 35;
 
 pub const fn int2fix(n: i64) -> i64 {
     (n << 1) | 1
@@ -63,16 +79,30 @@ impl From<IrError> for YarvError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrayLitItem {
+    Fix(i64),
+    Bool(bool),
+    Nil,
+    Sym(Vec<u8>),
+    StrFrozen(Vec<u8>),
+    StrMut(Vec<u8>),
+    FloatBits(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum YarvOp {
     PutSelf,
     PutNil,
     PutBool(bool),
     PutFix(i64),
+    PutFloat(u64),
     PutSym(Vec<u8>),
     PutStrFrozen(Vec<u8>),
     PutStrMut(Vec<u8>),
+    DupArray(Vec<ArrayLitItem>),
     Pop,
     Dup,
+    DupN(usize),
     Nop,
     Swap,
     TopN(usize),
@@ -82,12 +112,19 @@ pub enum YarvOp {
     SetLocal(u16),
     GetIvar(Vec<u8>),
     SetIvar(Vec<u8>),
+    DefinedIvar {
+        name: Vec<u8>,
+        push_true: bool,
+    },
     GetConstPath {
         is_absolute: bool,
         segments: Vec<Vec<u8>>,
     },
     NewArray(u16),
     NewHash(u16),
+    ObjToString,
+    AnyToString,
+    ConcatStrings(u16),
     OptPlus,
     OptMinus,
     OptMult,
@@ -97,10 +134,20 @@ pub enum YarvOp {
     OptLe,
     OptGt,
     OptGe,
+    OptAref,
+    OptAset,
+    OptNot,
+    OptNilP,
+    OptEmptyP,
+    OptLength,
+    OptSize,
+    OptSucc,
+    OptLtLt,
     Label(u16),
     Jump(u16),
     BranchIf(u16),
     BranchUnless(u16),
+    BranchNil(u16),
     SendSelfSlot {
         slot_id: u32,
         argc: u8,
@@ -117,6 +164,7 @@ pub enum YarvOp {
 pub struct YarvIseq {
     pub local_size: u16,
     pub lead_num: u8,
+    pub opt_labels: Vec<u16>,
     pub ops: Vec<YarvOp>,
 }
 
@@ -148,7 +196,7 @@ fn decode_hex_payload(s: &str) -> Result<Vec<u8>, YarvError> {
 }
 
 pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
-    let mut header: Option<(u16, u8)> = None;
+    let mut header: Option<(u16, u8, Vec<u16>)> = None;
     let mut ops = Vec::new();
 
     for (line_no, raw_line) in src.lines().enumerate() {
@@ -215,7 +263,11 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
             "HEADER" => {
                 let local_size = parse_u16(1)?;
                 let lead_num = parse_u8(2)?;
-                header = Some((local_size, lead_num));
+                let mut opt_labels = Vec::new();
+                for i in 3..parts.len() {
+                    opt_labels.push(parse_u16(i)?);
+                }
+                header = Some((local_size, lead_num, opt_labels));
             }
             "PUTSELF" => ops.push(YarvOp::PutSelf),
             "PUTNIL" => ops.push(YarvOp::PutNil),
@@ -224,11 +276,54 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
                 ops.push(YarvOp::PutBool(v != 0));
             }
             "PUTFIX" => ops.push(YarvOp::PutFix(parse_i64(1)?)),
+            "PUTFLOAT_HEX" => {
+                let bits = u64::from_str_radix(get_str(1)?, 16)
+                    .map_err(|_| YarvError::MalformedProgram("bad float hex".to_string()))?;
+                ops.push(YarvOp::PutFloat(bits));
+            }
             "PUTSYM_HEX" => ops.push(YarvOp::PutSym(decode_hex_payload(get_str(1)?)?)),
             "PUTSTR_FROZEN_HEX" => ops.push(YarvOp::PutStrFrozen(decode_hex_payload(get_str(1)?)?)),
             "PUTSTR_MUT_HEX" => ops.push(YarvOp::PutStrMut(decode_hex_payload(get_str(1)?)?)),
+            "DUPARRAY" => {
+                let cnt = parse_usize(1)?;
+                if parts.len() != cnt + 2 {
+                    return Err(YarvError::MalformedProgram(
+                        "DUPARRAY count mismatch".to_string(),
+                    ));
+                }
+                let mut elems = Vec::with_capacity(cnt);
+                for &tok in &parts[2..] {
+                    if tok == "N" {
+                        elems.push(ArrayLitItem::Nil);
+                    } else if let Some(rest) = tok.strip_prefix("I:") {
+                        let v = rest.parse::<i64>().map_err(|_| {
+                            YarvError::MalformedProgram("DUPARRAY bad int".to_string())
+                        })?;
+                        elems.push(ArrayLitItem::Fix(v));
+                    } else if let Some(rest) = tok.strip_prefix("B:") {
+                        elems.push(ArrayLitItem::Bool(rest != "0"));
+                    } else if let Some(rest) = tok.strip_prefix("Y:") {
+                        elems.push(ArrayLitItem::Sym(decode_hex_payload(rest)?));
+                    } else if let Some(rest) = tok.strip_prefix("S:") {
+                        elems.push(ArrayLitItem::StrFrozen(decode_hex_payload(rest)?));
+                    } else if let Some(rest) = tok.strip_prefix("M:") {
+                        elems.push(ArrayLitItem::StrMut(decode_hex_payload(rest)?));
+                    } else if let Some(rest) = tok.strip_prefix("F:") {
+                        let bits = u64::from_str_radix(rest, 16).map_err(|_| {
+                            YarvError::MalformedProgram("DUPARRAY bad float".to_string())
+                        })?;
+                        elems.push(ArrayLitItem::FloatBits(bits));
+                    } else {
+                        return Err(YarvError::MalformedProgram(
+                            "DUPARRAY unknown tag".to_string(),
+                        ));
+                    }
+                }
+                ops.push(YarvOp::DupArray(elems));
+            }
             "POP" => ops.push(YarvOp::Pop),
             "DUP" => ops.push(YarvOp::Dup),
+            "DUPN" => ops.push(YarvOp::DupN(parse_usize(1)?)),
             "NOP" => ops.push(YarvOp::Nop),
             "SWAP" => ops.push(YarvOp::Swap),
             "TOPN" => ops.push(YarvOp::TopN(parse_usize(1)?)),
@@ -238,6 +333,10 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
             "SETLOCAL" => ops.push(YarvOp::SetLocal(parse_u16(1)?)),
             "GETIVAR_HEX" => ops.push(YarvOp::GetIvar(decode_hex_payload(get_str(1)?)?)),
             "SETIVAR_HEX" => ops.push(YarvOp::SetIvar(decode_hex_payload(get_str(1)?)?)),
+            "DEFINED_IVAR" => ops.push(YarvOp::DefinedIvar {
+                name: decode_hex_payload(get_str(1)?)?,
+                push_true: parse_u8(2)? != 0,
+            }),
             "GETCONST" => {
                 let is_absolute = parse_u8(1)? != 0;
                 if parts.len() < 3 {
@@ -257,6 +356,9 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
             }
             "NEWARRAY" => ops.push(YarvOp::NewArray(parse_u16(1)?)),
             "NEWHASH" => ops.push(YarvOp::NewHash(parse_u16(1)?)),
+            "OBJTOSTRING" => ops.push(YarvOp::ObjToString),
+            "ANYTOSTRING" => ops.push(YarvOp::AnyToString),
+            "CONCATSTRINGS" => ops.push(YarvOp::ConcatStrings(parse_u16(1)?)),
             "OPT_PLUS" => ops.push(YarvOp::OptPlus),
             "OPT_MINUS" => ops.push(YarvOp::OptMinus),
             "OPT_MULT" => ops.push(YarvOp::OptMult),
@@ -266,10 +368,20 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
             "OPT_LE" => ops.push(YarvOp::OptLe),
             "OPT_GT" => ops.push(YarvOp::OptGt),
             "OPT_GE" => ops.push(YarvOp::OptGe),
+            "OPT_AREF" => ops.push(YarvOp::OptAref),
+            "OPT_ASET" => ops.push(YarvOp::OptAset),
+            "OPT_NOT" => ops.push(YarvOp::OptNot),
+            "OPT_NIL_P" => ops.push(YarvOp::OptNilP),
+            "OPT_EMPTY_P" => ops.push(YarvOp::OptEmptyP),
+            "OPT_LENGTH" => ops.push(YarvOp::OptLength),
+            "OPT_SIZE" => ops.push(YarvOp::OptSize),
+            "OPT_SUCC" => ops.push(YarvOp::OptSucc),
+            "OPT_LTLT" => ops.push(YarvOp::OptLtLt),
             "LABEL" => ops.push(YarvOp::Label(parse_u16(1)?)),
             "JUMP" => ops.push(YarvOp::Jump(parse_u16(1)?)),
             "BRANCHIF" => ops.push(YarvOp::BranchIf(parse_u16(1)?)),
             "BRANCHUNLESS" => ops.push(YarvOp::BranchUnless(parse_u16(1)?)),
+            "BRANCHNIL" => ops.push(YarvOp::BranchNil(parse_u16(1)?)),
             "SEND_SELF_SLOT" => ops.push(YarvOp::SendSelfSlot {
                 slot_id: parse_u32(1)?,
                 argc: parse_u8(2)?,
@@ -284,12 +396,13 @@ pub fn parse_yarv_text(src: &str) -> Result<YarvIseq, YarvError> {
         }
     }
 
-    let (local_size, lead_num) = header.ok_or_else(|| {
+    let (local_size, lead_num, opt_labels) = header.ok_or_else(|| {
         YarvError::MalformedProgram("missing HEADER <local_size> <lead_num>".to_string())
     })?;
     Ok(YarvIseq {
         local_size,
         lead_num,
+        opt_labels,
         ops,
     })
 }
@@ -362,10 +475,15 @@ fn compile_yarv_core(
     catalog: Option<&RuntimeCatalog>,
     slot_id: u32,
 ) -> Result<IrFunction, YarvError> {
-    if iseq.lead_num > 2 {
-        return Err(YarvError::UnsupportedArity(iseq.lead_num));
+    let opt_count = iseq.opt_labels.len().saturating_sub(1);
+    let total_params = (iseq.lead_num as usize) + opt_count;
+    if total_params > 6 {
+        return Err(YarvError::UnsupportedArity(total_params as u8));
     }
-    if (iseq.local_size as usize) < (iseq.lead_num as usize) || iseq.local_size > 64 {
+    if (!iseq.opt_labels.is_empty() && iseq.opt_labels.len() < 2)
+        || (iseq.local_size as usize) < total_params
+        || iseq.local_size > 64
+    {
         return Err(YarvError::MalformedProgram(
             "invalid local_size relative to lead_num".to_string(),
         ));
@@ -375,11 +493,26 @@ fn compile_yarv_core(
         matches!(
             op,
             YarvOp::SetIvar(_)
+                | YarvOp::DefinedIvar { .. }
                 | YarvOp::GetConstPath { .. }
                 | YarvOp::SendRt { .. }
+                | YarvOp::OptAref
+                | YarvOp::OptAset
+                | YarvOp::OptNot
+                | YarvOp::OptNilP
+                | YarvOp::OptEmptyP
+                | YarvOp::OptLength
+                | YarvOp::OptSize
+                | YarvOp::OptSucc
+                | YarvOp::OptLtLt
                 | YarvOp::NewArray(_)
                 | YarvOp::NewHash(_)
+                | YarvOp::ObjToString
+                | YarvOp::AnyToString
+                | YarvOp::ConcatStrings(_)
+                | YarvOp::DupArray(_)
                 | YarvOp::PutStrMut(_)
+                | YarvOp::PutFloat(_)
         )
     });
 
@@ -393,13 +526,17 @@ fn compile_yarv_core(
     for (i, op) in iseq.ops.iter().enumerate() {
         let slot = &mut op_table_idx[i];
         match op {
-            YarvOp::GetIvar(_) | YarvOp::SetIvar(_) => {
+            YarvOp::GetIvar(_) | YarvOp::SetIvar(_) | YarvOp::DefinedIvar { .. } => {
                 *slot = ivar_cnt;
                 ivar_cnt = ivar_cnt
                     .checked_add(1)
                     .ok_or_else(|| YarvError::MalformedProgram("too many ivars".to_string()))?;
             }
-            YarvOp::PutSym(_) | YarvOp::PutStrFrozen(_) | YarvOp::PutStrMut(_) => {
+            YarvOp::PutSym(_)
+            | YarvOp::PutStrFrozen(_)
+            | YarvOp::PutStrMut(_)
+            | YarvOp::PutFloat(_)
+            | YarvOp::DupArray(_) => {
                 *slot = lit_cnt;
                 lit_cnt = lit_cnt
                     .checked_add(1)
@@ -423,9 +560,21 @@ fn compile_yarv_core(
 
     let mut b = IrBuilder::new();
     let mut locals = Vec::with_capacity(iseq.local_size as usize);
+    let zero_reg = if total_params > 2 || !iseq.opt_labels.is_empty() {
+        Some(b.const_i64(0))
+    } else {
+        None
+    };
     for i in 0..iseq.local_size {
-        if i < iseq.lead_num as u16 {
-            locals.push(b.param(i as u8));
+        let idx_us = i as usize;
+        if idx_us < total_params {
+            if idx_us < 2 {
+                locals.push(b.param(i as u8));
+            } else {
+                let eidx = b.const_i64((idx_us - 2) as i64);
+                let z = zero_reg.unwrap();
+                locals.push(b.call_helper(RT_HELPER_EXTRA_ARG, eidx, z));
+            }
         } else if let Some(cat) = catalog {
             locals.push(cat.splice_handler(&mut b, "const_null", &[])?);
         } else {
@@ -448,16 +597,45 @@ fn compile_yarv_core(
             YarvOp::Label(id) => {
                 label_map.entry(id).or_insert_with(|| b.new_label());
             }
-            YarvOp::Jump(t) | YarvOp::BranchIf(t) | YarvOp::BranchUnless(t) => {
+            YarvOp::Jump(t)
+            | YarvOp::BranchIf(t)
+            | YarvOp::BranchUnless(t)
+            | YarvOp::BranchNil(t) => {
                 referenced_labels.insert(t);
             }
             _ => {}
         }
     }
+    for &lbl in &iseq.opt_labels {
+        referenced_labels.insert(lbl);
+    }
 
     let mut label_stacks: BTreeMap<u16, Vec<VReg>> = BTreeMap::new();
     let mut stack: Vec<VReg> = Vec::new();
     let mut reachable = true;
+
+    if !iseq.opt_labels.is_empty() {
+        let z = zero_reg.unwrap();
+        let argc_v = b.call_helper(RT_HELPER_ARGC, z, z);
+        let num_cases = iseq.opt_labels.len();
+        for (i, &opt_id) in iseq.opt_labels[..num_cases - 1].iter().enumerate() {
+            let target_lbl = *label_map.get(&opt_id).ok_or_else(|| {
+                YarvError::MalformedProgram(format!("unknown opt label {opt_id}"))
+            })?;
+            label_stacks.insert(opt_id, Vec::new());
+            let expected = b.const_i64((iseq.lead_num as usize + i) as i64);
+            let next_chk = b.new_label();
+            b.branch_eq(argc_v, expected, target_lbl, next_chk);
+            b.bind_label(next_chk);
+        }
+        let max_opt_id = iseq.opt_labels[num_cases - 1];
+        let max_lbl = *label_map.get(&max_opt_id).ok_or_else(|| {
+            YarvError::MalformedProgram(format!("unknown opt label {max_opt_id}"))
+        })?;
+        label_stacks.insert(max_opt_id, Vec::new());
+        b.jump(max_lbl);
+        reachable = false;
+    }
 
     let prepare_jump_stack = |b: &mut IrBuilder,
                               label_stacks: &mut BTreeMap<u16, Vec<VReg>>,
@@ -608,7 +786,7 @@ fn compile_yarv_core(
                     stack.push(b.const_i64(int2fix(n)));
                 }
             }
-            YarvOp::PutSym(_) | YarvOp::PutStrFrozen(_) => {
+            YarvOp::PutSym(_) | YarvOp::PutStrFrozen(_) | YarvOp::PutFloat(_) => {
                 let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
                 let zero = b.const_i64(0);
                 stack.push(b.call_helper(RT_HELPER_LITERAL, key, zero));
@@ -618,12 +796,25 @@ fn compile_yarv_core(
                 let zero = b.const_i64(0);
                 stack.push(b.call_helper(RT_HELPER_PUTSTRING, key, zero));
             }
+            YarvOp::DupArray(_) => {
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                let zero = b.const_i64(0);
+                stack.push(b.call_helper(RT_HELPER_DUPARRAY, key, zero));
+            }
             YarvOp::Pop => {
                 stack.pop().ok_or(YarvError::StackUnderflow)?;
             }
             YarvOp::Dup => {
                 let top = *stack.last().ok_or(YarvError::StackUnderflow)?;
                 stack.push(top);
+            }
+            YarvOp::DupN(n) => {
+                if stack.len() < n {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let start = stack.len() - n;
+                let extra: Vec<VReg> = stack[start..].to_vec();
+                stack.extend(extra);
             }
             YarvOp::Nop => {}
             YarvOp::Swap => {
@@ -673,6 +864,11 @@ fn compile_yarv_core(
                 let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
                 let _ = b.call_helper(RT_HELPER_IVAR_SET, val, key);
             }
+            YarvOp::DefinedIvar { push_true, .. } => {
+                let pt = b.const_i64(if push_true { 1 } else { 0 });
+                let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
+                stack.push(b.call_helper(RT_HELPER_DEFINED_IVAR, pt, key));
+            }
             YarvOp::GetConstPath { .. } => {
                 let key = b.const_i64(pack_slot_key(slot_id, local_tbl_idx));
                 let zero = b.const_i64(0);
@@ -711,6 +907,35 @@ fn compile_yarv_core(
                 }
                 let cnt_v = b.const_i64(count as i64);
                 stack.push(b.call_helper(RT_HELPER_NEWHASH, cnt_v, zero));
+            }
+            YarvOp::ObjToString => {
+                let val = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let zero = b.const_i64(0);
+                stack.push(b.call_helper(RT_HELPER_OBJTOSTRING, val, zero));
+            }
+            YarvOp::AnyToString => {
+                let coerced = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let orig = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                stack.push(b.call_helper(RT_HELPER_ANYTOSTRING, orig, coerced));
+            }
+            YarvOp::ConcatStrings(n) => {
+                let count = n as usize;
+                if count > 16 {
+                    return Err(YarvError::UnsupportedOpcode(
+                        "CONCATSTRINGS_LARGE".to_string(),
+                    ));
+                }
+                if stack.len() < count {
+                    return Err(YarvError::StackUnderflow);
+                }
+                let start = stack.len() - count;
+                let items: Vec<VReg> = stack.drain(start..).collect();
+                let zero = b.const_i64(0);
+                for item in items {
+                    let _ = b.call_helper(RT_HELPER_PUSH_ARG, item, zero);
+                }
+                let cnt_v = b.const_i64(count as i64);
+                stack.push(b.call_helper(RT_HELPER_CONCATSTRINGS, cnt_v, zero));
             }
             YarvOp::OptPlus | YarvOp::OptMinus => {
                 let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
@@ -804,6 +1029,43 @@ fn compile_yarv_core(
                     stack.push(cat.splice_handler(&mut b, name, &[lhs, rhs])?);
                 }
             }
+            YarvOp::OptAref => {
+                let key = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                stack.push(b.call_helper(RT_HELPER_OPT_AREF, recv, key));
+            }
+            YarvOp::OptAset => {
+                let val = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let key = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let zero = b.const_i64(0);
+                let _ = b.call_helper(RT_HELPER_PUSH_ARG, val, zero);
+                stack.push(b.call_helper(RT_HELPER_OPT_ASET, recv, key));
+            }
+            YarvOp::OptNot
+            | YarvOp::OptNilP
+            | YarvOp::OptEmptyP
+            | YarvOp::OptLength
+            | YarvOp::OptSize
+            | YarvOp::OptSucc => {
+                let recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let zero = b.const_i64(0);
+                let helper_idx = match op {
+                    YarvOp::OptNot => RT_HELPER_OPT_NOT,
+                    YarvOp::OptNilP => RT_HELPER_OPT_NIL_P,
+                    YarvOp::OptEmptyP => RT_HELPER_OPT_EMPTY_P,
+                    YarvOp::OptLength => RT_HELPER_OPT_LENGTH,
+                    YarvOp::OptSize => RT_HELPER_OPT_SIZE,
+                    YarvOp::OptSucc => RT_HELPER_OPT_SUCC,
+                    _ => unreachable!(),
+                };
+                stack.push(b.call_helper(helper_idx, recv, zero));
+            }
+            YarvOp::OptLtLt => {
+                let rhs = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let recv = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                stack.push(b.call_helper(RT_HELPER_OPT_LTLT, recv, rhs));
+            }
             YarvOp::Jump(target) => {
                 let target_lbl = *label_map.get(&target).ok_or_else(|| {
                     YarvError::MalformedProgram(format!("unknown label {target}"))
@@ -832,6 +1094,17 @@ fn compile_yarv_core(
                 } else {
                     b.branch_eq(truthy, zero, fallthrough, target_lbl);
                 }
+                b.bind_label(fallthrough);
+            }
+            YarvOp::BranchNil(target) => {
+                let cond = stack.pop().ok_or(YarvError::StackUnderflow)?;
+                let target_lbl = *label_map.get(&target).ok_or_else(|| {
+                    YarvError::MalformedProgram(format!("unknown label {target}"))
+                })?;
+                prepare_jump_stack(&mut b, &mut label_stacks, target, &stack)?;
+                let fallthrough = b.new_label();
+                let qnil = b.const_i64(RUBY_QNIL);
+                b.branch_eq(cond, qnil, target_lbl, fallthrough);
                 b.bind_label(fallthrough);
             }
             YarvOp::SendSelfSlot {
