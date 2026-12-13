@@ -23,6 +23,7 @@ type SslSetAcceptStateFn = unsafe extern "C" fn(ssl: *mut c_void);
 type SslDoHandshakeFn = unsafe extern "C" fn(ssl: *mut c_void) -> c_int;
 type SslReadFn = unsafe extern "C" fn(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
 type SslWriteFn = unsafe extern "C" fn(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
+type SslShutdownFn = unsafe extern "C" fn(ssl: *mut c_void) -> c_int;
 type SslGetErrorFn = unsafe extern "C" fn(ssl: *mut c_void, ret: c_int) -> c_int;
 
 struct OpenSslApi {
@@ -39,6 +40,7 @@ struct OpenSslApi {
     ssl_do_handshake: SslDoHandshakeFn,
     ssl_read: SslReadFn,
     ssl_write: SslWriteFn,
+    ssl_shutdown: SslShutdownFn,
     ssl_get_error: SslGetErrorFn,
 }
 
@@ -124,6 +126,10 @@ fn load_openssl() -> Result<&'static OpenSslApi, io::Error> {
                 ssl_write: core::mem::transmute::<*mut c_void, SslWriteFn>(sym(
                     handle,
                     "SSL_write",
+                )?),
+                ssl_shutdown: core::mem::transmute::<*mut c_void, SslShutdownFn>(sym(
+                    handle,
+                    "SSL_shutdown",
                 )?),
                 ssl_get_error: core::mem::transmute::<*mut c_void, SslGetErrorFn>(sym(
                     handle,
@@ -218,6 +224,7 @@ pub(crate) struct TlsConn {
     ssl: *mut c_void,
     api: &'static OpenSslApi,
     handshake_done: bool,
+    io_error: bool,
 }
 
 unsafe impl Send for TlsConn {}
@@ -241,6 +248,7 @@ impl TlsConn {
                 ssl,
                 api: ctx.api,
                 handshake_done: false,
+                io_error: false,
             })
         }
     }
@@ -262,7 +270,10 @@ impl TlsConn {
             match (self.api.ssl_get_error)(self.ssl, rc) {
                 SSL_ERROR_WANT_READ => TlsHandshakeState::WantRead,
                 SSL_ERROR_WANT_WRITE => TlsHandshakeState::WantWrite,
-                _ => TlsHandshakeState::Error,
+                _ => {
+                    self.io_error = true;
+                    TlsHandshakeState::Error
+                }
             }
         }
     }
@@ -281,7 +292,10 @@ impl TlsConn {
                 SSL_ERROR_WANT_READ => TlsIoResult::WantRead,
                 SSL_ERROR_WANT_WRITE => TlsIoResult::WantWrite,
                 SSL_ERROR_ZERO_RETURN => TlsIoResult::Eof,
-                _ => TlsIoResult::Error,
+                _ => {
+                    self.io_error = true;
+                    TlsIoResult::Error
+                }
             }
         }
     }
@@ -300,7 +314,10 @@ impl TlsConn {
                 SSL_ERROR_WANT_READ => TlsIoResult::WantRead,
                 SSL_ERROR_WANT_WRITE => TlsIoResult::WantWrite,
                 SSL_ERROR_ZERO_RETURN => TlsIoResult::Eof,
-                _ => TlsIoResult::Error,
+                _ => {
+                    self.io_error = true;
+                    TlsIoResult::Error
+                }
             }
         }
     }
@@ -310,6 +327,10 @@ impl Drop for TlsConn {
     fn drop(&mut self) {
         if !self.ssl.is_null() {
             unsafe {
+                if self.handshake_done && !self.io_error {
+                    // Best-effort unidirectional TLS close_notify before the underlying TcpStream fd closes.
+                    let _ = (self.api.ssl_shutdown)(self.ssl);
+                }
                 (self.api.ssl_free)(self.ssl);
             }
             self.ssl = core::ptr::null_mut();

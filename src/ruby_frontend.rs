@@ -23,7 +23,7 @@ use crate::actor::{
     ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT,
     ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE,
     ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
-    ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
+    ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{IrBuilder, IrFunction, LabelId, SelectCond, VReg};
@@ -1876,7 +1876,10 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             collect_symbols_in_expr(r, acc);
         }
         Expr::Call { name, args } => {
-            if matches!(name.as_str(), "http_parse_request" | "http_parse_stream") {
+            if matches!(
+                name.as_str(),
+                "http_parse_request" | "http_parse_stream" | "env_get"
+            ) {
                 acc.push((name.clone(), intern_symbol(name)));
             }
             for a in args {
@@ -3391,9 +3394,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 Ok(self.b.call_helper(ACTOR_HELPER_CRASH, code, self.zero))
             }
-            "http_parse_request" | "http_parse_stream" => {
+            "http_parse_request" | "http_parse_stream" | "env_get" => {
                 if args.len() != 1 {
-                    return Err(RubyFrontendError::new(format!("{name} expects (raw_str)")));
+                    return Err(RubyFrontendError::new(format!("{name} expects (arg)")));
                 }
                 let raw = self.lower_expr(&args[0])?;
                 let nif_name = self.emit_sym_str(name);
@@ -3404,6 +3407,13 @@ impl<'a> FnLowerer<'a> {
                 Ok(self
                     .b
                     .call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nif_name, arr))
+            }
+            "type_of" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("type_of expects (val)"));
+                }
+                let val = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_TYPE_OF, val, self.zero))
             }
             "link" => {
                 if args.len() != 1 {
@@ -3457,6 +3467,8 @@ impl<'a> FnLowerer<'a> {
                 | "crash"
                 | "http_parse_request"
                 | "http_parse_stream"
+                | "env_get"
+                | "type_of"
                 | "link"
                 | "trap_exit"
                 | "puts"

@@ -77,6 +77,8 @@ struct ListenerEntry {
 }
 
 struct ConnEntry {
+    // Drop TLS before closing `stream` so `SSL_shutdown` can emit `close_notify`.
+    tls: Option<TlsConn>,
     stream: TcpStream,
     fd: RawFd,
     local_addr: Option<SocketAddr>,
@@ -84,7 +86,6 @@ struct ConnEntry {
     write_buf: VecDeque<u8>,
     write_armed: bool,
     close_after_write: bool,
-    tls: Option<TlsConn>,
 }
 
 struct ReactorState {

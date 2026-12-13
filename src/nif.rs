@@ -1121,6 +1121,23 @@ fn nif_http_parse_stream(args: &[DetachedValue]) -> Result<DetachedValue, String
     parse_http_bytes(raw, true)
 }
 
+fn nif_env_get(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("env_get expects (var_name)".to_string());
+    }
+    let key = match &args[0] {
+        DetachedValue::Str(s) => s.as_str(),
+        DetachedValue::FrozenBin(b) => {
+            std::str::from_utf8(b.as_ref()).map_err(|_| "env_get key must be UTF-8".to_string())?
+        }
+        _ => return Err("env_get expects string key".to_string()),
+    };
+    match std::env::var(key) {
+        Ok(val) => Ok(DetachedValue::Str(val)),
+        Err(_) => Ok(DetachedValue::Imm(RED_NIL)),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod crypto_sys {
     use core::ffi::c_void;
@@ -1416,6 +1433,7 @@ impl NifRegistry {
             NifKind::Fast,
             Arc::new(|args| nif_http_parse_stream(args)),
         );
+        reg.register("env_get", NifKind::Fast, Arc::new(|args| nif_env_get(args)));
         reg.register(
             "crypto_sha256",
             NifKind::Fast,

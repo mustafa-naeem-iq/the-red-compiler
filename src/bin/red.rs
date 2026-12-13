@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use red_compiler::{
     install_shutdown_signal_flag, load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality,
-    DetachedValue, RED_NIL,
+    DetachedValue, PortPoolConfig, RED_NIL,
 };
 
 static SERVE_STOP: AtomicBool = AtomicBool::new(false);
@@ -18,15 +18,51 @@ fn print_usage() {
         "red — Standalone RedActor + red.dust Ruby runtime (zero CRuby dependency)\n\
          \n\
          USAGE:\n\
-         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--serve] <file.rb>\n\
+         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--serve] <file.rb>\n\
          \tred build [--slab <path>] <file.rb>\n\
          \n\
          OPTIONS:\n\
-         \t--slab <path>        Path to red.dust cache (default: <file.rb>.red.dust)\n\
-         \t--workers <n>        Scheduler worker threads (1..=16, default: 4)\n\
-         \t--timeout-ms <ms>    Idle wait timeout for run mode (default: 5000)\n\
-         \t--serve              Keep runtime alive serving async kqueue/epoll I/O\n"
+         \t--slab <path>              Path to red.dust cache (default: <file.rb>.red.dust)\n\
+         \t--workers <n>              Scheduler worker threads (1..=16, default: 4)\n\
+         \t--timeout-ms <ms>          Idle wait timeout for run mode (default: 5000)\n\
+         \t--port <name>=<n>:<p>[:a]  Register supervised Brick 3 Port pool (repeatable)\n\
+         \t--port-timeout-ms <ms>     Default Port RPC deadline in ms (default: 3000)\n\
+         \t--serve                    Keep runtime alive serving async kqueue/epoll I/O\n"
     );
+}
+
+fn parse_port_spec(spec: &str, timeout_ms: u64) -> Result<PortPoolConfig, String> {
+    let Some((name, rhs)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid --port '{spec}', expected <name>=<size>:<program>[:<arg>...]"
+        ));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("empty pool name in --port '{spec}'"));
+    }
+    let mut parts = rhs.split(':');
+    let Some(size_s) = parts.next() else {
+        return Err(format!("missing pool size in --port '{spec}'"));
+    };
+    let pool_size = size_s
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("invalid pool size '{size_s}' in --port '{spec}'"))?;
+    let Some(program) = parts.next().filter(|p| !p.is_empty()) else {
+        return Err(format!("missing worker program in --port '{spec}'"));
+    };
+    let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+    Ok(PortPoolConfig {
+        name: name.to_string(),
+        program: program.to_string(),
+        args,
+        env: Vec::new(),
+        pool_size,
+        default_timeout_ms: timeout_ms.max(1),
+        max_restarts: 16,
+    })
 }
 
 enum Cmd {
@@ -36,6 +72,7 @@ enum Cmd {
         workers: usize,
         timeout_ms: u64,
         serve: bool,
+        ports: Vec<PortPoolConfig>,
     },
     Build {
         file: PathBuf,
@@ -56,6 +93,8 @@ fn parse_args() -> Result<Cmd, String> {
     let mut slab: Option<PathBuf> = None;
     let mut workers: usize = 4;
     let mut timeout_ms: u64 = 5000;
+    let mut port_timeout_ms: u64 = 3000;
+    let mut port_specs: Vec<String> = Vec::new();
     let mut serve = false;
     let mut file: Option<PathBuf> = None;
 
@@ -87,6 +126,20 @@ fn parse_args() -> Result<Cmd, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout-ms value '{ms}'"))?;
             }
+            "--port" => {
+                let spec = args.next().ok_or_else(|| {
+                    "--port requires <name>=<size>:<program>[:<arg>...]".to_string()
+                })?;
+                port_specs.push(spec);
+            }
+            "--port-timeout-ms" => {
+                let ms = args
+                    .next()
+                    .ok_or_else(|| "--port-timeout-ms requires milliseconds".to_string())?;
+                port_timeout_ms = ms
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --port-timeout-ms value '{ms}'"))?;
+            }
             "--serve" => {
                 serve = true;
             }
@@ -109,6 +162,11 @@ fn parse_args() -> Result<Cmd, String> {
         PathBuf::from(p)
     });
 
+    let mut ports = Vec::with_capacity(port_specs.len());
+    for spec in &port_specs {
+        ports.push(parse_port_spec(spec, port_timeout_ms)?);
+    }
+
     match sub.as_str() {
         "run" => Ok(Cmd::Run {
             file,
@@ -116,6 +174,7 @@ fn parse_args() -> Result<Cmd, String> {
             workers,
             timeout_ms,
             serve,
+            ports,
         }),
         "build" => Ok(Cmd::Build { file, slab }),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -161,12 +220,20 @@ fn main() {
             workers,
             timeout_ms,
             serve,
+            ports,
         } => {
             let sys =
                 ActorSystem::open(&slab, 512, 4 * 1024 * 1024, workers, 2000).unwrap_or_else(|e| {
                     eprintln!("error opening {}: {e}", slab.display());
                     process::exit(1);
                 });
+            for cfg in ports {
+                let pname = cfg.name.clone();
+                if let Err(e) = sys.register_port_pool(cfg) {
+                    eprintln!("error starting port pool '{pname}': {e}");
+                    process::exit(1);
+                }
+            }
             let t0 = Instant::now();
             let prog = load_ruby_file(&sys, &file, CoatQuality::Sealed).unwrap_or_else(|e| {
                 eprintln!("compile error: {e}");
