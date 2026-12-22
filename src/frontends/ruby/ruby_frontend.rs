@@ -5,45 +5,52 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::actor::{
-    ActorId, ActorStatus, ActorSystem, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_JOIN,
-    ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_ARR_SET, ACTOR_HELPER_BLOCK_CURRENT,
-    ACTOR_HELPER_BLOCK_POP, ACTOR_HELPER_BLOCK_PUSH, ACTOR_HELPER_CLOSURE_CALL,
-    ACTOR_HELPER_CLOSURE_ENV_GET, ACTOR_HELPER_CLOSURE_NEW, ACTOR_HELPER_CORO_SUSPEND,
-    ACTOR_HELPER_CORO_TAKE_FRAME, ACTOR_HELPER_CRASH, ACTOR_HELPER_EMPTY,
-    ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY, ACTOR_HELPER_INCLUDE,
+    ActorId, ActorStatus, ActorSystem, DispatchTarget, ExitReason, SlotDebugInfo,
+    ACTOR_HELPER_ARR_EXTEND, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_JOIN, ACTOR_HELPER_ARR_NEW,
+    ACTOR_HELPER_ARR_PUSH, ACTOR_HELPER_ARR_SET, ACTOR_HELPER_ARR_SLICE, ACTOR_HELPER_BIT_SHL,
+    ACTOR_HELPER_BIT_SHR, ACTOR_HELPER_BLOCK_CURRENT, ACTOR_HELPER_BLOCK_POP,
+    ACTOR_HELPER_BLOCK_PUSH, ACTOR_HELPER_CLOSURE_CALL, ACTOR_HELPER_CLOSURE_ENV_GET,
+    ACTOR_HELPER_CLOSURE_NEW, ACTOR_HELPER_CORO_SUSPEND, ACTOR_HELPER_CORO_TAKE_FRAME,
+    ACTOR_HELPER_CRASH, ACTOR_HELPER_DYNAMIC_RESPOND_TO, ACTOR_HELPER_DYNAMIC_SEND,
+    ACTOR_HELPER_EMPTY, ACTOR_HELPER_FLOAT_FROM_BITS, ACTOR_HELPER_FRAME_POP,
+    ACTOR_HELPER_FRAME_PUSH, ACTOR_HELPER_HAS_EXC, ACTOR_HELPER_HAS_KEY,
+    ACTOR_HELPER_HTTP_PARSE_REQUEST, ACTOR_HELPER_HTTP_PARSE_STREAM, ACTOR_HELPER_INCLUDE,
     ACTOR_HELPER_INDEX_GET, ACTOR_HELPER_INDEX_SET, ACTOR_HELPER_INT_MOD, ACTOR_HELPER_IS_A,
-    ACTOR_HELPER_LEN, ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_DELETE, ACTOR_HELPER_MAP_GET,
-    ACTOR_HELPER_MAP_KEYS, ACTOR_HELPER_MAP_NEW, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
+    ACTOR_HELPER_LEN, ACTOR_HELPER_LINK, ACTOR_HELPER_MAP_CLEAR, ACTOR_HELPER_MAP_DELETE,
+    ACTOR_HELPER_MAP_ENTRY_KEY, ACTOR_HELPER_MAP_ENTRY_VAL, ACTOR_HELPER_MAP_GET,
+    ACTOR_HELPER_MAP_KEYS, ACTOR_HELPER_MAP_MERGE, ACTOR_HELPER_MAP_NEW,
+    ACTOR_HELPER_MAP_NEW_DEFAULT, ACTOR_HELPER_MAP_SET, ACTOR_HELPER_MAP_VALUES,
     ACTOR_HELPER_MONITOR, ACTOR_HELPER_NIF_CALL_ASYNC, ACTOR_HELPER_NIF_CALL_SYNC,
     ACTOR_HELPER_NODES, ACTOR_HELPER_NODE_CONNECT, ACTOR_HELPER_NODE_SELF,
-    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_GET_SLOT, ACTOR_HELPER_OBJ_NEW,
-    ACTOR_HELPER_OBJ_NEW_SIZED, ACTOR_HELPER_OBJ_SET_FIELD, ACTOR_HELPER_OBJ_SET_SLOT,
-    ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
-    ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS,
+    ACTOR_HELPER_OBJ_GET_FIELD, ACTOR_HELPER_OBJ_GET_SLOT, ACTOR_HELPER_OBJ_IVAR_DEFINED,
+    ACTOR_HELPER_OBJ_NEW, ACTOR_HELPER_OBJ_NEW_SIZED, ACTOR_HELPER_OBJ_SET_FIELD,
+    ACTOR_HELPER_OBJ_SET_SLOT, ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL,
+    ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG,
+    ACTOR_HELPER_PUSH_ARGS_ARRAY, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS,
     ACTOR_HELPER_RANGE_NEW, ACTOR_HELPER_RANGE_NEW_EXCL, ACTOR_HELPER_RANGE_TO_A,
-    ACTOR_HELPER_ARR_EXTEND, ACTOR_HELPER_ARR_SLICE, ACTOR_HELPER_BIT_SHL, ACTOR_HELPER_BIT_SHR,
-    ACTOR_HELPER_HTTP_PARSE_REQUEST, ACTOR_HELPER_HTTP_PARSE_STREAM,
-    ACTOR_HELPER_MAP_CLEAR, ACTOR_HELPER_MAP_MERGE, ACTOR_HELPER_MAP_NEW_DEFAULT,
-    ACTOR_HELPER_OBJ_IVAR_DEFINED, ACTOR_HELPER_PUSH_ARGS_ARRAY,
-    ACTOR_HELPER_REGEX_GSUB, ACTOR_HELPER_REGEX_MATCH, ACTOR_HELPER_REGEX_MATCH_BOOL,
-    ACTOR_HELPER_REGEX_MATCH_INDEX, ACTOR_HELPER_REGEX_NEW, ACTOR_HELPER_REGEX_QUOTE,
-    ACTOR_HELPER_REGEX_SCAN, ACTOR_HELPER_REGEX_SOURCE, ACTOR_HELPER_REGEX_SUB,
-    ACTOR_HELPER_RECV_TRY, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER,
+    ACTOR_HELPER_RECV_TRY, ACTOR_HELPER_REGEX_GSUB, ACTOR_HELPER_REGEX_MATCH,
+    ACTOR_HELPER_REGEX_MATCH_BOOL, ACTOR_HELPER_REGEX_MATCH_INDEX, ACTOR_HELPER_REGEX_NEW,
+    ACTOR_HELPER_REGEX_QUOTE, ACTOR_HELPER_REGEX_SCAN, ACTOR_HELPER_REGEX_SOURCE,
+    ACTOR_HELPER_REGEX_SUB, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER,
     ACTOR_HELPER_RESCUE_EXIT, ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_CLASS,
     ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB,
-    ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN,
-    ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE,
-    ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_LJUST, ACTOR_HELPER_STR_SPLIT,
-    ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC,
-    ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN,
-    ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN,
-    ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT,
-    ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS, ACTOR_HELPER_WHEREIS_REMOTE,
+    ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER,
+    ACTOR_HELPER_SPAWN, ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_ENDS_WITH,
+    ACTOR_HELPER_STR_FREEZE, ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_LJUST,
+    ACTOR_HELPER_STR_SPLIT, ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP,
+    ACTOR_HELPER_TAKE_EXC, ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT,
+    ACTOR_HELPER_TCP_LISTEN, ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE,
+    ACTOR_HELPER_TLS_LISTEN, ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR,
+    ACTOR_HELPER_TRAP_EXIT, ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS,
+    ACTOR_HELPER_WHEREIS_REMOTE,
 };
+use crate::diagnostics::{Diagnostic, SourceMap, SourceSpan};
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::pkg::{link_and_load_pkg, IrRelocation, PkgFunction, RedPkg, RelocKind};
-use crate::slab::{CoatQuality, ManifestFileEntry, SlabManifest};
+use crate::slab::{
+    CoatQuality, ManifestDispatchEntry, ManifestFileEntry, ManifestSlotDebugEntry, SlabManifest,
+};
 use crate::value::{
     intern_shape, intern_symbol, register_class_ancestors, register_class_shape,
     restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
@@ -168,6 +175,17 @@ enum TokenKind {
 struct Token {
     kind: TokenKind,
     line: usize,
+    col: usize,
+    len: usize,
+}
+
+#[inline]
+fn byte_col(bytes: &[u8], pos: usize) -> usize {
+    let mut j = pos.min(bytes.len());
+    while j > 0 && bytes[j - 1] != b'\n' {
+        j -= 1;
+    }
+    pos.saturating_sub(j) + 1
 }
 
 impl TokenKind {
@@ -215,7 +233,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, RubyFrontendError> {
     let end_line = tokens.last().map(|t| t.line).unwrap_or(1);
     tokens.push(Token {
         kind: TokenKind::Eof,
-        line: end_line,
+        line: end_line, col: 0, len: 1
     });
     Ok(tokens)
 }
@@ -397,31 +415,31 @@ fn tokenize_into(
                         if interp_pieces == 0 {
                             rep_toks.push(Token {
                                 kind: TokenKind::LParen,
-                                line: hd.start_line,
+                                line: hd.start_line, col: 0, len: 1
                             });
                             if !lit.is_empty() {
                                 rep_toks.push(Token {
                                     kind: TokenKind::Str(core::mem::take(&mut lit)),
-                                    line: hd.start_line,
+                                    line: hd.start_line, col: 0, len: 1
                                 });
                                 rep_toks.push(Token {
                                     kind: TokenKind::Plus,
-                                    line: hd.start_line,
+                                    line: hd.start_line, col: 0, len: 1
                                 });
                             }
                         } else {
                             rep_toks.push(Token {
                                 kind: TokenKind::Plus,
-                                line: hd.start_line,
+                                line: hd.start_line, col: 0, len: 1
                             });
                             if !lit.is_empty() {
                                 rep_toks.push(Token {
                                     kind: TokenKind::Str(core::mem::take(&mut lit)),
-                                    line: hd.start_line,
+                                    line: hd.start_line, col: 0, len: 1
                                 });
                                 rep_toks.push(Token {
                                     kind: TokenKind::Plus,
-                                    line: hd.start_line,
+                                    line: hd.start_line, col: 0, len: 1
                                 });
                             }
                         }
@@ -461,20 +479,20 @@ fn tokenize_into(
                         j += 1;
                         rep_toks.push(Token {
                             kind: TokenKind::LParen,
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                         tokenize_into(expr_src, hd.start_line, &mut rep_toks)?;
                         rep_toks.push(Token {
                             kind: TokenKind::RParen,
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                         rep_toks.push(Token {
                             kind: TokenKind::Dot,
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                         rep_toks.push(Token {
                             kind: TokenKind::Ident("to_s".to_string()),
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                         interp_pieces += 1;
                         continue;
@@ -516,29 +534,29 @@ fn tokenize_into(
                 if interp_pieces == 0 {
                     vec![Token {
                         kind: TokenKind::Str(lit),
-                        line: hd.start_line,
+                        line: hd.start_line, col: 0, len: 1
                     }]
                 } else {
                     if !lit.is_empty() {
                         rep_toks.push(Token {
                             kind: TokenKind::Plus,
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                         rep_toks.push(Token {
                             kind: TokenKind::Str(lit),
-                            line: hd.start_line,
+                            line: hd.start_line, col: 0, len: 1
                         });
                     }
                     rep_toks.push(Token {
                         kind: TokenKind::RParen,
-                        line: hd.start_line,
+                        line: hd.start_line, col: 0, len: 1
                     });
                     rep_toks
                 }
             } else {
                 vec![Token {
                     kind: TokenKind::Str(body),
-                    line: hd.start_line,
+                    line: hd.start_line, col: 0, len: 1
                 }]
             };
             let target_idx = hd.tok_idx + idx_shift;
@@ -550,6 +568,8 @@ fn tokenize_into(
     };
 
     while i < bytes.len() {
+        let iter_start = i;
+        let iter_tok_len = tokens.len();
         let b = bytes[i];
         match b {
             b' ' | b'\t' | b'\r' => {
@@ -570,7 +590,7 @@ fn tokenize_into(
                     {
                         tokens.push(Token {
                             kind: TokenKind::Newline,
-                            line,
+                            line, col: 0, len: 1
                         });
                     }
                 }
@@ -583,7 +603,7 @@ fn tokenize_into(
                 paren_depth += 1;
                 tokens.push(Token {
                     kind: TokenKind::LParen,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
@@ -591,7 +611,7 @@ fn tokenize_into(
                 paren_depth = paren_depth.saturating_sub(1);
                 tokens.push(Token {
                     kind: TokenKind::RParen,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
@@ -599,7 +619,7 @@ fn tokenize_into(
                 bracket_depth += 1;
                 tokens.push(Token {
                     kind: TokenKind::LBracket,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
@@ -607,14 +627,14 @@ fn tokenize_into(
                 bracket_depth = bracket_depth.saturating_sub(1);
                 tokens.push(Token {
                     kind: TokenKind::RBracket,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b'{' => {
                 tokens.push(Token {
                     kind: TokenKind::LBrace,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
@@ -622,14 +642,14 @@ fn tokenize_into(
                 let _ = &mut brace_depth;
                 tokens.push(Token {
                     kind: TokenKind::RBrace,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b',' => {
                 tokens.push(Token {
                     kind: TokenKind::Comma,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
@@ -637,19 +657,19 @@ fn tokenize_into(
                 if i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
                     tokens.push(Token {
                         kind: TokenKind::DotDotDot,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 3;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
                     tokens.push(Token {
                         kind: TokenKind::DotDot,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Dot,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -664,7 +684,7 @@ fn tokenize_into(
                 let push_str = |toks: &mut Vec<Token>, text: String, ln: usize| {
                     toks.push(Token {
                         kind: TokenKind::Str(text),
-                        line: ln,
+                        line: ln, col: 0, len: 1
                     });
                 };
 
@@ -680,25 +700,25 @@ fn tokenize_into(
                         if interp_pieces == 0 {
                             tokens.push(Token {
                                 kind: TokenKind::LParen,
-                                line: start_line,
+                                line: start_line, col: 0, len: 1
                             });
                             if !lit.is_empty() {
                                 push_str(tokens, core::mem::take(&mut lit), start_line);
                                 tokens.push(Token {
                                     kind: TokenKind::Plus,
-                                    line: expr_line,
+                                    line: expr_line, col: 0, len: 1
                                 });
                             }
                         } else {
                             tokens.push(Token {
                                 kind: TokenKind::Plus,
-                                line: expr_line,
+                                line: expr_line, col: 0, len: 1
                             });
                             if !lit.is_empty() {
                                 push_str(tokens, core::mem::take(&mut lit), expr_line);
                                 tokens.push(Token {
                                     kind: TokenKind::Plus,
-                                    line: expr_line,
+                                    line: expr_line, col: 0, len: 1
                                 });
                             }
                         }
@@ -741,20 +761,20 @@ fn tokenize_into(
                         i += 1; // consume '}'
                         tokens.push(Token {
                             kind: TokenKind::LParen,
-                            line: expr_line,
+                            line: expr_line, col: 0, len: 1
                         });
                         tokenize_into(expr_src, expr_line, tokens)?;
                         tokens.push(Token {
                             kind: TokenKind::RParen,
-                            line: expr_line,
+                            line: expr_line, col: 0, len: 1
                         });
                         tokens.push(Token {
                             kind: TokenKind::Dot,
-                            line: expr_line,
+                            line: expr_line, col: 0, len: 1
                         });
                         tokens.push(Token {
                             kind: TokenKind::Ident("to_s".to_string()),
-                            line: expr_line,
+                            line: expr_line, col: 0, len: 1
                         });
                         interp_pieces += 1;
                         continue;
@@ -806,13 +826,13 @@ fn tokenize_into(
                     if !lit.is_empty() {
                         tokens.push(Token {
                             kind: TokenKind::Plus,
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                         push_str(tokens, lit, start_line);
                     }
                     tokens.push(Token {
                         kind: TokenKind::RParen,
-                        line: start_line,
+                        line: start_line, col: 0, len: 1
                     });
                 }
             }
@@ -821,7 +841,7 @@ fn tokenize_into(
                     i += 2;
                     tokens.push(Token {
                         kind: TokenKind::ColonColon,
-                        line,
+                        line, col: 0, len: 1
                     });
                     continue;
                 }
@@ -831,7 +851,7 @@ fn tokenize_into(
                     i += 1;
                     tokens.push(Token {
                         kind: TokenKind::Colon,
-                        line,
+                        line, col: 0, len: 1
                     });
                 } else {
                     i += 1;
@@ -852,7 +872,7 @@ fn tokenize_into(
                     let name = String::from_utf8_lossy(&bytes[start..i]).into_owned();
                     tokens.push(Token {
                         kind: TokenKind::Sym(name),
-                        line,
+                        line, col: 0, len: 1
                     });
                 }
             }
@@ -870,7 +890,7 @@ fn tokenize_into(
                 let name = format!("@{}", String::from_utf8_lossy(&bytes[start..i]));
                 tokens.push(Token {
                     kind: TokenKind::Ivar(name),
-                    line,
+                    line, col: 0, len: 1
                 });
             }
             b'0'..=b'9' => {
@@ -899,7 +919,7 @@ fn tokenize_into(
                     })?;
                     tokens.push(Token {
                         kind: TokenKind::Float(f),
-                        line,
+                        line, col: 0, len: 1
                     });
                 } else {
                     let val: i64 = digits.parse().map_err(|_| {
@@ -907,7 +927,7 @@ fn tokenize_into(
                     })?;
                     tokens.push(Token {
                         kind: TokenKind::Int(val),
-                        line,
+                        line, col: 0, len: 1
                     });
                 }
             }
@@ -958,19 +978,19 @@ fn tokenize_into(
                     _ if is_upper => TokenKind::Const(word),
                     _ => TokenKind::Ident(word),
                 };
-                tokens.push(Token { kind, line });
+                tokens.push(Token { kind, line, col: 0, len: 1 });
             }
             b'+' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::PlusEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Plus,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -979,19 +999,19 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     tokens.push(Token {
                         kind: TokenKind::ThinArrow,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::MinusEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Minus,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1000,19 +1020,19 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::StarEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                     tokens.push(Token {
                         kind: TokenKind::StarStar,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Star,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1046,47 +1066,47 @@ fn tokenize_into(
                             if interp_pieces == 0 {
                                 tokens.push(Token {
                                     kind: TokenKind::Const("Regexp".to_string()),
-                                    line: start_line,
+                                    line: start_line, col: 0, len: 1
                                 });
                                 tokens.push(Token {
                                     kind: TokenKind::Dot,
-                                    line: start_line,
+                                    line: start_line, col: 0, len: 1
                                 });
                                 tokens.push(Token {
                                     kind: TokenKind::Ident("new".to_string()),
-                                    line: start_line,
+                                    line: start_line, col: 0, len: 1
                                 });
                                 tokens.push(Token {
                                     kind: TokenKind::LParen,
-                                    line: start_line,
+                                    line: start_line, col: 0, len: 1
                                 });
                                 tokens.push(Token {
                                     kind: TokenKind::LParen,
-                                    line: start_line,
+                                    line: start_line, col: 0, len: 1
                                 });
                                 if !pat.is_empty() {
                                     tokens.push(Token {
                                         kind: TokenKind::Str(core::mem::take(&mut pat)),
-                                        line: expr_line,
+                                        line: expr_line, col: 0, len: 1
                                     });
                                     tokens.push(Token {
                                         kind: TokenKind::Plus,
-                                        line: expr_line,
+                                        line: expr_line, col: 0, len: 1
                                     });
                                 }
                             } else {
                                 tokens.push(Token {
                                     kind: TokenKind::Plus,
-                                    line: expr_line,
+                                    line: expr_line, col: 0, len: 1
                                 });
                                 if !pat.is_empty() {
                                     tokens.push(Token {
                                         kind: TokenKind::Str(core::mem::take(&mut pat)),
-                                        line: expr_line,
+                                        line: expr_line, col: 0, len: 1
                                     });
                                     tokens.push(Token {
                                         kind: TokenKind::Plus,
-                                        line: expr_line,
+                                        line: expr_line, col: 0, len: 1
                                     });
                                 }
                             }
@@ -1129,20 +1149,20 @@ fn tokenize_into(
                             i += 1; // consume '}'
                             tokens.push(Token {
                                 kind: TokenKind::LParen,
-                                line: expr_line,
+                                line: expr_line, col: 0, len: 1
                             });
                             tokenize_into(expr_src, expr_line, tokens)?;
                             tokens.push(Token {
                                 kind: TokenKind::RParen,
-                                line: expr_line,
+                                line: expr_line, col: 0, len: 1
                             });
                             tokens.push(Token {
                                 kind: TokenKind::Dot,
-                                line: expr_line,
+                                line: expr_line, col: 0, len: 1
                             });
                             tokens.push(Token {
                                 kind: TokenKind::Ident("to_s".to_string()),
-                                line: expr_line,
+                                line: expr_line, col: 0, len: 1
                             });
                             interp_pieces += 1;
                             continue;
@@ -1183,46 +1203,46 @@ fn tokenize_into(
                     if interp_pieces == 0 {
                         tokens.push(Token {
                             kind: TokenKind::Regex(pat, flags),
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                     } else {
                         if !pat.is_empty() {
                             tokens.push(Token {
                                 kind: TokenKind::Plus,
-                                line: start_line,
+                                line: start_line, col: 0, len: 1
                             });
                             tokens.push(Token {
                                 kind: TokenKind::Str(pat),
-                                line: start_line,
+                                line: start_line, col: 0, len: 1
                             });
                         }
                         tokens.push(Token {
                             kind: TokenKind::RParen,
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                         tokens.push(Token {
                             kind: TokenKind::Comma,
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                         tokens.push(Token {
                             kind: TokenKind::Str(flags),
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                         tokens.push(Token {
                             kind: TokenKind::RParen,
-                            line: start_line,
+                            line: start_line, col: 0, len: 1
                         });
                     }
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::SlashEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Slash,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1231,13 +1251,13 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::PercentEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Percent,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1246,25 +1266,25 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::EqEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     tokens.push(Token {
                         kind: TokenKind::FatArrow,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
                     tokens.push(Token {
                         kind: TokenKind::EqTilde,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Eq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1273,19 +1293,19 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::NotEq,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
                     tokens.push(Token {
                         kind: TokenKind::BangTilde,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Bang,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1294,7 +1314,7 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::Le,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
@@ -1353,7 +1373,7 @@ fn tokenize_into(
                         let tok_idx = tokens.len();
                         tokens.push(Token {
                             kind: TokenKind::Str(String::new()),
-                            line,
+                            line, col: 0, len: 1
                         });
                         pending_heredocs.push(PendingHeredoc {
                             ident,
@@ -1367,14 +1387,14 @@ fn tokenize_into(
                     } else {
                         tokens.push(Token {
                             kind: TokenKind::Shl,
-                            line,
+                            line, col: 0, len: 1
                         });
                         i += 2;
                     }
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Lt,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1383,19 +1403,19 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::Ge,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     tokens.push(Token {
                         kind: TokenKind::Shr,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Gt,
-                        line,
+                        line, col: 0, len: 1
                     });
                     i += 1;
                 }
@@ -1403,78 +1423,89 @@ fn tokenize_into(
             b'^' => {
                 tokens.push(Token {
                     kind: TokenKind::Caret,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b'~' => {
                 tokens.push(Token {
                     kind: TokenKind::Tilde,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b'?' => {
                 tokens.push(Token {
                     kind: TokenKind::Question,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b'&' if i + 2 < bytes.len() && bytes[i + 1] == b'&' && bytes[i + 2] == b'=' => {
                 tokens.push(Token {
                     kind: TokenKind::AndAndEq,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 3;
             }
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
                 tokens.push(Token {
                     kind: TokenKind::AndAnd,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 2;
             }
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'.' => {
                 tokens.push(Token {
                     kind: TokenKind::AmpDot,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 2;
             }
             b'&' => {
                 tokens.push(Token {
                     kind: TokenKind::Amp,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             b'|' if i + 2 < bytes.len() && bytes[i + 1] == b'|' && bytes[i + 2] == b'=' => {
                 tokens.push(Token {
                     kind: TokenKind::OrOrEq,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 3;
             }
             b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
                 tokens.push(Token {
                     kind: TokenKind::OrOr,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 2;
             }
             b'|' => {
                 tokens.push(Token {
                     kind: TokenKind::Pipe,
-                    line,
+                    line, col: 0, len: 1
                 });
                 i += 1;
             }
             other => {
+                let col = byte_col(bytes, i);
                 return Err(RubyFrontendError::new(format!(
-                    "line {line}: unexpected character '{}'",
+                    "line {line}: col {col}: unexpected character '{}'",
                     other as char
                 )));
+            }
+        }
+        if tokens.len() > iter_tok_len {
+            let iter_col = byte_col(bytes, iter_start);
+            let iter_len = i.saturating_sub(iter_start).max(1);
+            for tok in &mut tokens[iter_tok_len..] {
+                if tok.col == 0 {
+                    tok.col = iter_col;
+                    tok.len = iter_len;
+                }
             }
         }
     }
@@ -1540,6 +1571,7 @@ struct FnDef {
     block_param: Option<String>,
     body: Vec<Stmt>,
     super_target: Option<String>,
+    def_line: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1922,6 +1954,7 @@ impl Parser {
                     block_param: None,
                     body: vec![Stmt::Expr(Expr::Ivar(ivar.clone()))],
                     super_target: None,
+                    def_line: line,
                 });
             }
             if need_writer {
@@ -1940,6 +1973,7 @@ impl Parser {
                         value: Expr::Var("val".to_string()),
                     }],
                     super_target: None,
+                    def_line: line,
                 });
             }
         }
@@ -2405,6 +2439,7 @@ impl Parser {
             block_param,
             body,
             super_target: None,
+            def_line: line,
         })
     }
 
@@ -4131,7 +4166,9 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                         "now" | "now_f" => Some("time_now_f"),
                         "now_ms" => Some("time_now_ms"),
                         "monotonic_ms" => Some("time_monotonic_ms"),
+                        "monotonic_us" => Some("time_monotonic_us"),
                         "monotonic_ns" => Some("time_monotonic_ns"),
+                        "monotonic_f" => Some("time_monotonic_f"),
                         _ => None,
                     };
                     if let Some(nn) = nif {
@@ -8335,6 +8372,10 @@ impl<'a> FnLowerer<'a> {
             }
         }
         let blk_arg = block_v.unwrap_or(self.nil);
+        let slot_v = self.emit_slot_id_raw(sig.slot);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_FRAME_PUSH, slot_v, self.zero);
         let _ = self
             .b
             .call_helper(ACTOR_HELPER_BLOCK_PUSH, blk_arg, self.zero);
@@ -8342,6 +8383,9 @@ impl<'a> FnLowerer<'a> {
         let _ = self
             .b
             .call_helper(ACTOR_HELPER_BLOCK_POP, self.zero, self.zero);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_FRAME_POP, self.zero, self.zero);
         self.emit_unwind_check();
         Ok(res)
     }
@@ -8557,6 +8601,10 @@ impl<'a> FnLowerer<'a> {
         }
 
         let blk_arg = block_v.unwrap_or(self.nil);
+        let slot_v = self.emit_slot_id_raw(sig.slot);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_FRAME_PUSH, slot_v, self.zero);
         let _ = self
             .b
             .call_helper(ACTOR_HELPER_BLOCK_PUSH, blk_arg, self.zero);
@@ -8564,6 +8612,9 @@ impl<'a> FnLowerer<'a> {
         let _ = self
             .b
             .call_helper(ACTOR_HELPER_BLOCK_POP, self.zero, self.zero);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_FRAME_POP, self.zero, self.zero);
         self.emit_unwind_check();
         Ok(res)
     }
@@ -11143,155 +11194,33 @@ impl<'a> FnLowerer<'a> {
         }
         let mname_v = self.lower_expr(&args[0])?;
         let rest_args = &args[1..];
-        let has_splat = rest_args.iter().any(|a| matches!(a, Expr::Splat(_)))
-            || kw_args
-                .iter()
-                .any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
-        let blk_v = self.eval_block_opt(block, block_arg)?;
-        let cls_sym = self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero);
-        let out = self.b.new_vreg();
-        self.b.mov(out, self.nil);
-        let l_done = self.b.new_label();
+        let blk_v = self.eval_block_opt(block, block_arg)?.unwrap_or(self.nil);
 
-        if has_splat {
-            let (pos_arr, kw_map) = self.lower_args_with_splats(rest_args, kw_args)?;
-
-            // Handle Proc#__send__(:call, *args)
-            let proc_sym = self.emit_sym_imm("Proc");
-            let call_sym = self.emit_sym_imm("call");
-            let call_str = self.emit_sym_str("call");
-            let l_chk_proc_m = self.b.new_label();
-            let l_proc_str = self.b.new_label();
-            let l_do_proc = self.b.new_label();
-            let l_after_proc = self.b.new_label();
-            self.b.branch_eq(cls_sym, proc_sym, l_chk_proc_m, l_after_proc);
-            self.b.bind_label(l_chk_proc_m);
-            self.b.branch_eq(mname_v, call_sym, l_do_proc, l_proc_str);
-            self.b.bind_label(l_proc_str);
-            let eq_p = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mname_v, call_str);
-            self.b.branch_eq(eq_p, self.v_true, l_do_proc, l_after_proc);
-            self.b.bind_label(l_do_proc);
-            let argc_v = self
-                .b
-                .call_helper(ACTOR_HELPER_PUSH_ARGS_ARRAY, pos_arr, self.zero);
-            let pr = self.b.call_helper(ACTOR_HELPER_CLOSURE_CALL, rv, argc_v);
-            self.emit_unwind_check();
-            self.b.mov(out, pr);
-            self.b.jump(l_done);
-            self.b.bind_label(l_after_proc);
-
-            let dispatch_entries: Vec<(String, Vec<(u32, FnSig)>)> = self
-                .layout
-                .method_dispatch
-                .iter()
-                .map(|(m, c)| (m.clone(), c.clone()))
-                .collect();
-            for (mname, cands) in dispatch_entries {
-                let l_try_str = self.b.new_label();
-                let l_chk_cls = self.b.new_label();
-                let l_next_m = self.b.new_label();
-                let ms = self.emit_sym_imm(&mname);
-                self.b.branch_eq(mname_v, ms, l_chk_cls, l_try_str);
-                self.b.bind_label(l_try_str);
-                let s = self.emit_sym_str(&mname);
-                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mname_v, s);
-                self.b.branch_eq(eq, self.v_true, l_chk_cls, l_next_m);
-                self.b.bind_label(l_chk_cls);
-                for (cid, sig) in &cands {
-                    let l_match = self.b.new_label();
-                    let l_next_c = self.b.new_label();
-                    let cv = self.emit_sym_id_imm(*cid);
-                    self.b.branch_eq(cls_sym, cv, l_match, l_next_c);
-                    self.b.bind_label(l_match);
-                    let r = self.call_sig_slot_splat(sig, Some(rv), pos_arr, kw_map, blk_v)?;
-                    self.b.mov(out, r);
-                    self.b.jump(l_done);
-                    self.b.bind_label(l_next_c);
-                }
-                self.b.bind_label(l_next_m);
+        // Zero-copy pass-through when forwarding a single `*arg` splat with no kwargs.
+        let (pos_arr, kw_map) = if rest_args.is_empty() && kw_args.is_empty() {
+            (self.nil, self.nil)
+        } else if rest_args.len() == 1 && kw_args.is_empty() {
+            if let Expr::Splat(inner) = &rest_args[0] {
+                let sv = self.lower_expr(inner)?;
+                (sv, self.nil)
+            } else {
+                let (pa, km) = self.lower_args_with_splats(rest_args, kw_args)?;
+                (pa, km.unwrap_or(self.nil))
             }
         } else {
-            let mut arg_regs = Vec::with_capacity(rest_args.len());
-            for a in rest_args {
-                arg_regs.push(self.lower_expr(a)?);
-            }
-            let mut kw_regs = Vec::with_capacity(kw_args.len());
-            for (k, v) in kw_args {
-                kw_regs.push((k.clone(), self.lower_expr(v)?));
-            }
-            let kw_names: Vec<&str> = kw_regs.iter().map(|(k, _)| k.as_str()).collect();
+            let (pa, km) = self.lower_args_with_splats(rest_args, kw_args)?;
+            (pa, km.unwrap_or(self.nil))
+        };
 
-            // Handle Proc#__send__(:call, ...)
-            let proc_sym = self.emit_sym_imm("Proc");
-            let call_sym = self.emit_sym_imm("call");
-            let call_str = self.emit_sym_str("call");
-            let l_chk_proc_m = self.b.new_label();
-            let l_proc_str = self.b.new_label();
-            let l_do_proc = self.b.new_label();
-            let l_after_proc = self.b.new_label();
-            self.b.branch_eq(cls_sym, proc_sym, l_chk_proc_m, l_after_proc);
-            self.b.bind_label(l_chk_proc_m);
-            self.b.branch_eq(mname_v, call_sym, l_do_proc, l_proc_str);
-            self.b.bind_label(l_proc_str);
-            let eq_p = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mname_v, call_str);
-            self.b.branch_eq(eq_p, self.v_true, l_do_proc, l_after_proc);
-            self.b.bind_label(l_do_proc);
-            let pr = self.call_closure_vreg(rv, &arg_regs);
-            self.b.mov(out, pr);
-            self.b.jump(l_done);
-            self.b.bind_label(l_after_proc);
-
-            let dispatch_entries: Vec<(String, Vec<(u32, FnSig)>)> = self
-                .layout
-                .method_dispatch
-                .iter()
-                .map(|(m, c)| (m.clone(), c.clone()))
-                .collect();
-            for (mname, cands) in dispatch_entries {
-                let compat: Vec<(u32, FnSig)> = cands
-                    .into_iter()
-                    .filter(|(_, s)| s.accepts_call(arg_regs.len(), &kw_names))
-                    .collect();
-                if compat.is_empty() {
-                    continue;
-                }
-                let l_try_str = self.b.new_label();
-                let l_chk_cls = self.b.new_label();
-                let l_next_m = self.b.new_label();
-                let ms = self.emit_sym_imm(&mname);
-                self.b.branch_eq(mname_v, ms, l_chk_cls, l_try_str);
-                self.b.bind_label(l_try_str);
-                let s = self.emit_sym_str(&mname);
-                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mname_v, s);
-                self.b.branch_eq(eq, self.v_true, l_chk_cls, l_next_m);
-                self.b.bind_label(l_chk_cls);
-                for (cid, sig) in &compat {
-                    let l_match = self.b.new_label();
-                    let l_next_c = self.b.new_label();
-                    let cv = self.emit_sym_id_imm(*cid);
-                    self.b.branch_eq(cls_sym, cv, l_match, l_next_c);
-                    self.b.bind_label(l_match);
-                    let r = self.call_sig_slot(
-                        &format!(".{mname}"),
-                        sig,
-                        Some(rv),
-                        &arg_regs,
-                        &kw_regs,
-                        blk_v,
-                    )?;
-                    self.b.mov(out, r);
-                    self.b.jump(l_done);
-                    self.b.bind_label(l_next_c);
-                }
-                self.b.bind_label(l_next_m);
-            }
-        }
-
-        let err_msg = self.emit_sym_str("NoMethodError: undefined method in __send__");
-        let _ = self.b.call_helper(ACTOR_HELPER_RAISE, err_msg, self.zero);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_PUSH_ARG, pos_arr, self.zero);
+        let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, kw_map, self.zero);
+        let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, blk_v, self.zero);
+        let out = self
+            .b
+            .call_helper(ACTOR_HELPER_DYNAMIC_SEND, rv, mname_v);
         self.emit_unwind_check();
-        self.b.jump(l_done);
-        self.b.bind_label(l_done);
         Ok(out)
     }
 
@@ -11311,17 +11240,16 @@ impl<'a> FnLowerer<'a> {
             self.b.branch_eq(tv, map_tag, l_map, l_arr);
 
             self.b.bind_label(l_map);
-            let keys = self.b.call_helper(ACTOR_HELPER_MAP_KEYS, rv, self.zero);
-            let klen = self.b.call_helper(ACTOR_HELPER_LEN, keys, self.zero);
+            let mlen = self.b.call_helper(ACTOR_HELPER_LEN, rv, self.zero);
             let mi = self.b.new_vreg();
             self.b.mov(mi, self.one_raw);
             let lm_head = self.b.new_label();
             let lm_body = self.b.new_label();
             self.b.bind_label(lm_head);
-            self.b.branch_lt(mi, klen, lm_body, l_end);
+            self.b.branch_lt(mi, mlen, lm_body, l_end);
             self.b.bind_label(lm_body);
-            let k = self.b.call_helper(ACTOR_HELPER_ARR_GET, keys, mi);
-            let v = self.b.call_helper(ACTOR_HELPER_MAP_GET, rv, k);
+            let k = self.b.call_helper(ACTOR_HELPER_MAP_ENTRY_KEY, rv, mi);
+            let v = self.b.call_helper(ACTOR_HELPER_MAP_ENTRY_VAL, rv, mi);
             let _ = self.call_closure_vreg(blk_v, &[k, v]);
             let next_mi = self.b.add(mi, self.two_raw);
             self.b.mov(mi, next_mi);
@@ -11604,7 +11532,9 @@ impl<'a> FnLowerer<'a> {
                     ("Time", "now") | ("Time", "now_f") => Some(("time_now_f", 0)),
                     ("Time", "now_ms") => Some(("time_now_ms", 0)),
                     ("Time", "monotonic_ms") => Some(("time_monotonic_ms", 0)),
+                    ("Time", "monotonic_us") => Some(("time_monotonic_us", 0)),
                     ("Time", "monotonic_ns") => Some(("time_monotonic_ns", 0)),
+                    ("Time", "monotonic_f") => Some(("time_monotonic_f", 0)),
                     _ => None,
                 };
                 if let Some((nn, expected_arity)) = nif_spec {
@@ -12282,149 +12212,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         let mv = self.lower_expr(arg)?;
-        let out = self.b.new_vreg();
-        self.b.mov(out, self.v_false);
-        let l_yes = self.b.new_label();
-        let l_done = self.b.new_label();
-
-        if let Some(cls) = recv_class {
-            let mut methods: Vec<&str> = vec![
-                "nil?",
-                "to_s",
-                "class",
-                "is_a?",
-                "kind_of?",
-                "instance_of?",
-                "respond_to?",
-            ];
-            for (c, m) in self.layout.class_sigs.keys() {
-                if c == cls && !m.starts_with("__super_") && !methods.contains(&m.as_str()) {
-                    methods.push(m.as_str());
-                }
-            }
-            for m in methods {
-                let l_try_str = self.b.new_label();
-                let l_next = self.b.new_label();
-                let ms = self.emit_sym_imm(m);
-                self.b.branch_eq(mv, ms, l_yes, l_try_str);
-                self.b.bind_label(l_try_str);
-                let s = self.emit_sym_str(m);
-                let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
-                self.b.branch_eq(eq, self.v_true, l_yes, l_next);
-                self.b.bind_label(l_next);
-            }
-            self.b.jump(l_done);
-            self.b.bind_label(l_yes);
-            self.b.mov(out, self.v_true);
-            self.b.bind_label(l_done);
-            return Ok(out);
-        }
-
-        let cls_sym = self.b.call_helper(ACTOR_HELPER_RUBY_CLASS, rv, self.zero);
-        for u in [
-            "nil?",
-            "to_s",
-            "class",
-            "is_a?",
-            "kind_of?",
-            "instance_of?",
-            "respond_to?",
-        ] {
-            let l_try_str = self.b.new_label();
-            let l_next = self.b.new_label();
-            let ms = self.emit_sym_imm(u);
-            self.b.branch_eq(mv, ms, l_yes, l_try_str);
-            self.b.bind_label(l_try_str);
-            let s = self.emit_sym_str(u);
-            let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
-            self.b.branch_eq(eq, self.v_true, l_yes, l_next);
-            self.b.bind_label(l_next);
-        }
-        let mut by_method: HashMap<&str, Vec<u32>> = HashMap::new();
-        for bmethod in [
-            "freeze",
-            "length",
-            "size",
-            "empty?",
-            "push",
-            "include?",
-            "cover?",
-            "begin",
-            "end",
-            "exclude_end?",
-            "min",
-            "max",
-            "to_a",
-            "first",
-            "last",
-            "split",
-            "strip",
-            "ljust",
-            "start_with?",
-            "end_with?",
-            "gsub",
-            "join",
-            "to_i",
-            "to_f",
-            "times",
-            "downto",
-            "keys",
-            "values",
-            "delete",
-            "clear",
-            "has_key?",
-            "key?",
-            "call",
-            "each",
-            "map",
-            "select",
-            "reject",
-            "find",
-            "detect",
-            "any?",
-            "all?",
-            "each_with_index",
-            "reduce",
-            "inject",
-        ] {
-            let v: Vec<u32> = Self::builtin_classes_supporting(bmethod)
-                .iter()
-                .map(|c| intern_symbol(c))
-                .collect();
-            by_method.insert(bmethod, v);
-        }
-        for (m, cands) in &self.layout.method_dispatch {
-            let entry = by_method.entry(m.as_str()).or_default();
-            for (cid, _) in cands {
-                if !entry.contains(cid) {
-                    entry.push(*cid);
-                }
-            }
-        }
-        for (m, csyms) in by_method {
-            let l_chk_cls = self.b.new_label();
-            let l_try_str = self.b.new_label();
-            let l_next_m = self.b.new_label();
-            let ms = self.emit_sym_imm(m);
-            self.b.branch_eq(mv, ms, l_chk_cls, l_try_str);
-            self.b.bind_label(l_try_str);
-            let s = self.emit_sym_str(m);
-            let eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, mv, s);
-            self.b.branch_eq(eq, self.v_true, l_chk_cls, l_next_m);
-            self.b.bind_label(l_chk_cls);
-            for cid in csyms {
-                let l_next_c = self.b.new_label();
-                let cv = self.emit_sym_id_imm(cid);
-                self.b.branch_eq(cls_sym, cv, l_yes, l_next_c);
-                self.b.bind_label(l_next_c);
-            }
-            self.b.bind_label(l_next_m);
-        }
-        self.b.jump(l_done);
-        self.b.bind_label(l_yes);
-        self.b.mov(out, self.v_true);
-        self.b.bind_label(l_done);
-        Ok(out)
+        Ok(self.b.call_helper(ACTOR_HELPER_DYNAMIC_RESPOND_TO, rv, mv))
     }
 
     fn dispatch_user_method(
@@ -13000,7 +12788,223 @@ fn manifest_matches_disk(
         let shape_id = intern_shape(&field_syms);
         register_class_shape(intern_symbol(cls_name), shape_id);
     }
+    restore_manifest_dispatch_and_debug(sys, manifest);
     true
+}
+
+fn restore_manifest_dispatch_and_debug(sys: &ActorSystem, manifest: &SlabManifest) {
+    let mut table: HashMap<(u32, u32), DispatchTarget> =
+        HashMap::with_capacity(manifest.dispatch_entries.len());
+    for d in &manifest.dispatch_entries {
+        let cls_sym = intern_symbol(&d.class_name);
+        let m_sym = intern_symbol(&d.method_name);
+        let kw_syms: Vec<u32> = d.kw_params.iter().map(|k| intern_symbol(k)).collect();
+        table.insert(
+            (cls_sym, m_sym),
+            DispatchTarget {
+                slot: d.slot,
+                num_params: d.num_params,
+                has_rest: d.has_rest,
+                kw_param_syms: kw_syms,
+                has_kw_rest: d.has_kw_rest,
+            },
+        );
+    }
+    sys.set_method_dispatch_table(table);
+
+    let mut dbg: HashMap<SlotId, SlotDebugInfo> =
+        HashMap::with_capacity(manifest.slot_debug_entries.len());
+    for sd in &manifest.slot_debug_entries {
+        dbg.insert(
+            sd.slot,
+            SlotDebugInfo {
+                file: sd.file.clone(),
+                name: sd.name.clone(),
+                def_line: sd.def_line as usize,
+                source_lines: Vec::new(),
+            },
+        );
+    }
+    sys.set_slot_debug_info(dbg);
+}
+
+fn parse_line_col_prefix(msg: &str) -> (Option<usize>, Option<usize>) {
+    let Some(rest) = msg.strip_prefix("line ") else {
+        return (None, None);
+    };
+    let mut line_digits = 0usize;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            line_digits += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if line_digits == 0 {
+        return (None, None);
+    }
+    let line = rest[..line_digits].parse::<usize>().ok();
+    let after_line = &rest[line_digits..];
+    let col = if let Some(cr) = after_line.strip_prefix(": col ") {
+        let mut cd = 0usize;
+        for ch in cr.chars() {
+            if ch.is_ascii_digit() {
+                cd += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if cd > 0 {
+            cr[..cd].parse::<usize>().ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (line, col)
+}
+
+fn extract_quoted_needle(msg: &str) -> Option<String> {
+    if let Some(idx) = msg.find("'.") {
+        let rest = &msg[idx + 1..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    if let Some(idx) = msg.find("unexpected character '") {
+        let rest = &msg[idx + "unexpected character '".len()..];
+        if let Some(ch) = rest.chars().next() {
+            return Some(ch.to_string());
+        }
+    }
+    if let Some(idx) = msg.find("undefined method or function '") {
+        let rest = &msg[idx + "undefined method or function '".len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+fn find_needle_in_source_map(
+    sm: &SourceMap,
+    needle: &str,
+    start_line: usize,
+) -> Option<(usize, usize, usize)> {
+    let start = start_line.max(1);
+    for concat_line in start..=sm.len() {
+        let Some((_f, _ol, text)) = sm.lookup(concat_line) else {
+            continue;
+        };
+        if text.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(byte_pos) = text.find(needle) {
+            let col = text[..byte_pos].chars().count() + 1;
+            let len = needle.chars().count().max(1);
+            return Some((concat_line, col, len));
+        }
+    }
+    if start > 1 {
+        for concat_line in 1..start {
+            let Some((_f, _ol, text)) = sm.lookup(concat_line) else {
+                continue;
+            };
+            if text.trim_start().starts_with('#') {
+                continue;
+            }
+            if let Some(byte_pos) = text.find(needle) {
+                let col = text[..byte_pos].chars().count() + 1;
+                let len = needle.chars().count().max(1);
+                return Some((concat_line, col, len));
+            }
+        }
+    }
+    None
+}
+
+fn upgrade_compile_error(
+    err: RubyFrontendError,
+    sm: &SourceMap,
+    hint_start_line: usize,
+) -> RubyFrontendError {
+    if err.message.starts_with("error[") || err.message.contains("\x1b[1;31merror[") {
+        return err;
+    }
+    let msg = err.message;
+    let (code, help) = if msg.contains("unexpected character")
+        || msg.contains("unterminated heredoc")
+        || msg.contains("unterminated string")
+    {
+        ("E0001", Some("check for invalid syntax characters or unclosed literals"))
+    } else if msg.contains("expected ") || msg.contains("unexpected token") {
+        ("E0002", Some("verify matching delimiters (`end`, `)`, `]`, `|`) and statement syntax"))
+    } else if msg.contains("cannot resolve method")
+        || msg.contains("undefined method")
+        || msg.contains("wrong number of arguments")
+        || msg.contains("arity")
+    {
+        ("E0101", Some("define this method or check the receiver type/arity"))
+    } else {
+        ("E0102", None)
+    };
+
+    let (parsed_line, parsed_col) = parse_line_col_prefix(&msg);
+    let needle = extract_quoted_needle(&msg);
+
+    let (concat_line, col, len) = if let Some(ln) = parsed_line {
+        let mut c = parsed_col.unwrap_or(1);
+        let mut l = 1usize;
+        if let Some((_, _, text)) = sm.lookup(ln) {
+            if parsed_col.is_none() {
+                if let Some(ref nd) = needle {
+                    if let Some(bp) = text.find(nd.as_str()) {
+                        c = text[..bp].chars().count() + 1;
+                        l = nd.chars().count().max(1);
+                    }
+                } else {
+                    c = text.chars().take_while(|ch| ch.is_whitespace()).count() + 1;
+                }
+            } else if let Some(ref nd) = needle {
+                l = nd.chars().count().max(1);
+            }
+        }
+        (Some(ln), c, l)
+    } else if let Some(ref nd) = needle {
+        if let Some((ln, c, l)) = find_needle_in_source_map(sm, nd, hint_start_line) {
+            (Some(ln), c, l)
+        } else {
+            (None, 1, 1)
+        }
+    } else if hint_start_line > 0 {
+        (Some(hint_start_line), 1, 1)
+    } else {
+        (None, 1, 1)
+    };
+
+    let mut diag = Diagnostic::new(code, msg.clone());
+    if let Some(ln) = concat_line {
+        if let Some((file, orig_line, text)) = sm.lookup(ln) {
+            diag = diag
+                .with_span(SourceSpan {
+                    file: file.to_string(),
+                    line: orig_line,
+                    col,
+                    len,
+                })
+                .with_source_line(text.to_string());
+            if code == "E0101" {
+                diag = diag.with_label("not resolved on this receiver");
+            } else if code == "E0001" {
+                diag = diag.with_label("invalid token");
+            }
+        }
+    }
+    if let Some(h) = help {
+        diag = diag.with_help(h);
+    }
+    RubyFrontendError::new(diag.render())
 }
 
 fn load_ruby_program_with_files(
@@ -13008,6 +13012,7 @@ fn load_ruby_program_with_files(
     source: &str,
     quality: CoatQuality,
     files: Vec<ManifestFileEntry>,
+    source_map: &SourceMap,
     external_fns: &BTreeMap<String, (SlotId, u8, u8)>,
     external_class_methods: &BTreeMap<(String, String), (SlotId, u8, u8)>,
     external_class_fields: &BTreeMap<String, Vec<String>>,
@@ -13028,10 +13033,13 @@ fn load_ruby_program_with_files(
         .map(|m| m.class_fields.clone())
         .unwrap_or_default();
 
-    let tokens = tokenize(source)?;
+    let tokens = tokenize(source).map_err(|e| upgrade_compile_error(e, source_map, 1))?;
     let mut parser = Parser::new(tokens);
-    let mut prog = parser.parse_program()?;
-    let class_ancestors = resolve_program_classes(&mut prog)?;
+    let mut prog = parser
+        .parse_program()
+        .map_err(|e| upgrade_compile_error(e, source_map, 1))?;
+    let class_ancestors = resolve_program_classes(&mut prog)
+        .map_err(|e| upgrade_compile_error(e, source_map, 1))?;
     for (cls, ancs) in &class_ancestors {
         let cls_sym = intern_symbol(cls);
         let anc_syms: Vec<u32> = ancs.iter().map(|a| intern_symbol(a)).collect();
@@ -13113,9 +13121,10 @@ fn load_ruby_program_with_files(
         needs_paint: bool,
     }
     let mut lowered = Vec::with_capacity(slot_defs.len());
-    for (slot_id, slot_name, src) in slot_defs {
+    for (slot_id, slot_name, src) in &slot_defs {
         let ir = match src {
-            SlotSource::Fn(def, maybe_class) => lower_function(&layout, def, maybe_class)?,
+            SlotSource::Fn(def, maybe_class) => lower_function(&layout, def, *maybe_class)
+                .map_err(|e| upgrade_compile_error(e, source_map, def.def_line))?,
             SlotSource::TopLevel => {
                 let mut lowerer = FnLowerer::new(&layout, None);
                 if stmts_contain_receive(&prog.top_level) {
@@ -13135,18 +13144,21 @@ fn load_ruby_program_with_files(
                         &layout.top_boxed,
                     );
                 }
-                lowerer.finish(&prog.top_level)?
+                lowerer
+                    .finish(&prog.top_level)
+                    .map_err(|e| upgrade_compile_error(e, source_map, 1))?
             }
-            SlotSource::Closure(plan) => lower_closure_slot(&layout, plan)?,
+            SlotSource::Closure(plan) => lower_closure_slot(&layout, plan)
+                .map_err(|e| upgrade_compile_error(e, source_map, 1))?,
         };
         let fp = ir.fingerprint();
         let ns = format!("ruby_standalone::{slot_name}");
         let key = SlotKey::from_parts(&ns, &fp, 1);
-        let key_match = sys.matches_active_key(slot_id, key);
-        let changed = sys.quality(slot_id) != CoatQuality::Dry && !key_match;
-        let needs_paint = !key_match || sys.quality(slot_id) < quality;
+        let key_match = sys.matches_active_key(*slot_id, key);
+        let changed = sys.quality(*slot_id) != CoatQuality::Dry && !key_match;
+        let needs_paint = !key_match || sys.quality(*slot_id) < quality;
         lowered.push(LoweredSlot {
-            slot_id,
+            slot_id: *slot_id,
             slot_name,
             key,
             ir,
@@ -13207,7 +13219,88 @@ fn load_ruby_program_with_files(
         cold_compiled += 1;
     }
 
-    // Phase 4: persist SlabManifest when changed or absent (zero write on pure warm boot).
+    // Phase 4: populate O(1) dynamic dispatch table + per-slot debug metadata on runtime
+    // and persist SlabManifest when changed or absent (zero write on pure warm boot).
+    let mut dispatch_table: HashMap<(u32, u32), DispatchTarget> = HashMap::new();
+    let mut dispatch_entries: Vec<ManifestDispatchEntry> = Vec::new();
+    for (mname, cands) in &layout.method_dispatch {
+        let m_sym = intern_symbol(mname);
+        for &(cid, ref sig) in cands {
+            let kw_syms: Vec<u32> = sig.kw_params.iter().map(|kp| intern_symbol(&kp.name)).collect();
+            let kw_names: Vec<String> = sig.kw_params.iter().map(|kp| kp.name.clone()).collect();
+            dispatch_table.insert(
+                (cid, m_sym),
+                DispatchTarget {
+                    slot: sig.slot,
+                    num_params: sig.params.len() as u16,
+                    has_rest: sig.has_rest,
+                    kw_param_syms: kw_syms,
+                    has_kw_rest: sig.has_kw_rest,
+                },
+            );
+            let cls_name = symbol_name(cid).unwrap_or_else(|| "Object".to_string());
+            dispatch_entries.push(ManifestDispatchEntry {
+                class_name: cls_name,
+                method_name: mname.clone(),
+                slot: sig.slot,
+                num_params: sig.params.len() as u16,
+                has_rest: sig.has_rest,
+                kw_params: kw_names,
+                has_kw_rest: sig.has_kw_rest,
+            });
+        }
+    }
+    dispatch_entries.sort_by(|a, b| {
+        a.class_name
+            .cmp(&b.class_name)
+            .then_with(|| a.method_name.cmp(&b.method_name))
+    });
+    sys.set_method_dispatch_table(dispatch_table);
+
+    let default_file = files
+        .first()
+        .map(|f| f.path.clone())
+        .or_else(|| source_map.lookup(1).map(|(f, _, _)| f.to_string()))
+        .unwrap_or_else(|| "<source>".to_string());
+    let mut slot_debug_map: HashMap<SlotId, SlotDebugInfo> = HashMap::with_capacity(slot_defs.len());
+    let mut slot_debug_entries: Vec<ManifestSlotDebugEntry> = Vec::with_capacity(slot_defs.len());
+    for (slot_id, slot_name, src) in &slot_defs {
+        let (name, file, def_line) = match src {
+            SlotSource::Fn(def, Some(cls)) => {
+                let (f, ln) = source_map
+                    .lookup(def.def_line)
+                    .map(|(f, l, _)| (f.to_string(), l))
+                    .unwrap_or_else(|| (default_file.clone(), def.def_line));
+                (format!("{cls}#{}", def.name), f, ln)
+            }
+            SlotSource::Fn(def, None) => {
+                let (f, ln) = source_map
+                    .lookup(def.def_line)
+                    .map(|(f, l, _)| (f.to_string(), l))
+                    .unwrap_or_else(|| (default_file.clone(), def.def_line));
+                (def.name.clone(), f, ln)
+            }
+            SlotSource::TopLevel => ("<main>".to_string(), default_file.clone(), 1usize),
+            SlotSource::Closure(_) => (format!("<block:{slot_name}>"), default_file.clone(), 1usize),
+        };
+        slot_debug_map.insert(
+            *slot_id,
+            SlotDebugInfo {
+                file: file.clone(),
+                name: name.clone(),
+                def_line,
+                source_lines: Vec::new(),
+            },
+        );
+        slot_debug_entries.push(ManifestSlotDebugEntry {
+            slot: *slot_id,
+            file,
+            name,
+            def_line: def_line as u32,
+        });
+    }
+    sys.set_slot_debug_info(slot_debug_map);
+
     // Preserve any pre-linked `.red.pkg` function entries inside `slot_map` / `next_slot_id`.
     let active_slot_ids: BTreeMap<String, SlotId> = layout
         .slot_names
@@ -13225,6 +13318,8 @@ fn load_ruby_program_with_files(
         next_slot_id: layout.next_slot_id,
         entry_slot: layout.entry_slot,
         slot_names: layout.slot_names.clone(),
+        dispatch_entries,
+        slot_debug_entries,
     };
     let manifest_changed = prev_manifest.as_ref().is_none_or(|prev| {
         cold_compiled > 0
@@ -13233,6 +13328,8 @@ fn load_ruby_program_with_files(
             || prev.entry_slot != new_manifest.entry_slot
             || prev.slot_map != new_manifest.slot_map
             || prev.class_fields != new_manifest.class_fields
+            || prev.dispatch_entries != new_manifest.dispatch_entries
+            || prev.slot_debug_entries != new_manifest.slot_debug_entries
     });
     if manifest_changed {
         sys.set_manifest(&new_manifest)
@@ -13255,15 +13352,67 @@ pub fn load_ruby_program(
     source: &str,
     quality: CoatQuality,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
+    let sm = SourceMap::from_single("<source>", source);
     load_ruby_program_with_files(
         sys,
         source,
         quality,
         Vec::new(),
+        &sm,
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
     )
+}
+
+fn build_runtime_crash_diagnostic(sys: &ActorSystem, pid: ActorId, code: i64) -> Diagnostic {
+    let err_code = match code {
+        -3 => "R0003",
+        -20 => "R0020",
+        _ => "R0001",
+    };
+    let info = sys.actor_last_crash(pid);
+    let (message, backtrace) = if let Some(ci) = info {
+        (ci.message, ci.backtrace)
+    } else {
+        (format!("actor crashed with exit code {code}"), Vec::new())
+    };
+    let mut diag = Diagnostic::new(err_code, message);
+    if let Some(top) = backtrace.first() {
+        if top.file != "<unknown>" && top.file != "<source>" && top.line > 0 {
+            if let Ok(text) = fs::read_to_string(&top.file) {
+                if let Some(src_line) = text.lines().nth(top.line - 1) {
+                    let col = src_line.chars().take_while(|c| c.is_whitespace()).count() + 1;
+                    let len = src_line.trim().chars().count().max(1);
+                    diag = diag
+                        .with_span(SourceSpan {
+                            file: top.file.clone(),
+                            line: top.line,
+                            col,
+                            len,
+                        })
+                        .with_source_line(src_line.to_string());
+                }
+            }
+        }
+        if diag.span.is_none() && top.line > 0 {
+            diag = diag.with_span(SourceSpan {
+                file: top.file.clone(),
+                line: top.line,
+                col: 1,
+                len: 1,
+            });
+        }
+    }
+    if code == -3 {
+        diag = diag.with_help(
+            "increase the limit with `--max-heap-objects <n>` or release references inside loops",
+        );
+    }
+    if !backtrace.is_empty() {
+        diag = diag.with_backtrace(backtrace);
+    }
+    diag
 }
 
 /// Spawns an isolated entrypoint actor on `prog.entry_slot`, delivers `init_arg`,
@@ -13299,6 +13448,10 @@ pub fn run_ruby_main(
         }
         break;
     }
+    if let Some(ActorStatus::Dead(ExitReason::Crashed(code))) = sys.actor_status(pid) {
+        let diag = build_runtime_crash_diagnostic(sys, pid, code);
+        return Err(RubyFrontendError::new(diag.render()));
+    }
     sys.actor_detached_state(pid)
         .ok_or_else(|| RubyFrontendError::new("main actor state missing"))
 }
@@ -13330,6 +13483,7 @@ fn preprocess_recursive(
     visited: &mut HashSet<PathBuf>,
     out: &mut String,
     files: &mut Vec<ManifestFileEntry>,
+    source_map: &mut SourceMap,
 ) -> Result<(), RubyFrontendError> {
     let canon = fs::canonicalize(path).map_err(|e| {
         RubyFrontendError::new(format!("failed to resolve '{}': {e}", path.display()))
@@ -13349,24 +13503,27 @@ fn preprocess_recursive(
     })?;
     let (mtime_ns, size) = file_mtime_ns_and_size(&canon).unwrap_or((0, content.len() as u64));
     let content_hash = SlotKey::from_parts("file", content.as_bytes(), 1).lo;
+    let canon_str = canon.to_string_lossy().into_owned();
     files.push(ManifestFileEntry {
-        path: canon.to_string_lossy().into_owned(),
+        path: canon_str.clone(),
         mtime_ns,
         size,
         content_hash,
     });
+    let file_idx = source_map.add_file(canon_str);
     let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
 
-    for raw_line in content.lines() {
+    for (line_idx, raw_line) in content.lines().enumerate() {
         if let Some(rel) = parse_require_relative_line(raw_line) {
             let mut dep = base_dir.join(&rel);
             if dep.extension().is_none() && !dep.exists() {
                 dep.set_extension("rb");
             }
-            preprocess_recursive(&dep, visiting, visited, out, files)?;
+            preprocess_recursive(&dep, visiting, visited, out, files, source_map)?;
         } else {
             out.push_str(raw_line);
             out.push('\n');
+            source_map.push_line(file_idx, line_idx + 1, raw_line);
         }
     }
 
@@ -13381,7 +13538,15 @@ pub fn preprocess_ruby_file(path: &Path) -> Result<String, RubyFrontendError> {
     let mut visited = HashSet::new();
     let mut out = String::new();
     let mut files = Vec::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut out, &mut files)?;
+    let mut source_map = SourceMap::new();
+    preprocess_recursive(
+        path,
+        &mut visiting,
+        &mut visited,
+        &mut out,
+        &mut files,
+        &mut source_map,
+    )?;
     Ok(out)
 }
 
@@ -13413,12 +13578,21 @@ pub fn load_ruby_file(
     let mut visited = HashSet::new();
     let mut combined = String::new();
     let mut files = Vec::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    let mut source_map = SourceMap::new();
+    preprocess_recursive(
+        path,
+        &mut visiting,
+        &mut visited,
+        &mut combined,
+        &mut files,
+        &mut source_map,
+    )?;
     load_ruby_program_with_files(
         sys,
         &combined,
         quality,
         files,
+        &source_map,
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -13471,12 +13645,21 @@ pub fn load_ruby_file_with_pkgs(
     let mut visited = HashSet::new();
     let mut combined = String::new();
     let mut files = Vec::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    let mut source_map = SourceMap::new();
+    preprocess_recursive(
+        path,
+        &mut visiting,
+        &mut visited,
+        &mut combined,
+        &mut files,
+        &mut source_map,
+    )?;
     load_ruby_program_with_files(
         sys,
         &combined,
         quality,
         files,
+        &source_map,
         &external_fns,
         &external_class_methods,
         &external_class_fields,
@@ -13681,12 +13864,21 @@ pub fn reload_ruby_file_if_changed(
     let mut visited = HashSet::new();
     let mut combined = String::new();
     let mut files = Vec::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    let mut source_map = SourceMap::new();
+    preprocess_recursive(
+        path,
+        &mut visiting,
+        &mut visited,
+        &mut combined,
+        &mut files,
+        &mut source_map,
+    )?;
     load_ruby_program_with_files(
         sys,
         &combined,
         quality,
         files,
+        &source_map,
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -13721,12 +13913,21 @@ pub fn reload_ruby_file_if_changed_with_pkgs(
     let mut visited = HashSet::new();
     let mut combined = String::new();
     let mut files = Vec::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    let mut source_map = SourceMap::new();
+    preprocess_recursive(
+        path,
+        &mut visiting,
+        &mut visited,
+        &mut combined,
+        &mut files,
+        &mut source_map,
+    )?;
     load_ruby_program_with_files(
         sys,
         &combined,
         quality,
         files,
+        &source_map,
         &external_fns,
         &external_class_methods,
         &external_class_fields,

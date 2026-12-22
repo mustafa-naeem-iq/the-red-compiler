@@ -36,6 +36,7 @@ pub mod os {
     pub const POLLHUP: i16 = 0x0010;
     pub const SIGINT: i32 = 2;
     pub const SIGTERM: i32 = 15;
+    pub const CLOCK_MONOTONIC: i32 = 6;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -115,6 +116,8 @@ pub mod os {
         pub fn dlclose(handle: *mut c_void) -> i32;
         pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_uint, timeout: i32) -> i32;
         pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        pub fn isatty(fd: i32) -> i32;
     }
 }
 
@@ -152,6 +155,14 @@ pub mod os {
     pub const POLLHUP: i16 = 0x0010;
     pub const SIGINT: i32 = 2;
     pub const SIGTERM: i32 = 15;
+    pub const CLOCK_MONOTONIC: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Timespec {
+        pub tv_sec: isize,
+        pub tv_nsec: isize,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -201,6 +212,8 @@ pub mod os {
         pub fn dlclose(handle: *mut c_void) -> i32;
         pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_ulong, timeout: i32) -> i32;
         pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        pub fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        pub fn isatty(fd: i32) -> i32;
     }
 }
 

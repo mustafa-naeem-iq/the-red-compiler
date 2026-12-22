@@ -8,14 +8,15 @@ pub use frontends::legacy::cruby;
 pub use frontends::legacy::{runtime_lifter, yarv, zend};
 pub use frontends::ruby::ruby_frontend;
 pub use red_core::{
-    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, pkg, port,
-    regex_engine, slab, value,
+    actor, arena, codegen, diagnostics, dispatch, dist, engine, hash, io_reactor, ir, nif, opt,
+    pkg, port, regex_engine, slab, value,
 };
 pub(crate) use red_core::{ffi, pg, sys, tls};
 
 pub use actor::{
-    ActorId, ActorMessage, ActorMetrics, ActorStatus, ActorSystem, ExitReason, RestartStrategy,
-    SupervisorGroupId, SupervisorPolicy, ACTOR_ABORT_SENTINEL, ACTOR_HELPER_ARR_GET,
+    ActorCrashInfo, ActorId, ActorMessage, ActorMetrics, ActorStatus, ActorSystem, DispatchTarget,
+    ExitReason, RestartStrategy, SlotDebugInfo, SupervisorGroupId, SupervisorPolicy,
+    ACTOR_ABORT_SENTINEL, ACTOR_HELPER_ARR_GET,
     ACTOR_HELPER_ARR_JOIN, ACTOR_HELPER_ARR_LEN, ACTOR_HELPER_ARR_NEW, ACTOR_HELPER_ARR_PUSH,
     ACTOR_HELPER_ARR_SET, ACTOR_HELPER_BLOCK_CURRENT, ACTOR_HELPER_BLOCK_POP,
     ACTOR_HELPER_BLOCK_PUSH, ACTOR_HELPER_CLOSURE_CALL, ACTOR_HELPER_CLOSURE_ENV_GET,
@@ -52,8 +53,11 @@ pub use actor::{
     ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN,
     ACTOR_HELPER_TO_F, ACTOR_HELPER_TO_I, ACTOR_HELPER_TO_STR, ACTOR_HELPER_TRAP_EXIT,
     ACTOR_HELPER_TYPE_OF, ACTOR_HELPER_VAL_EQ, ACTOR_HELPER_WHEREIS, ACTOR_HELPER_WHEREIS_REMOTE,
-    ACTOR_HELPER_ZEND_TO_MRI,
+    ACTOR_HELPER_DYNAMIC_RESPOND_TO, ACTOR_HELPER_DYNAMIC_SEND, ACTOR_HELPER_FRAME_POP,
+    ACTOR_HELPER_FRAME_PUSH, ACTOR_HELPER_MAP_ENTRY_KEY, ACTOR_HELPER_MAP_ENTRY_VAL,
+    ACTOR_HELPER_SET_LINE, ACTOR_HELPER_ZEND_TO_MRI,
 };
+pub use diagnostics::{render_diagnostic, stderr_supports_color, BacktraceFrame, Diagnostic, SourceMap, SourceSpan};
 pub use dispatch::{SlotFn, VmContext};
 pub use dist::NodeConfig;
 pub use engine::{CodeKvEngine, CompactionStats, PaintOutcome};
@@ -79,7 +83,8 @@ pub use value::{
     class_shape, intern_symbol, register_class_ancestors, register_class_shape,
     restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
     snapshot_symbols, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
-    RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY, RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT,
+    DEFAULT_MAX_ACTOR_OBJECTS, DEFAULT_MAX_ACTOR_WORDS, RED_FALSE, RED_NIL, RED_TRUE,
+    RED_TYPE_ARRAY, RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT,
     RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID,
     RED_TYPE_RANGE, RED_TYPE_REGEX, RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
 };

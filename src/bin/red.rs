@@ -30,6 +30,7 @@ fn print_usage() {
          \t--name <name>              Package name for `red pack`\n\
          \t--workers <n>              Scheduler worker threads (1..=16, default: 4)\n\
          \t--timeout-ms <ms>          Idle wait timeout for run mode (default: 5000)\n\
+         \t--max-heap-objects <n>     Per-actor heap object limit (default: 2097152)\n\
          \t--port <name>=<n>:<p>[:a]  Register supervised Brick 3 Port pool (repeatable)\n\
          \t--port-timeout-ms <ms>     Default Port RPC deadline in ms (default: 3000)\n\
          \t--node <name>              Enable distributed cluster node over TLS\n\
@@ -84,6 +85,7 @@ enum Cmd {
         pkgs: Vec<PathBuf>,
         workers: usize,
         timeout_ms: u64,
+        max_heap_objects: Option<usize>,
         serve: bool,
         watch: bool,
         ports: Vec<PortPoolConfig>,
@@ -117,6 +119,7 @@ fn parse_args() -> Result<Cmd, String> {
     let mut pkg_name: Option<String> = None;
     let mut workers: usize = 4;
     let mut timeout_ms: u64 = 5000;
+    let mut max_heap_objects: Option<usize> = None;
     let mut port_timeout_ms: u64 = 3000;
     let mut port_specs: Vec<String> = Vec::new();
     let mut serve = false;
@@ -174,6 +177,17 @@ fn parse_args() -> Result<Cmd, String> {
                 timeout_ms = ms
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout-ms value '{ms}'"))?;
+            }
+            "--max-heap-objects" => {
+                let n = args
+                    .next()
+                    .ok_or_else(|| "--max-heap-objects requires an integer".to_string())?;
+                let parsed = n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| format!("invalid --max-heap-objects value '{n}'"))?;
+                max_heap_objects = Some(parsed);
             }
             "--port" => {
                 let spec = args.next().ok_or_else(|| {
@@ -297,6 +311,7 @@ fn parse_args() -> Result<Cmd, String> {
             pkgs,
             workers,
             timeout_ms,
+            max_heap_objects,
             serve,
             watch,
             ports,
@@ -340,7 +355,12 @@ fn main() {
             });
             let t0 = Instant::now();
             let prog = load_ruby_file(&sys, &file, CoatQuality::Sealed).unwrap_or_else(|e| {
-                eprintln!("compile error: {e}");
+                let msg = e.to_string();
+                if msg.starts_with("error[") || msg.contains("\x1b[1;31merror[") {
+                    eprintln!("{msg}");
+                } else {
+                    eprintln!("compile error: {msg}");
+                }
                 process::exit(1);
             });
             let elapsed = t0.elapsed();
@@ -383,6 +403,7 @@ fn main() {
             pkgs,
             workers,
             timeout_ms,
+            max_heap_objects,
             serve,
             watch,
             ports,
@@ -394,6 +415,9 @@ fn main() {
                     eprintln!("error opening {}: {e}", slab.display());
                     process::exit(1);
                 });
+            if let Some(limit) = max_heap_objects {
+                sys.set_max_heap_objects(limit);
+            }
             if let Some(cfg) = node {
                 let nname = cfg.name.clone();
                 let addr = sys.start_node(cfg).unwrap_or_else(|e| {
@@ -441,7 +465,12 @@ fn main() {
                 load_ruby_file_with_pkgs(&sys, &file, &loaded_pkgs, CoatQuality::Sealed)
             }
             .unwrap_or_else(|e| {
-                eprintln!("compile error: {e}");
+                let msg = e.to_string();
+                if msg.starts_with("error[") || msg.contains("\x1b[1;31merror[") {
+                    eprintln!("{msg}");
+                } else {
+                    eprintln!("compile error: {msg}");
+                }
                 process::exit(1);
             });
             let load_time = t0.elapsed();
@@ -510,7 +539,12 @@ fn main() {
                     Duration::from_millis(timeout_ms),
                 )
                 .unwrap_or_else(|e| {
-                    eprintln!("runtime error: {e}");
+                    let msg = e.to_string();
+                    if msg.starts_with("error[") || msg.contains("\x1b[1;31merror[") {
+                        eprintln!("{msg}");
+                    } else {
+                        eprintln!("runtime error: {msg}");
+                    }
                     process::exit(1);
                 });
                 if out != DetachedValue::Imm(RED_NIL) {

@@ -62,6 +62,8 @@ fn manifest_persists_across_reopen_and_compaction() {
         next_slot_id: 2,
         entry_slot: 1,
         slot_names: vec!["Calc#add".to_string(), "__main__".to_string()],
+        dispatch_entries: Vec::new(),
+        slot_debug_entries: Vec::new(),
     };
 
     {

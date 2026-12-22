@@ -1,6 +1,7 @@
 pub mod actor;
 pub mod arena;
 pub mod codegen;
+pub mod diagnostics;
 pub mod dispatch;
 pub mod dist;
 pub mod engine;

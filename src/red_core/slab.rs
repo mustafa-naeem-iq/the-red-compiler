@@ -16,7 +16,7 @@ const OP_INVALIDATE: u8 = 2;
 const OP_MANIFEST: u8 = 3;
 const COMMITTED_OFFSET_IN_REC: u64 = 6;
 const MANIFEST_MAGIC: &[u8; 4] = b"RMNF";
-const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +56,25 @@ pub struct ManifestFileEntry {
     pub content_hash: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestDispatchEntry {
+    pub class_name: String,
+    pub method_name: String,
+    pub slot: SlotId,
+    pub num_params: u16,
+    pub has_rest: bool,
+    pub kw_params: Vec<String>,
+    pub has_kw_rest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestSlotDebugEntry {
+    pub slot: SlotId,
+    pub file: String,
+    pub name: String,
+    pub def_line: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlabManifest {
     pub files: Vec<ManifestFileEntry>,
@@ -67,6 +86,8 @@ pub struct SlabManifest {
     pub next_slot_id: SlotId,
     pub entry_slot: SlotId,
     pub slot_names: Vec<String>,
+    pub dispatch_entries: Vec<ManifestDispatchEntry>,
+    pub slot_debug_entries: Vec<ManifestSlotDebugEntry>,
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -156,6 +177,28 @@ impl SlabManifest {
             push_str(&mut out, name);
         }
 
+        out.extend_from_slice(&(self.dispatch_entries.len() as u32).to_le_bytes());
+        for d in &self.dispatch_entries {
+            push_str(&mut out, &d.class_name);
+            push_str(&mut out, &d.method_name);
+            out.extend_from_slice(&d.slot.to_le_bytes());
+            out.extend_from_slice(&d.num_params.to_le_bytes());
+            out.push(u8::from(d.has_rest));
+            out.extend_from_slice(&(d.kw_params.len() as u32).to_le_bytes());
+            for kp in &d.kw_params {
+                push_str(&mut out, kp);
+            }
+            out.push(u8::from(d.has_kw_rest));
+        }
+
+        out.extend_from_slice(&(self.slot_debug_entries.len() as u32).to_le_bytes());
+        for sd in &self.slot_debug_entries {
+            out.extend_from_slice(&sd.slot.to_le_bytes());
+            push_str(&mut out, &sd.file);
+            push_str(&mut out, &sd.name);
+            out.extend_from_slice(&sd.def_line.to_le_bytes());
+        }
+
         out
     }
 
@@ -237,6 +280,50 @@ impl SlabManifest {
             slot_names.push(read_str(buf, &mut pos)?);
         }
 
+        let disp_count = read_u32(buf, &mut pos)? as usize;
+        let mut dispatch_entries = Vec::with_capacity(disp_count);
+        for _ in 0..disp_count {
+            let class_name = read_str(buf, &mut pos)?;
+            let method_name = read_str(buf, &mut pos)?;
+            let slot = read_u32(buf, &mut pos)?;
+            let end_np = pos.checked_add(2)?;
+            let num_params = u16::from_le_bytes(buf.get(pos..end_np)?.try_into().ok()?);
+            pos = end_np;
+            let has_rest = *buf.get(pos)? != 0;
+            pos += 1;
+            let kw_count = read_u32(buf, &mut pos)? as usize;
+            let mut kw_params = Vec::with_capacity(kw_count);
+            for _ in 0..kw_count {
+                kw_params.push(read_str(buf, &mut pos)?);
+            }
+            let has_kw_rest = *buf.get(pos)? != 0;
+            pos += 1;
+            dispatch_entries.push(ManifestDispatchEntry {
+                class_name,
+                method_name,
+                slot,
+                num_params,
+                has_rest,
+                kw_params,
+                has_kw_rest,
+            });
+        }
+
+        let dbg_count = read_u32(buf, &mut pos)? as usize;
+        let mut slot_debug_entries = Vec::with_capacity(dbg_count);
+        for _ in 0..dbg_count {
+            let slot = read_u32(buf, &mut pos)?;
+            let file = read_str(buf, &mut pos)?;
+            let name = read_str(buf, &mut pos)?;
+            let def_line = read_u32(buf, &mut pos)?;
+            slot_debug_entries.push(ManifestSlotDebugEntry {
+                slot,
+                file,
+                name,
+                def_line,
+            });
+        }
+
         if pos != buf.len() {
             return None;
         }
@@ -251,6 +338,8 @@ impl SlabManifest {
             next_slot_id,
             entry_slot,
             slot_names,
+            dispatch_entries,
+            slot_debug_entries,
         })
     }
 }

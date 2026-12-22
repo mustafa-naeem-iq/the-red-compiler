@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::diagnostics::BacktraceFrame;
 use crate::dispatch::{default_interpreter_trampoline, SlotFn, VmContext};
 use crate::dist::{DistRuntime, NodeConfig};
 use crate::engine::{CodeKvEngine, PaintOutcome};
@@ -21,7 +22,7 @@ use crate::runtime_lifter::RuntimeCatalog;
 use crate::slab::{CoatQuality, SlabManifest};
 use crate::value::{
     intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
-    RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
+    DEFAULT_MAX_ACTOR_OBJECTS, RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
 };
 use crate::yarv::{compile_yarv_with_runtime, parse_yarv_text};
 use crate::zend::{compile_zend_with_runtime, parse_zend_text};
@@ -155,6 +156,13 @@ pub const ACTOR_HELPER_STR_LJUST: u16 = 125;
 pub const ACTOR_HELPER_OBJ_IVAR_DEFINED: u16 = 126;
 pub const ACTOR_HELPER_BIT_SHL: u16 = 127;
 pub const ACTOR_HELPER_BIT_SHR: u16 = 128;
+pub const ACTOR_HELPER_MAP_ENTRY_KEY: u16 = 129;
+pub const ACTOR_HELPER_MAP_ENTRY_VAL: u16 = 130;
+pub const ACTOR_HELPER_DYNAMIC_SEND: u16 = 131;
+pub const ACTOR_HELPER_DYNAMIC_RESPOND_TO: u16 = 132;
+pub const ACTOR_HELPER_FRAME_PUSH: u16 = 133;
+pub const ACTOR_HELPER_FRAME_POP: u16 = 134;
+pub const ACTOR_HELPER_SET_LINE: u16 = 135;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -356,6 +364,34 @@ pub struct ActorMetrics {
     pub gc_objects_reclaimed: u64,
 }
 
+/// Metadata captured on actor crash (stored inside `ActorCold`, 0 B on idle actors).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorCrashInfo {
+    pub code: i64,
+    pub kind: String,
+    pub message: String,
+    pub backtrace: Vec<BacktraceFrame>,
+}
+
+/// Target descriptor for O(1) dynamic `__send__` / `respond_to?` dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchTarget {
+    pub slot: SlotId,
+    pub num_params: u16,
+    pub has_rest: bool,
+    pub kw_param_syms: Vec<u32>,
+    pub has_kw_rest: bool,
+}
+
+/// Debug source metadata registered per compiled slot for runtime backtraces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotDebugInfo {
+    pub file: String,
+    pub name: String,
+    pub def_line: usize,
+    pub source_lines: Vec<String>,
+}
+
 struct ActorCold {
     monitors: Vec<MonitorEntry>,
     links: HashSet<ActorId>,
@@ -363,6 +399,7 @@ struct ActorCold {
     sup_group: Option<SupervisorGroupId>,
     coro_wait: Option<CoroWait>,
     pending_resume: Option<(RedValue, ActorMessage)>,
+    last_crash: Option<ActorCrashInfo>,
 }
 
 impl ActorCold {
@@ -374,6 +411,7 @@ impl ActorCold {
             sup_group: None,
             coro_wait: None,
             pending_resume: None,
+            last_crash: None,
         }
     }
 }
@@ -682,6 +720,12 @@ struct ActorExecCtx<'a> {
     max_total_reductions: Option<u64>,
     used_reductions: u64,
     crashed: Option<ExitReason>,
+    crash_info: Option<ActorCrashInfo>,
+    call_stack: Vec<(u32, u32)>,
+    current_slot: SlotId,
+    current_line: u32,
+    dispatch_snapshot: Arc<HashMap<(u32, u32), DispatchTarget>>,
+    slot_debug_snapshot: Arc<HashMap<SlotId, SlotDebugInfo>>,
     yield_depth: u8,
     rescue_depth: u32,
     exception_pending: Option<RedValue>,
@@ -715,11 +759,94 @@ unsafe fn exec_ctx<'a>(ctx: *mut VmContext) -> &'a mut ActorExecCtx<'a> {
     &mut *((*ctx).runtime_data as *mut ActorExecCtx<'a>)
 }
 
+fn build_backtrace(e: &ActorExecCtx) -> Vec<BacktraceFrame> {
+    let mut frames = Vec::with_capacity(e.call_stack.len() + 1);
+    let resolve = |slot_id: SlotId, line: u32| -> BacktraceFrame {
+        if let Some(info) = e.slot_debug_snapshot.get(&slot_id) {
+            BacktraceFrame {
+                name: info.name.clone(),
+                file: info.file.clone(),
+                line: if line > 0 {
+                    line as usize
+                } else {
+                    info.def_line
+                },
+            }
+        } else {
+            BacktraceFrame {
+                name: format!("<slot {slot_id}>"),
+                file: "<unknown>".to_string(),
+                line: line as usize,
+            }
+        }
+    };
+    if e.call_stack.is_empty() {
+        frames.push(resolve(e.current_slot, e.current_line));
+    } else {
+        let mut iter = e.call_stack.iter().rev();
+        if let Some(&(top_slot, top_line)) = iter.next() {
+            let line = if e.current_line > 0 {
+                e.current_line
+            } else {
+                top_line
+            };
+            frames.push(resolve(top_slot, line));
+        }
+        for &(slot_id, line) in iter {
+            frames.push(resolve(slot_id, line));
+        }
+    }
+    frames
+}
+
 #[inline(always)]
 unsafe fn fail_actor(ctx: *mut VmContext, e: &mut ActorExecCtx, code: i64) -> i64 {
     e.crashed = Some(ExitReason::Crashed(code));
     (*ctx).reductions = 0;
     ACTOR_ABORT_SENTINEL
+}
+
+#[inline(always)]
+unsafe fn fail_actor_with_info(
+    ctx: *mut VmContext,
+    e: &mut ActorExecCtx,
+    code: i64,
+    kind: &str,
+    message: String,
+) -> i64 {
+    if e.crash_info.is_none() {
+        e.crash_info = Some(ActorCrashInfo {
+            code,
+            kind: kind.to_string(),
+            message,
+            backtrace: build_backtrace(e),
+        });
+    }
+    fail_actor(ctx, e, code)
+}
+
+#[inline(always)]
+unsafe fn fail_actor_oom(ctx: *mut VmContext, e: &mut ActorExecCtx) -> i64 {
+    let msg = format!(
+        "actor heap limit exceeded ({} / {} objects)",
+        e.heap.object_count(),
+        e.heap.max_objects()
+    );
+    fail_actor_with_info(ctx, e, -3, "HeapLimitExceeded", msg)
+}
+
+#[inline(always)]
+unsafe fn fail_heap_err(
+    ctx: *mut VmContext,
+    e: &mut ActorExecCtx,
+    err: HeapError,
+    fallback_code: i64,
+) -> i64 {
+    if err == HeapError::OutOfMemory {
+        fail_actor_oom(ctx, e)
+    } else {
+        fail_actor(ctx, e, fallback_code)
+    }
 }
 
 fn decode_sym_or_id(raw: i64) -> u32 {
@@ -840,7 +967,7 @@ unsafe extern "C" fn helper_str_from_sym(ctx: *mut VmContext, sym_raw: i64, _b: 
     e.heap
         .alloc_str(name)
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -4))
 }
 
 unsafe extern "C" fn helper_str_concat(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
@@ -848,7 +975,7 @@ unsafe extern "C" fn helper_str_concat(ctx: *mut VmContext, a: i64, b: i64) -> i
     e.heap
         .str_concat(RedValue(a), RedValue(b))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -4))
 }
 
 unsafe extern "C" fn helper_str_push(ctx: *mut VmContext, target: i64, suffix: i64) -> i64 {
@@ -856,7 +983,7 @@ unsafe extern "C" fn helper_str_push(ctx: *mut VmContext, target: i64, suffix: i
     e.heap
         .str_push(RedValue(target), RedValue(suffix))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -5))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -5))
 }
 
 unsafe extern "C" fn helper_str_len(ctx: *mut VmContext, target: i64, _b: i64) -> i64 {
@@ -864,7 +991,7 @@ unsafe extern "C" fn helper_str_len(ctx: *mut VmContext, target: i64, _b: i64) -
     e.heap
         .str_len(RedValue(target))
         .map(|len| RedValue::from_int(len as i64).0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -4))
 }
 
 unsafe extern "C" fn helper_str_freeze(ctx: *mut VmContext, target: i64, _b: i64) -> i64 {
@@ -872,7 +999,7 @@ unsafe extern "C" fn helper_str_freeze(ctx: *mut VmContext, target: i64, _b: i64
     e.heap
         .str_freeze(RedValue(target))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -4))
 }
 
 unsafe extern "C" fn helper_arr_new(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
@@ -880,7 +1007,7 @@ unsafe extern "C" fn helper_arr_new(ctx: *mut VmContext, _a: i64, _b: i64) -> i6
     e.heap
         .alloc_array(Vec::new())
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -6))
 }
 
 unsafe extern "C" fn helper_arr_push(ctx: *mut VmContext, arr: i64, val: i64) -> i64 {
@@ -888,7 +1015,7 @@ unsafe extern "C" fn helper_arr_push(ctx: *mut VmContext, arr: i64, val: i64) ->
     e.heap
         .arr_push(RedValue(arr), RedValue(val))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -6))
 }
 
 unsafe extern "C" fn helper_arr_get(ctx: *mut VmContext, arr: i64, idx_raw: i64) -> i64 {
@@ -938,7 +1065,7 @@ unsafe extern "C" fn helper_map_new(ctx: *mut VmContext, _a: i64, _b: i64) -> i6
     e.heap
         .alloc_map(Vec::new())
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -8))
 }
 
 unsafe extern "C" fn helper_map_get(ctx: *mut VmContext, map: i64, key: i64) -> i64 {
@@ -974,7 +1101,7 @@ unsafe extern "C" fn helper_obj_new(ctx: *mut VmContext, class_raw: i64, _b: i64
     e.heap
         .alloc_object(class_id)
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -9))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -9))
 }
 
 unsafe extern "C" fn helper_obj_get_field(ctx: *mut VmContext, obj: i64, field_raw: i64) -> i64 {
@@ -1694,7 +1821,8 @@ unsafe extern "C" fn helper_raise(ctx: *mut VmContext, msg: i64, _b: i64) -> i64
         e.exception_pending = Some(RedValue(msg));
         RED_UNDEF
     } else {
-        fail_actor(ctx, e, -20)
+        let message = e.heap.val_to_string_lossy(RedValue(msg));
+        fail_actor_with_info(ctx, e, -20, "UncaughtException", message)
     }
 }
 
@@ -1795,7 +1923,7 @@ unsafe extern "C" fn helper_map_keys(ctx: *mut VmContext, m: i64, _b: i64) -> i6
     e.heap
         .map_keys(RedValue(m))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -8))
 }
 
 unsafe extern "C" fn helper_map_values(ctx: *mut VmContext, m: i64, _b: i64) -> i64 {
@@ -1803,7 +1931,7 @@ unsafe extern "C" fn helper_map_values(ctx: *mut VmContext, m: i64, _b: i64) -> 
     e.heap
         .map_values(RedValue(m))
         .map(|rv| rv.0)
-        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -8))
 }
 
 unsafe extern "C" fn helper_map_delete(ctx: *mut VmContext, m: i64, k: i64) -> i64 {
@@ -2210,6 +2338,328 @@ unsafe extern "C" fn helper_bit_shr(ctx: *mut VmContext, lhs: i64, rhs: i64) -> 
     RedValue::from_int(res).0
 }
 
+unsafe extern "C" fn helper_map_entry_key(ctx: *mut VmContext, map: i64, idx_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(idx) = RedValue(idx_raw).as_int() else {
+        return fail_actor(ctx, e, -8);
+    };
+    if idx < 0 {
+        return RED_NIL;
+    }
+    e.heap
+        .map_entry_key(RedValue(map), idx as usize)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -8))
+}
+
+unsafe extern "C" fn helper_map_entry_val(ctx: *mut VmContext, map: i64, idx_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(idx) = RedValue(idx_raw).as_int() else {
+        return fail_actor(ctx, e, -8);
+    };
+    if idx < 0 {
+        return RED_NIL;
+    }
+    e.heap
+        .map_entry_val(RedValue(map), idx as usize)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|err| fail_heap_err(ctx, e, err, -8))
+}
+
+fn builtin_method_exists(class_name: &str, method: &str) -> bool {
+    match method {
+        "nil?" | "to_s" | "inspect" | "class" | "is_a?" | "kind_of?" | "instance_of?"
+        | "respond_to?" => true,
+        "freeze" => class_name == "String",
+        "length" | "size" | "empty?" => {
+            matches!(class_name, "String" | "Array" | "Hash" | "Range")
+        }
+        "push" => matches!(class_name, "String" | "Array"),
+        "include?" => matches!(class_name, "String" | "Array" | "Hash" | "Range"),
+        "cover?" | "begin" | "end" | "exclude_end?" | "min" | "max" => class_name == "Range",
+        "to_a" | "first" | "last" => matches!(class_name, "Array" | "Range"),
+        "split" | "strip" | "start_with?" | "end_with?" | "gsub" | "sub" | "scan" | "ljust" => {
+            class_name == "String"
+        }
+        "match" | "match?" => matches!(class_name, "String" | "Regexp"),
+        "source" => class_name == "Regexp",
+        "join" => class_name == "Array",
+        "to_i" | "to_f" => matches!(class_name, "Integer" | "Float" | "String"),
+        "times" | "downto" => class_name == "Integer",
+        "keys" | "values" | "delete" | "clear" | "has_key?" | "key?" => class_name == "Hash",
+        "call" => class_name == "Proc",
+        "each" => matches!(class_name, "Array" | "Hash" | "Range"),
+        "map" | "select" | "reject" | "find" | "detect" | "any?" | "all?" | "each_with_index"
+        | "reduce" | "inject" => matches!(class_name, "Array" | "Range"),
+        _ => false,
+    }
+}
+
+fn resolve_method_sym(heap: &ActorHeap, mname_raw: i64) -> Option<u32> {
+    let rv = RedValue(mname_raw);
+    if let Some(sym) = rv.as_symbol() {
+        return Some(sym);
+    }
+    heap.str_bytes(rv).ok().map(intern_symbol)
+}
+
+unsafe extern "C" fn helper_dynamic_respond_to(
+    ctx: *mut VmContext,
+    recv: i64,
+    mname_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let cls_sym = e.heap.ruby_class_sym(RedValue(recv));
+    let Some(method_sym) = resolve_method_sym(&e.heap, mname_raw) else {
+        return RED_FALSE;
+    };
+    if e.dispatch_snapshot.contains_key(&(cls_sym, method_sym)) {
+        return RED_TRUE;
+    }
+    if let (Some(cls_name), Some(m_name)) = (symbol_name(cls_sym), symbol_name(method_sym)) {
+        if builtin_method_exists(&cls_name, &m_name) {
+            return RED_TRUE;
+        }
+    }
+    RED_FALSE
+}
+
+unsafe extern "C" fn helper_dynamic_send(
+    ctx: *mut VmContext,
+    recv: i64,
+    mname_raw: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let block_v = e.arg_stack.pop().unwrap_or(RED_NIL);
+    let kw_map = e.arg_stack.pop().unwrap_or(RED_NIL);
+    let pos_arr = e.arg_stack.pop().unwrap_or(RED_NIL);
+
+    let cls_sym = e.heap.ruby_class_sym(RedValue(recv));
+    let method_sym = resolve_method_sym(&e.heap, mname_raw);
+
+    let pos_rv = RedValue(pos_arr);
+    let is_arr = matches!(e.heap.get(pos_rv), Some(HeapObject::Array(_)));
+    let pos_len = if is_arr {
+        e.heap.arr_len(pos_rv).unwrap_or(0)
+    } else if pos_rv.is_nil() {
+        0
+    } else {
+        1
+    };
+    let get_pos = |heap: &ActorHeap, idx: usize| -> i64 {
+        if is_arr {
+            heap.arr_get(pos_rv, idx as i64)
+                .map(|r| r.0)
+                .unwrap_or(RED_UNDEF)
+        } else if idx == 0 && !pos_rv.is_nil() {
+            pos_arr
+        } else {
+            RED_UNDEF
+        }
+    };
+
+    // Proc#__send__(:call, *args)
+    if matches!(e.heap.get(RedValue(recv)), Some(HeapObject::Closure { .. }))
+        && method_sym.and_then(symbol_name).as_deref() == Some("call")
+    {
+        for i in (0..pos_len).rev() {
+            let v = get_pos(&e.heap, i);
+            if e.arg_stack.len() >= MAX_ARG_STACK {
+                return fail_actor(ctx, e, -7);
+            }
+            e.arg_stack.push(v);
+        }
+        return helper_closure_call(ctx, recv, RedValue::from_int(pos_len as i64).0);
+    }
+
+    let target = method_sym.and_then(|ms| e.dispatch_snapshot.get(&(cls_sym, ms)).cloned());
+    let Some(target) = target else {
+        let cls_name = symbol_name(cls_sym).unwrap_or_else(|| "Object".to_string());
+        let m_str = e.heap.val_to_string_lossy(RedValue(mname_raw));
+        let msg = format!("NoMethodError: undefined method '{m_str}' for {cls_name}");
+        if e.rescue_depth > 0 {
+            if let Ok(s) = e.heap.alloc_str(&msg) {
+                e.exception_pending = Some(s);
+                return RED_UNDEF;
+            }
+        }
+        return fail_actor_with_info(ctx, e, -20, "NoMethodError", msg);
+    };
+
+    if (target.slot as usize) >= e.system.max_slots {
+        return fail_actor(ctx, e, -20);
+    }
+    let fn_addr = (*(*ctx).dispatch_base.add(target.slot as usize)).load(Ordering::Acquire);
+    if fn_addr == 0 {
+        return fail_actor(ctx, e, -20);
+    }
+
+    // Fast path: fixed positional args only, <= 1 param (zero heap allocation!)
+    let a1 = if !target.has_rest && target.kw_param_syms.is_empty() && !target.has_kw_rest {
+        let np = target.num_params as usize;
+        if np == 0 {
+            RED_NIL
+        } else if np == 1 {
+            if pos_len >= 1 {
+                get_pos(&e.heap, 0)
+            } else {
+                RED_UNDEF
+            }
+        } else {
+            for i in (1..np).rev() {
+                let v = if i < pos_len {
+                    get_pos(&e.heap, i)
+                } else {
+                    RED_UNDEF
+                };
+                if e.arg_stack.len() >= MAX_ARG_STACK {
+                    return fail_actor(ctx, e, -7);
+                }
+                e.arg_stack.push(v);
+            }
+            if pos_len >= 1 {
+                get_pos(&e.heap, 0)
+            } else {
+                RED_UNDEF
+            }
+        }
+    } else {
+        let np = target.num_params as usize;
+        let mut all_params = Vec::with_capacity(
+            np + usize::from(target.has_rest)
+                + target.kw_param_syms.len()
+                + usize::from(target.has_kw_rest),
+        );
+        for i in 0..np {
+            all_params.push(if i < pos_len {
+                get_pos(&e.heap, i)
+            } else {
+                RED_UNDEF
+            });
+        }
+        if target.has_rest {
+            let rest_rv = if is_arr {
+                match e.heap.array_items_cloned(pos_rv) {
+                    Ok(items) => {
+                        let tail = if np < items.len() {
+                            items[np..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        match e.heap.alloc_array(tail) {
+                            Ok(r) => r,
+                            Err(err) => return fail_heap_err(ctx, e, err, -6),
+                        }
+                    }
+                    Err(err) => return fail_heap_err(ctx, e, err, -6),
+                }
+            } else {
+                let mut v = Vec::new();
+                if np == 0 && !pos_rv.is_nil() {
+                    v.push(pos_rv);
+                }
+                match e.heap.alloc_array(v) {
+                    Ok(r) => r,
+                    Err(err) => return fail_heap_err(ctx, e, err, -6),
+                }
+            };
+            all_params.push(rest_rv.0);
+        }
+        if !target.kw_param_syms.is_empty() || target.has_kw_rest {
+            let km = if matches!(e.heap.get(RedValue(kw_map)), Some(HeapObject::Map(_))) {
+                RedValue(kw_map)
+            } else {
+                match e.heap.alloc_map(Vec::new()) {
+                    Ok(r) => r,
+                    Err(err) => return fail_heap_err(ctx, e, err, -8),
+                }
+            };
+            for &ksym in &target.kw_param_syms {
+                let kr = RedValue::from_symbol(ksym);
+                let val = if e.heap.map_has_key(km, kr).unwrap_or(false) {
+                    e.heap.map_get(km, kr).map(|r| r.0).unwrap_or(RED_UNDEF)
+                } else {
+                    RED_UNDEF
+                };
+                all_params.push(val);
+            }
+            if target.has_kw_rest {
+                if target.kw_param_syms.is_empty() {
+                    all_params.push(km.0);
+                } else {
+                    let rest_m = match e.heap.alloc_map(Vec::new()) {
+                        Ok(r) => r,
+                        Err(err) => return fail_heap_err(ctx, e, err, -8),
+                    };
+                    let _ = e.heap.map_merge_into(rest_m, km);
+                    for &ksym in &target.kw_param_syms {
+                        let _ = e.heap.map_delete(rest_m, RedValue::from_symbol(ksym));
+                    }
+                    all_params.push(rest_m.0);
+                }
+            }
+        }
+        for &extra in all_params.iter().skip(1).rev() {
+            if e.arg_stack.len() >= MAX_ARG_STACK {
+                return fail_actor(ctx, e, -7);
+            }
+            e.arg_stack.push(extra);
+        }
+        all_params.first().copied().unwrap_or(RED_NIL)
+    };
+
+    if e.block_stack.len() >= MAX_BLOCK_STACK {
+        return fail_actor(ctx, e, -7);
+    }
+    e.block_stack.push(block_v);
+    let prev_slot = e.current_slot;
+    let prev_line = e.current_line;
+    e.call_stack.push((target.slot, 0));
+    e.current_slot = target.slot;
+    e.current_line = 0;
+
+    let slot_fn: SlotFn = core::mem::transmute(fn_addr);
+    let res = slot_fn(ctx, recv, a1);
+
+    e.call_stack.pop();
+    e.current_slot = prev_slot;
+    e.current_line = prev_line;
+    e.block_stack.pop();
+    res
+}
+
+unsafe extern "C" fn helper_frame_push(ctx: *mut VmContext, slot_raw: i64, line_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let slot_id = slot_raw.max(0) as u32;
+    let line = line_raw.max(0) as u32;
+    if e.call_stack.len() < 1024 {
+        e.call_stack.push((slot_id, line));
+    }
+    e.current_slot = slot_id;
+    e.current_line = line;
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_frame_pop(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.call_stack.pop();
+    if let Some(&(s, l)) = e.call_stack.last() {
+        e.current_slot = s;
+        e.current_line = l;
+    }
+    RED_NIL
+}
+
+unsafe extern "C" fn helper_set_line(ctx: *mut VmContext, line_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let line = line_raw.max(0) as u32;
+    e.current_line = line;
+    if let Some(top) = e.call_stack.last_mut() {
+        top.1 = line;
+    }
+    RED_NIL
+}
+
 unsafe extern "C" fn helper_recv_try(ctx: *mut VmContext, filter_raw: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let Ok(filter) = ReceiveFilter::from_heap_val(&e.heap, filter_raw) else {
@@ -2416,6 +2866,9 @@ pub(crate) struct ActorSystemInner {
     capture_output: AtomicBool,
     captured_output: Mutex<Vec<String>>,
     dist: Arc<DistRuntime>,
+    max_heap_objects: AtomicUsize,
+    dispatch_table: Mutex<Arc<HashMap<(u32, u32), DispatchTarget>>>,
+    slot_debug: Mutex<Arc<HashMap<SlotId, SlotDebugInfo>>>,
 }
 
 /// BEAM-style share-nothing preemptive actor runtime backed by `CodeKvEngine`.
@@ -2438,7 +2891,7 @@ impl ActorSystem {
         let worker_count = num_workers.clamp(1, 16);
         let reactor_shards = worker_count.clamp(1, 4);
         let reactor = Arc::new(IoReactor::new_sharded(reactor_shards)?);
-        let helpers: [SlotFn; 129] = [
+        let helpers: [SlotFn; 136] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -2568,6 +3021,13 @@ impl ActorSystem {
             helper_obj_ivar_defined,
             helper_bit_shl,
             helper_bit_shr,
+            helper_map_entry_key,
+            helper_map_entry_val,
+            helper_dynamic_send,
+            helper_dynamic_respond_to,
+            helper_frame_push,
+            helper_frame_pop,
+            helper_set_line,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
@@ -2601,6 +3061,9 @@ impl ActorSystem {
             capture_output: AtomicBool::new(false),
             captured_output: Mutex::new(Vec::new()),
             dist: DistRuntime::new(),
+            max_heap_objects: AtomicUsize::new(DEFAULT_MAX_ACTOR_OBJECTS),
+            dispatch_table: Mutex::new(Arc::new(HashMap::new())),
+            slot_debug: Mutex::new(Arc::new(HashMap::new())),
         });
         inner.dist.bind_system(&inner);
 
@@ -2799,6 +3262,36 @@ impl ActorSystem {
 
     pub fn actor_status(&self, pid: ActorId) -> Option<ActorStatus> {
         self.inner.actor_status(pid)
+    }
+
+    pub fn set_max_heap_objects(&self, max_objects: usize) {
+        self.inner
+            .max_heap_objects
+            .store(max_objects.max(1), Ordering::Relaxed);
+    }
+
+    pub fn max_heap_objects(&self) -> usize {
+        self.inner.max_heap_objects.load(Ordering::Relaxed)
+    }
+
+    pub fn actor_last_crash(&self, pid: ActorId) -> Option<ActorCrashInfo> {
+        self.inner.actor_last_crash(pid)
+    }
+
+    pub fn set_method_dispatch_table(&self, table: HashMap<(u32, u32), DispatchTarget>) {
+        *self.inner.dispatch_table.lock().unwrap() = Arc::new(table);
+    }
+
+    pub fn set_slot_debug_info(&self, info: HashMap<SlotId, SlotDebugInfo>) {
+        *self.inner.slot_debug.lock().unwrap() = Arc::new(info);
+    }
+
+    pub fn slot_debug_snapshot(&self) -> Arc<HashMap<SlotId, SlotDebugInfo>> {
+        Arc::clone(&self.inner.slot_debug.lock().unwrap())
+    }
+
+    pub fn dispatch_table_snapshot(&self) -> Arc<HashMap<(u32, u32), DispatchTarget>> {
+        Arc::clone(&self.inner.dispatch_table.lock().unwrap())
     }
 
     pub fn actor_reductions(&self, pid: ActorId) -> Option<u64> {
@@ -3397,7 +3890,7 @@ impl ActorSystemInner {
         let actor = Arc::new(Mutex::new(Actor {
             slot_id,
             state: init_state,
-            heap: ActorHeap::new(),
+            heap: ActorHeap::with_max_objects(self.max_heap_objects.load(Ordering::Relaxed)),
             gc_threshold: 128,
             mailbox: VecDeque::new(),
             max_mailbox_size: DEFAULT_MAX_MAILBOX_SIZE,
@@ -3968,6 +4461,12 @@ impl ActorSystemInner {
         Some(st)
     }
 
+    pub fn actor_last_crash(&self, pid: ActorId) -> Option<ActorCrashInfo> {
+        let arc = self.actors.get(pid)?;
+        let actor = arc.lock().unwrap();
+        actor.cold.as_ref().and_then(|c| c.last_crash.clone())
+    }
+
     pub fn actor_reductions(&self, pid: ActorId) -> Option<u64> {
         let arc = self.actors.get(pid)?;
         let r = arc.lock().unwrap().used_reductions;
@@ -4156,6 +4655,8 @@ impl ActorSystemInner {
                 max_total_reductions,
                 used_reductions,
             } => {
+                let dispatch_snapshot = Arc::clone(&self.dispatch_table.lock().unwrap());
+                let slot_debug_snapshot = Arc::clone(&self.slot_debug.lock().unwrap());
                 let mut ectx = ActorExecCtx {
                     system: self,
                     pid,
@@ -4166,6 +4667,12 @@ impl ActorSystemInner {
                     max_total_reductions,
                     used_reductions,
                     crashed: None,
+                    crash_info: None,
+                    call_stack: vec![(slot_id, 0)],
+                    current_slot: slot_id,
+                    current_line: 0,
+                    dispatch_snapshot,
+                    slot_debug_snapshot,
                     yield_depth,
                     rescue_depth: 0,
                     exception_pending: None,
@@ -4194,6 +4701,16 @@ impl ActorSystemInner {
                         fn_ptr(&mut ctx as *mut VmContext, state, msg_rv.0)
                     },
                     Err(_) => {
+                        ectx.crash_info = Some(ActorCrashInfo {
+                            code: -3,
+                            kind: "HeapLimitExceeded".to_string(),
+                            message: format!(
+                                "actor heap limit exceeded ({} / {} objects)",
+                                ectx.heap.object_count(),
+                                ectx.heap.max_objects()
+                            ),
+                            backtrace: build_backtrace(&ectx),
+                        });
                         ectx.crashed = Some(ExitReason::Crashed(-3));
                         ACTOR_ABORT_SENTINEL
                     }
@@ -4336,6 +4853,22 @@ impl ActorSystemInner {
                             } else {
                                 actor.status = ActorStatus::Dead(reason);
                                 actor.mailbox.clear();
+                                if let ExitReason::Crashed(code) = reason {
+                                    let info = ectx.crash_info.take().unwrap_or_else(|| {
+                                        let kind = match code {
+                                            -3 => "HeapLimitExceeded",
+                                            -20 => "UncaughtException",
+                                            _ => "ActorCrash",
+                                        };
+                                        ActorCrashInfo {
+                                            code,
+                                            kind: kind.to_string(),
+                                            message: format!("actor crashed with exit code {code}"),
+                                            backtrace: build_backtrace(&ectx),
+                                        }
+                                    });
+                                    actor.cold_mut().last_crash = Some(info);
+                                }
                                 let (monitors, links) = actor.take_monitors_and_links();
                                 NextStep::Dead(reason, monitors, links)
                             }

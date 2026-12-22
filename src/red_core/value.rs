@@ -23,8 +23,8 @@ pub const RED_TYPE_CLOSURE: i64 = 11;
 pub const RED_TYPE_RANGE: i64 = 12;
 pub const RED_TYPE_REGEX: i64 = 13;
 
-const MAX_ACTOR_OBJECTS: usize = 65_536;
-const MAX_ACTOR_WORDS: usize = 4096;
+pub const DEFAULT_MAX_ACTOR_OBJECTS: usize = 2_097_152;
+pub const DEFAULT_MAX_ACTOR_WORDS: usize = 65_536;
 const MAX_VALUE_DEPTH: usize = 64;
 
 /// Tagged 64-bit universal value shared by `RedActor` and `Red IR`.
@@ -589,15 +589,42 @@ impl DetachedValue {
 }
 
 /// Private share-nothing heap owned exclusively by one actor.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ActorHeap {
     words: Vec<i64>,
     objects: Vec<HeapObject>,
+    max_objects: usize,
+}
+
+impl Default for ActorHeap {
+    fn default() -> Self {
+        Self {
+            words: Vec::new(),
+            objects: Vec::new(),
+            max_objects: DEFAULT_MAX_ACTOR_OBJECTS,
+        }
+    }
 }
 
 impl ActorHeap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_objects(max_objects: usize) -> Self {
+        Self {
+            words: Vec::new(),
+            objects: Vec::new(),
+            max_objects: max_objects.max(1),
+        }
+    }
+
+    pub fn max_objects(&self) -> usize {
+        self.max_objects
+    }
+
+    pub fn set_max_objects(&mut self, max_objects: usize) {
+        self.max_objects = max_objects.max(1);
     }
 
     pub fn clear(&mut self) {
@@ -616,7 +643,7 @@ impl ActorHeap {
     pub fn alloc_words(&mut self, count: usize) -> Option<usize> {
         let cur = self.words.len();
         let new_len = cur.checked_add(count)?;
-        if new_len > MAX_ACTOR_WORDS {
+        if new_len > DEFAULT_MAX_ACTOR_WORDS {
             return None;
         }
         self.words.resize(new_len, 0);
@@ -634,7 +661,7 @@ impl ActorHeap {
     }
 
     fn alloc_obj(&mut self, obj: HeapObject) -> Result<RedValue, HeapError> {
-        if self.objects.len() >= MAX_ACTOR_OBJECTS {
+        if self.objects.len() >= self.max_objects {
             return Err(HeapError::OutOfMemory);
         }
         let idx = self.objects.len() as u32;
@@ -921,7 +948,7 @@ impl ActorHeap {
                 } else {
                     (e - s + 1).max(0)
                 };
-                if count > MAX_ACTOR_OBJECTS as i128 {
+                if count > self.max_objects as i128 {
                     return Err(HeapError::OutOfMemory);
                 }
                 let n = count as usize;
@@ -1179,7 +1206,7 @@ impl ActorHeap {
             return Ok(val);
         }
         let idx = index as usize;
-        if idx >= MAX_ACTOR_OBJECTS {
+        if idx >= self.max_objects {
             return Err(HeapError::OutOfMemory);
         }
         let items = match self.get_mut(arr).ok_or(HeapError::InvalidHandle)? {
@@ -2044,6 +2071,43 @@ impl ActorHeap {
             _ => return Err(HeapError::TypeMismatch),
         };
         self.alloc_array(vals)
+    }
+
+    #[inline]
+    pub fn map_entry_key(&self, map: RedValue, idx: usize) -> Result<RedValue, HeapError> {
+        match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(m) => Ok(m.entries.get(idx).map(|&(k, _)| k).unwrap_or(RedValue::nil())),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    #[inline]
+    pub fn map_entry_val(&self, map: RedValue, idx: usize) -> Result<RedValue, HeapError> {
+        match self.get(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(m) => Ok(m.entries.get(idx).map(|&(_, v)| v).unwrap_or(RedValue::nil())),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    /// Formats a value to a Rust `String` without allocating on the actor heap.
+    pub fn val_to_string_lossy(&self, v: RedValue) -> String {
+        if let Some(f) = v.as_flonum() {
+            return DetachedValue::Float(f).display_string();
+        }
+        if v.is_heap_handle() {
+            if let Ok(dv) = self.detach(v) {
+                return dv.display_string();
+            }
+            if let Some(obj) = self.get(v) {
+                return match obj {
+                    HeapObject::Str(s) => s.clone(),
+                    HeapObject::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
+                    HeapObject::Float(f) => DetachedValue::Float(*f).display_string(),
+                    other => format!("{other:?}"),
+                };
+            }
+        }
+        DetachedValue::Imm(v.0).display_string()
     }
 
     pub fn map_has_key(&self, map: RedValue, key: RedValue) -> Result<bool, HeapError> {

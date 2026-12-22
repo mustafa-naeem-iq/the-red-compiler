@@ -1668,9 +1668,14 @@ fn nif_dir_rmdir(args: &[DetachedValue]) -> Result<DetachedValue, String> {
 // Time NIFs (Fast)
 // ---------------------------------------------------------------------------
 
-fn monotonic_origin() -> std::time::Instant {
-    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
-    *ORIGIN.get_or_init(std::time::Instant::now)
+fn monotonic_now_ns() -> u128 {
+    let mut ts = crate::sys::os::Timespec::default();
+    let rc = unsafe { crate::sys::os::clock_gettime(crate::sys::os::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 {
+        (ts.tv_sec.max(0) as u128) * 1_000_000_000u128 + (ts.tv_nsec.max(0) as u128)
+    } else {
+        0
+    }
 }
 
 fn nif_time_now_ms(args: &[DetachedValue]) -> Result<DetachedValue, String> {
@@ -1699,16 +1704,33 @@ fn nif_time_monotonic_ms(args: &[DetachedValue]) -> Result<DetachedValue, String
     if !args.is_empty() {
         return Err("time_monotonic_ms expects 0 arguments".to_string());
     }
-    let ms = monotonic_origin().elapsed().as_millis() as i64;
+    let ms = (monotonic_now_ns() / 1_000_000u128) as i64;
     Ok(DetachedValue::Imm(RedValue::from_int(ms).0))
+}
+
+fn nif_time_monotonic_us(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_monotonic_us expects 0 arguments".to_string());
+    }
+    let us = (monotonic_now_ns() / 1_000u128) as i64;
+    Ok(DetachedValue::Imm(RedValue::from_int(us).0))
 }
 
 fn nif_time_monotonic_ns(args: &[DetachedValue]) -> Result<DetachedValue, String> {
     if !args.is_empty() {
         return Err("time_monotonic_ns expects 0 arguments".to_string());
     }
-    let ns = monotonic_origin().elapsed().as_nanos() as i64;
+    // RedValue fixnums are 63-bit signed integers (max ~9.2e18 ns ≈ 292 years uptime).
+    let ns = (monotonic_now_ns() & 0x3FFF_FFFF_FFFF_FFFFu128) as i64;
     Ok(DetachedValue::Imm(RedValue::from_int(ns).0))
+}
+
+fn nif_time_monotonic_f(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_monotonic_f expects 0 arguments".to_string());
+    }
+    let secs = (monotonic_now_ns() as f64) * 1e-9;
+    Ok(DetachedValue::Float(secs))
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,9 +2214,19 @@ impl NifRegistry {
             Arc::new(nif_time_monotonic_ms),
         );
         reg.register(
+            "time_monotonic_us",
+            NifKind::Fast,
+            Arc::new(nif_time_monotonic_us),
+        );
+        reg.register(
             "time_monotonic_ns",
             NifKind::Fast,
             Arc::new(nif_time_monotonic_ns),
+        );
+        reg.register(
+            "time_monotonic_f",
+            NifKind::Fast,
+            Arc::new(nif_time_monotonic_f),
         );
         reg.register(
             "http_request",

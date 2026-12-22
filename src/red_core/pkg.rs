@@ -487,6 +487,14 @@ pub fn link_and_load_pkg(
         .as_ref()
         .map(|m| m.slot_names.clone())
         .unwrap_or_default();
+    let prev_dispatch_entries = prev_manifest
+        .as_ref()
+        .map(|m| m.dispatch_entries.clone())
+        .unwrap_or_default();
+    let prev_slot_debug_entries = prev_manifest
+        .as_ref()
+        .map(|m| m.slot_debug_entries.clone())
+        .unwrap_or_default();
     let new_manifest = SlabManifest {
         files: prev_files,
         symbols: snapshot_symbols(),
@@ -497,6 +505,8 @@ pub fn link_and_load_pkg(
         next_slot_id,
         entry_slot: prev_entry,
         slot_names: prev_slot_names,
+        dispatch_entries: prev_dispatch_entries,
+        slot_debug_entries: prev_slot_debug_entries,
     };
     if prev_manifest.as_ref() != Some(&new_manifest) {
         sys.set_manifest(&new_manifest)
