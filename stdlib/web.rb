@@ -48,3 +48,55 @@ def red_http_request_path(req)
   return "/" if parts.length < 2
   parts[1]
 end
+
+module Red
+  module Web
+    def self.response(status, reason, content_type, body)
+      "HTTP/1.1 #{status} #{reason}\r\nContent-Type: #{content_type}\r\nConnection: close\r\nContent-Length: #{body.length}\r\n\r\n#{body}"
+    end
+
+    def self.ok(body)
+      red_http_ok(body)
+    end
+
+    def self.json(status, reason, payload)
+      red_http_json(status, reason, payload)
+    end
+
+    def self.not_found(msg)
+      red_http_not_found(msg)
+    end
+
+    class Response
+      attr_reader :status, :reason, :content_type, :body
+
+      def initialize(status, reason, content_type, body)
+        @status = status
+        @reason = reason
+        @content_type = content_type
+        @body = body
+      end
+
+      def to_http
+        "HTTP/1.1 #{@status} #{@reason}\r\nContent-Type: #{@content_type}\r\nConnection: close\r\nContent-Length: #{@body.length}\r\n\r\n#{@body}"
+      end
+    end
+
+    class Router
+      attr_reader :prefix
+
+      def initialize(prefix)
+        @prefix = prefix
+      end
+
+      def matches?(req, method, sub_path)
+        full = @prefix + sub_path
+        red_http_route_match(req, method, full)
+      end
+
+      def path_of(req)
+        red_http_request_path(req)
+      end
+    end
+  end
+end

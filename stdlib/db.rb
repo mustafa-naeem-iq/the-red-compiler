@@ -36,3 +36,31 @@ end
 def red_db_query_async(db, sql, tag)
   nif_call_async("sqlite_query", [db, sql], tag)
 end
+
+module Red
+  module DB
+    class Sqlite
+      attr_reader :handle
+
+      def initialize(path)
+        @handle = nif_call("sqlite_open", [path])
+      end
+
+      def exec(sql)
+        nif_call("sqlite_exec", [@handle, sql])
+      end
+
+      def query(sql)
+        nif_call("sqlite_query", [@handle, sql])
+      end
+
+      def query_one(sql)
+        red_db_query_one(@handle, sql)
+      end
+
+      def close
+        nif_call("sqlite_close", [@handle])
+      end
+    end
+  end
+end

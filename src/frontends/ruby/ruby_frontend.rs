@@ -105,6 +105,7 @@ enum TokenKind {
     KwOr,
     KwNot,
     Colon,
+    ColonColon,
     Question,
     Plus,
     Minus,
@@ -523,6 +524,14 @@ fn tokenize_into(
                 }
             }
             b':' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    tokens.push(Token {
+                        kind: TokenKind::ColonColon,
+                        line,
+                    });
+                    continue;
+                }
                 let next_is_sym_start = i + 1 < bytes.len()
                     && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_');
                 if i == last_word_end || !next_is_sym_start {
@@ -1169,8 +1178,8 @@ impl Parser {
             self.skip_newlines();
             match self.cur().kind {
                 TokenKind::Eof => break,
-                TokenKind::KwModule => modules.push(self.parse_module()?),
-                TokenKind::KwClass => classes.push(self.parse_class()?),
+                TokenKind::KwModule => self.parse_module_into("", &mut modules, &mut classes, &mut functions)?,
+                TokenKind::KwClass => classes.push(self.parse_class_with_prefix("")?),
                 TokenKind::KwDef => functions.push(self.parse_def()?),
                 _ => top_level.push(self.parse_stmt()?),
             }
@@ -1257,17 +1266,56 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_module(&mut self) -> Result<ModuleDef, RubyFrontendError> {
+    fn parse_qualified_const(&mut self) -> Result<String, RubyFrontendError> {
         let line = self.cur().line;
-        self.advance();
-        let name = match self.advance().kind {
+        if matches!(self.cur().kind, TokenKind::ColonColon) {
+            self.advance();
+        }
+        let mut name = match self.advance().kind {
             TokenKind::Const(c) => c,
             other => {
                 return Err(RubyFrontendError::new(format!(
-                    "line {line}: expected module name constant, got {other:?}"
+                    "line {line}: expected constant name, got {other:?}"
                 )))
             }
         };
+        while matches!(self.cur().kind, TokenKind::ColonColon) {
+            self.advance();
+            match self.advance().kind {
+                TokenKind::Const(part) => {
+                    name.push_str("::");
+                    name.push_str(&part);
+                }
+                other => {
+                    return Err(RubyFrontendError::new(format!(
+                        "line {}: expected constant name after '::', got {other:?}",
+                        self.cur().line
+                    )))
+                }
+            }
+        }
+        Ok(name)
+    }
+
+    fn qualify_name(prefix: &str, name: &str) -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    }
+
+    fn parse_module_into(
+        &mut self,
+        prefix: &str,
+        modules: &mut Vec<ModuleDef>,
+        classes: &mut Vec<ClassDef>,
+        _functions: &mut Vec<FnDef>,
+    ) -> Result<(), RubyFrontendError> {
+        let _line = self.cur().line;
+        self.advance(); // module
+        let raw_name = self.parse_qualified_const()?;
+        let full_name = Self::qualify_name(prefix, &raw_name);
         self.skip_newlines();
         let mut methods = Vec::new();
         loop {
@@ -1276,6 +1324,12 @@ impl Parser {
                 TokenKind::KwEnd => {
                     self.advance();
                     break;
+                }
+                TokenKind::KwModule => {
+                    self.parse_module_into(&full_name, modules, classes, _functions)?;
+                }
+                TokenKind::KwClass => {
+                    classes.push(self.parse_class_with_prefix(&full_name)?);
                 }
                 TokenKind::KwDef => methods.push(self.parse_def()?),
                 TokenKind::Ident(m)
@@ -1286,36 +1340,29 @@ impl Parser {
                 }
                 other => {
                     return Err(RubyFrontendError::new(format!(
-                        "line {}: expected method def or end inside module {name}, got {other:?}",
+                        "line {}: expected method def, nested module/class, or end inside module {full_name}, got {other:?}",
                         self.cur().line
                     )))
                 }
             }
         }
-        Ok(ModuleDef { name, methods })
+        if !methods.is_empty() {
+            modules.push(ModuleDef {
+                name: full_name,
+                methods,
+            });
+        }
+        Ok(())
     }
 
-    fn parse_class(&mut self) -> Result<ClassDef, RubyFrontendError> {
-        let line = self.cur().line;
-        self.advance();
-        let name = match self.advance().kind {
-            TokenKind::Const(c) => c,
-            other => {
-                return Err(RubyFrontendError::new(format!(
-                    "line {line}: expected class name constant, got {other:?}"
-                )))
-            }
-        };
+    fn parse_class_with_prefix(&mut self, prefix: &str) -> Result<ClassDef, RubyFrontendError> {
+        let _line = self.cur().line;
+        self.advance(); // class
+        let raw_name = self.parse_qualified_const()?;
+        let name = Self::qualify_name(prefix, &raw_name);
         let parent = if matches!(self.cur().kind, TokenKind::Lt) {
             self.advance();
-            match self.advance().kind {
-                TokenKind::Const(p) => Some(p),
-                other => {
-                    return Err(RubyFrontendError::new(format!(
-                        "line {line}: expected superclass constant after '<', got {other:?}"
-                    )))
-                }
-            }
+            Some(self.parse_qualified_const()?)
         } else {
             None
         };
@@ -1331,15 +1378,7 @@ impl Parser {
                 }
                 TokenKind::KwInclude => {
                     self.advance();
-                    let mod_name = match self.advance().kind {
-                        TokenKind::Const(c) => c,
-                        other => {
-                            return Err(RubyFrontendError::new(format!(
-                                "line {}: expected module constant after include, got {other:?}",
-                                self.cur().line
-                            )))
-                        }
-                    };
+                    let mod_name = self.parse_qualified_const()?;
                     includes.push(mod_name);
                     self.expect_stmt_end()?;
                 }
@@ -2454,7 +2493,24 @@ impl Parser {
             TokenKind::Sym(s) => Ok(Expr::Sym(s)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
             TokenKind::Ivar(s) => Ok(Expr::Ivar(s)),
-            TokenKind::Const(c) => Ok(Expr::Const(c)),
+            TokenKind::Const(mut c) => {
+                while matches!(self.cur().kind, TokenKind::ColonColon) {
+                    self.advance();
+                    match self.advance().kind {
+                        TokenKind::Const(part) => {
+                            c.push_str("::");
+                            c.push_str(&part);
+                        }
+                        other => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {}: expected constant name after '::', got {other:?}",
+                                self.cur().line
+                            )))
+                        }
+                    }
+                }
+                Ok(Expr::Const(c))
+            }
             TokenKind::ThinArrow => {
                 let line = tok.line;
                 let mut params = Vec::new();
@@ -5922,7 +5978,9 @@ fn build_slot_layout(
     persistent_map: &BTreeMap<String, SlotId>,
     prev_next_slot_id: SlotId,
     prev_class_fields: &BTreeMap<String, Vec<String>>,
-    external_fns: &BTreeMap<String, (SlotId, u8)>,
+    external_fns: &BTreeMap<String, (SlotId, u8, u8)>,
+    external_class_methods: &BTreeMap<(String, String), (SlotId, u8, u8)>,
+    external_class_fields: &BTreeMap<String, Vec<String>>,
 ) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
     let mut slot_ids = Vec::new();
@@ -6000,12 +6058,16 @@ fn build_slot_layout(
         );
     }
 
-    for (ext_name, &(ext_sid, ext_arity)) in external_fns {
+    for (ext_name, &(ext_sid, ext_arity, ext_min_arity)) in external_fns {
         if !fn_sigs.contains_key(ext_name) {
             let params = (0..ext_arity)
                 .map(|i| ParamSpec {
                     name: format!("_p{i}"),
-                    default: None,
+                    default: if i >= ext_min_arity {
+                        Some(Expr::Nil)
+                    } else {
+                        None
+                    },
                 })
                 .collect();
             fn_sigs.insert(
@@ -6017,6 +6079,36 @@ fn build_slot_layout(
                     is_coroutine: false,
                 },
             );
+        }
+    }
+
+    for ((cls, method), &(ext_sid, ext_arity, ext_min_arity)) in external_class_methods {
+        let key = (cls.clone(), method.clone());
+        if !class_sigs.contains_key(&key) {
+            let params = (0..ext_arity)
+                .map(|i| ParamSpec {
+                    name: format!("_p{i}"),
+                    default: if i >= ext_min_arity {
+                        Some(Expr::Nil)
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            let sig = FnSig {
+                slot: ext_sid,
+                params,
+                kw_params: Vec::new(),
+                is_coroutine: false,
+            };
+            class_sigs.insert(key, sig.clone());
+            if !method.starts_with("__super_") && !is_class_method_name(method) {
+                let cls_sym = intern_symbol(cls);
+                method_dispatch
+                    .entry(method.clone())
+                    .or_default()
+                    .push((cls_sym, sig));
+            }
         }
     }
 
@@ -6045,7 +6137,30 @@ fn build_slot_layout(
         closure_slots.push(sid);
     }
 
-    let (class_shapes, class_fields) = compute_class_shapes(prog, prev_class_fields);
+    let (mut class_shapes, mut class_fields) = compute_class_shapes(prog, prev_class_fields);
+    for (ext_cls, ext_fields) in external_class_fields {
+        if !class_shapes.contains_key(ext_cls) {
+            let mut field_slots = HashMap::with_capacity(ext_fields.len());
+            let mut field_syms = Vec::with_capacity(ext_fields.len());
+            for (idx, iv) in ext_fields.iter().enumerate() {
+                field_syms.push(intern_symbol(iv));
+                field_slots.insert(iv.clone(), idx);
+            }
+            let shape_id = intern_shape(&field_syms);
+            register_class_shape(intern_symbol(ext_cls), shape_id);
+            class_shapes.insert(
+                ext_cls.clone(),
+                ClassShapeLayout {
+                    shape_id,
+                    field_slots,
+                    field_syms,
+                },
+            );
+            class_fields
+                .entry(ext_cls.clone())
+                .or_insert_with(|| ext_fields.clone());
+        }
+    }
 
     Ok(SlotLayout {
         slot_names,
@@ -9944,7 +10059,9 @@ fn load_ruby_program_with_files(
     source: &str,
     quality: CoatQuality,
     files: Vec<ManifestFileEntry>,
-    external_fns: &BTreeMap<String, (SlotId, u8)>,
+    external_fns: &BTreeMap<String, (SlotId, u8, u8)>,
+    external_class_methods: &BTreeMap<(String, String), (SlotId, u8, u8)>,
+    external_class_fields: &BTreeMap<String, Vec<String>>,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
     let prev_manifest = sys.manifest();
     // Best-effort pin of previously interned symbols/shapes so unrelated edits
@@ -9981,6 +10098,8 @@ fn load_ruby_program_with_files(
         prev_next_slot,
         &prev_class_fields,
         external_fns,
+        external_class_methods,
+        external_class_fields,
     )?;
     let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
@@ -10187,7 +10306,15 @@ pub fn load_ruby_program(
     source: &str,
     quality: CoatQuality,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
-    load_ruby_program_with_files(sys, source, quality, Vec::new(), &BTreeMap::new())
+    load_ruby_program_with_files(
+        sys,
+        source,
+        quality,
+        Vec::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 /// Spawns an isolated entrypoint actor on `prog.entry_slot`, delivers `init_arg`,
@@ -10338,13 +10465,21 @@ pub fn load_ruby_file(
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    load_ruby_program_with_files(sys, &combined, quality, files, &BTreeMap::new())
+    load_ruby_program_with_files(
+        sys,
+        &combined,
+        quality,
+        files,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 /// Loads a live `.rb` entrypoint linked against pre-compiled portable `.red.pkg` libraries.
-/// Package functions are resolved into `layout.fn_sigs` so `.rb` code calls them directly
-/// via `Inst::CallSlot` (and may inline them), while `.red.pkg` paths are excluded from
-/// `manifest.files` so `--watch` ignores immutable libraries.
+/// Package functions, classes, instance methods, and module singleton methods are exposed
+/// directly in `layout` so `.rb` code calls them natively via `Inst::CallSlot`, while
+/// `.red.pkg` paths remain excluded from `manifest.files` so `--watch` ignores immutable packages.
 pub fn load_ruby_file_with_pkgs(
     sys: &ActorSystem,
     path: &Path,
@@ -10352,16 +10487,28 @@ pub fn load_ruby_file_with_pkgs(
     quality: CoatQuality,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
     let mut external_fns = BTreeMap::new();
+    let mut external_class_methods = BTreeMap::new();
+    let mut external_class_fields = BTreeMap::new();
     for pkg in pkgs {
         let info = link_and_load_pkg(sys, pkg, quality).map_err(RubyFrontendError::new)?;
         external_fns.extend(info.exported_fns);
+        external_class_methods.extend(info.exported_class_methods);
+        external_class_fields.extend(info.exported_class_fields);
     }
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    load_ruby_program_with_files(sys, &combined, quality, files, &external_fns)
+    load_ruby_program_with_files(
+        sys,
+        &combined,
+        quality,
+        files,
+        &external_fns,
+        &external_class_methods,
+        &external_class_fields,
+    )
 }
 
 /// Compiles Ruby source ahead-of-time into a portable, CPU-independent `RedPkg`
@@ -10386,6 +10533,8 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
         0,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
     )?;
     let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
@@ -10396,7 +10545,14 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
         .map(|(n, &sid)| (sid, n.clone()))
         .collect();
 
-    let mut slot_defs: Vec<(SlotId, &str, u8, bool, SlotSource<'_>)> =
+    let fn_min_arity = |def: &FnDef| -> u8 {
+        def.params
+            .iter()
+            .take_while(|p| p.default.is_none())
+            .count() as u8
+    };
+
+    let mut slot_defs: Vec<(SlotId, &str, u8, u8, bool, SlotSource<'_>)> =
         Vec::with_capacity(layout.slot_names.len());
     let mut idx = 0usize;
     for c in &prog.classes {
@@ -10405,6 +10561,7 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
                 layout.slot_ids[idx],
                 &layout.slot_names[idx],
                 m.params.len() as u8,
+                fn_min_arity(m),
                 false,
                 SlotSource::Fn(m, Some(&c.name)),
             ));
@@ -10420,6 +10577,7 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
                 layout.slot_ids[idx],
                 &layout.slot_names[idx],
                 m.params.len() as u8,
+                fn_min_arity(m),
                 false,
                 SlotSource::Fn(m, Some(&md.name)),
             ));
@@ -10431,6 +10589,7 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
             layout.slot_ids[idx],
             &layout.slot_names[idx],
             f.params.len() as u8,
+            fn_min_arity(f),
             true,
             SlotSource::Fn(f, None),
         ));
@@ -10441,16 +10600,19 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
             layout.slot_ids[idx],
             &layout.slot_names[idx],
             0,
+            0,
             false,
             SlotSource::TopLevel,
         ));
         idx += 1;
     }
     for c in &layout.closures {
+        let cmin = c.params.iter().take_while(|p| p.default.is_none()).count() as u8;
         slot_defs.push((
             layout.slot_ids[idx],
             &layout.slot_names[idx],
             c.params.len() as u8,
+            cmin,
             false,
             SlotSource::Closure(c),
         ));
@@ -10458,7 +10620,7 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
     }
 
     let mut functions = Vec::with_capacity(slot_defs.len());
-    for (_slot_id, slot_name, arity, is_top_level_fn, src) in slot_defs {
+    for (_slot_id, slot_name, arity, min_arity, is_top_level_fn, src) in slot_defs {
         let (ir, mut relocations) = match src {
             SlotSource::Fn(def, maybe_class) => {
                 lower_function_with_relocs(&layout, def, maybe_class)?
@@ -10503,6 +10665,7 @@ pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFro
         functions.push(PkgFunction {
             name: slot_name.to_string(),
             arity,
+            min_arity,
             is_top_level_fn,
             ir,
             relocations,
@@ -10547,6 +10710,14 @@ pub fn reload_ruby_file_if_changed(
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    let prog = load_ruby_program_with_files(sys, &combined, quality, files, &BTreeMap::new())?;
+    let prog = load_ruby_program_with_files(
+        sys,
+        &combined,
+        quality,
+        files,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
     Ok(Some(prog))
 }

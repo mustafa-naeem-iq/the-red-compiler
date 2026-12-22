@@ -28,3 +28,19 @@ end
 def red_actor_send_after_cast(target, delay_ms, payload)
   send_after(target, delay_ms, [:cast, payload])
 end
+
+module Red
+  module Actor
+    def self.reply(reply_to, tag, payload)
+      send(reply_to, [tag, payload])
+    end
+
+    def self.cast(target, payload)
+      send(target, [:cast, payload])
+    end
+
+    def self.send_named(name, payload)
+      red_actor_send_named(name, payload)
+    end
+  end
+end

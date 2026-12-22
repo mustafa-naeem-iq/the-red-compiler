@@ -14,7 +14,7 @@ use crate::value::{
 };
 
 const PKG_MAGIC: &[u8; 8] = b"REDPKG1\0";
-const PKG_VERSION: u32 = 1;
+const PKG_VERSION: u32 = 2;
 
 /// Explicit relocation patch entry for portable `Red IR` inside `.red.pkg`.
 /// Prevents ambiguity between literal integer constants and symbol/shape/slot IDs.
@@ -57,6 +57,7 @@ pub struct IrRelocation {
 pub struct PkgFunction {
     pub name: String,
     pub arity: u8,
+    pub min_arity: u8,
     pub is_top_level_fn: bool,
     pub ir: IrFunction,
     pub relocations: Vec<IrRelocation>,
@@ -77,7 +78,9 @@ pub struct RedPkg {
 pub struct LinkedPkgInfo {
     pub name: String,
     pub slot_ids: BTreeMap<String, SlotId>,
-    pub exported_fns: BTreeMap<String, (SlotId, u8)>,
+    pub exported_fns: BTreeMap<String, (SlotId, u8, u8)>,
+    pub exported_class_methods: BTreeMap<(String, String), (SlotId, u8, u8)>,
+    pub exported_class_fields: BTreeMap<String, Vec<String>>,
     pub cold_compiled: usize,
     pub warm_hits: usize,
 }
@@ -142,6 +145,7 @@ impl RedPkg {
         for func in &self.functions {
             push_str(&mut payload, &func.name);
             payload.push(func.arity);
+            payload.push(func.min_arity);
             payload.push(u8::from(func.is_top_level_fn));
             let ir_bytes = func.ir.encode();
             payload.extend_from_slice(&(ir_bytes.len() as u32).to_le_bytes());
@@ -217,6 +221,7 @@ impl RedPkg {
         for _ in 0..fn_count {
             let fname = read_str(payload, &mut pos)?;
             let arity = read_u8(payload, &mut pos)?;
+            let min_arity = read_u8(payload, &mut pos)?;
             let is_top_level_fn = read_u8(payload, &mut pos)? != 0;
             let ir_bytes = read_bytes(payload, &mut pos)?;
             let ir = IrFunction::decode(ir_bytes)?;
@@ -235,6 +240,7 @@ impl RedPkg {
             functions.push(PkgFunction {
                 name: fname,
                 arity,
+                min_arity,
                 is_top_level_fn,
                 ir,
                 relocations,
@@ -370,6 +376,13 @@ pub fn link_and_load_pkg(
     // Allocate collision-free persistent SlotIds for every function in this package.
     let mut pkg_slots = BTreeMap::new();
     let mut exported_fns = BTreeMap::new();
+    let mut exported_class_methods = BTreeMap::new();
+    let mut exported_class_fields = BTreeMap::new();
+    for (cls, _) in &pkg.class_fields {
+        if let Some(merged) = class_fields.get(cls) {
+            exported_class_fields.insert(cls.clone(), merged.clone());
+        }
+    }
     for func in &pkg.functions {
         let sid = if let Some(&existing) = slot_map.get(&func.name) {
             existing
@@ -381,7 +394,14 @@ pub fn link_and_load_pkg(
         };
         pkg_slots.insert(func.name.clone(), sid);
         if func.is_top_level_fn {
-            exported_fns.insert(func.name.clone(), (sid, func.arity));
+            exported_fns.insert(func.name.clone(), (sid, func.arity, func.min_arity));
+        } else if let Some((cls, method)) = func.name.split_once('#') {
+            if !method.starts_with("__super_") {
+                exported_class_methods.insert(
+                    (cls.to_string(), method.to_string()),
+                    (sid, func.arity, func.min_arity),
+                );
+            }
         }
     }
 
@@ -481,6 +501,8 @@ pub fn link_and_load_pkg(
         name: pkg.name.clone(),
         slot_ids: pkg_slots,
         exported_fns,
+        exported_class_methods,
+        exported_class_fields,
         cold_compiled,
         warm_hits,
     })

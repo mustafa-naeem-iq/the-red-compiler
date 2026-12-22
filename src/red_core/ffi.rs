@@ -331,8 +331,8 @@ fn nif_ffi_call(store: &FfiStore, args: &[DetachedValue]) -> Result<DetachedValu
             call_args_raw.len()
         ));
     }
-    if arg_types_raw.len() > 4 {
-        return Err("ffi_call: supports up to 4 arguments".to_string());
+    if arg_types_raw.len() > 6 {
+        return Err("ffi_call: supports up to 6 arguments".to_string());
     }
 
     let mut arg_types = Vec::with_capacity(arg_types_raw.len());
@@ -353,146 +353,65 @@ fn nif_ffi_call(store: &FfiStore, args: &[DetachedValue]) -> Result<DetachedValu
         .ok_or_else(|| format!("ffi_call: symbol handle {sym_id} not found"))?;
     let ptr = sym.ptr;
 
-    let any_float_arg = arg_types.iter().any(|&t| t == FfiType::F64);
-    let all_float_args = !arg_types.is_empty() && arg_types.iter().all(|&t| t == FfiType::F64);
-
-    if any_float_arg {
-        if !all_float_args || arg_types.len() > 3 {
-            return Err(
-                "ffi_call: floating-point signatures currently support 1..=3 all-f64 arguments"
-                    .to_string(),
-            );
-        }
-        let mut fargs = [0.0f64; 3];
-        for (i, a) in call_args_raw.iter().enumerate() {
-            fargs[i] = marshal_f64_arg(a, &format!("ffi_call args[{i}]"))?;
-        }
-        unsafe {
-            match ret_ty {
-                FfiType::F64 => {
-                    let res = match arg_types.len() {
-                        1 => {
-                            let f: unsafe extern "C" fn(f64) -> f64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0])
-                        }
-                        2 => {
-                            let f: unsafe extern "C" fn(f64, f64) -> f64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1])
-                        }
-                        _ => {
-                            let f: unsafe extern "C" fn(f64, f64, f64) -> f64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1], fargs[2])
-                        }
-                    };
-                    return Ok(f64_to_detached(res));
-                }
-                FfiType::I32 | FfiType::I64 | FfiType::U32 | FfiType::U64 | FfiType::Bool => {
-                    let raw = match arg_types.len() {
-                        1 => {
-                            let f: unsafe extern "C" fn(f64) -> u64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0])
-                        }
-                        2 => {
-                            let f: unsafe extern "C" fn(f64, f64) -> u64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1])
-                        }
-                        _ => {
-                            let f: unsafe extern "C" fn(f64, f64, f64) -> u64 =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1], fargs[2])
-                        }
-                    };
-                    return Ok(unmarshal_int_ret(raw, ret_ty));
-                }
-                FfiType::Void => {
-                    match arg_types.len() {
-                        1 => {
-                            let f: unsafe extern "C" fn(f64) = core::mem::transmute_copy(&ptr);
-                            f(fargs[0]);
-                        }
-                        2 => {
-                            let f: unsafe extern "C" fn(f64, f64) = core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1]);
-                        }
-                        _ => {
-                            let f: unsafe extern "C" fn(f64, f64, f64) =
-                                core::mem::transmute_copy(&ptr);
-                            f(fargs[0], fargs[1], fargs[2]);
-                        }
-                    }
-                    return Ok(DetachedValue::Imm(RED_NIL));
-                }
-                _ => {
-                    return Err(format!(
-                        "ffi_call: unsupported return type {ret_ty:?} for f64 signature"
-                    ));
-                }
-            }
-        }
-    }
-
     let mut cstrings = Vec::new();
-    let mut iargs = [0u64; 4];
+    let mut iargs = [0u64; 6];
+    let mut fargs = [0.0f64; 6];
+    let mut ni = 0usize;
+    let mut nf = 0usize;
     for (i, (&ty, val)) in arg_types.iter().zip(call_args_raw.iter()).enumerate() {
-        iargs[i] = marshal_int_arg(val, ty, &mut cstrings, &format!("ffi_call args[{i}]"))?;
+        if ty == FfiType::F64 {
+            fargs[nf] = marshal_f64_arg(val, &format!("ffi_call args[{i}]"))?;
+            nf += 1;
+        } else {
+            iargs[ni] = marshal_int_arg(val, ty, &mut cstrings, &format!("ffi_call args[{i}]"))?;
+            ni += 1;
+        }
     }
 
+    // On both AAPCS64 (macOS/Linux arm64) and System V AMD64 (Linux/macOS x86_64),
+    // non-variadic integer/pointer args occupy GP registers (x0..x5 / rdi..r9) and
+    // f64 args occupy FP registers (d0..d5 / xmm0..xmm5) independently in order.
+    // Unused trailing register parameters are ignored by non-variadic C callees.
     unsafe {
         if ret_ty == FfiType::F64 {
-            let res = match arg_types.len() {
-                0 => {
-                    let f: unsafe extern "C" fn() -> f64 = core::mem::transmute_copy(&ptr);
-                    f()
-                }
-                1 => {
-                    let f: unsafe extern "C" fn(u64) -> f64 = core::mem::transmute_copy(&ptr);
-                    f(iargs[0])
-                }
-                2 => {
-                    let f: unsafe extern "C" fn(u64, u64) -> f64 = core::mem::transmute_copy(&ptr);
-                    f(iargs[0], iargs[1])
-                }
-                3 => {
-                    let f: unsafe extern "C" fn(u64, u64, u64) -> f64 =
-                        core::mem::transmute_copy(&ptr);
-                    f(iargs[0], iargs[1], iargs[2])
-                }
-                _ => {
-                    let f: unsafe extern "C" fn(u64, u64, u64, u64) -> f64 =
-                        core::mem::transmute_copy(&ptr);
-                    f(iargs[0], iargs[1], iargs[2], iargs[3])
-                }
-            };
+            let f: unsafe extern "C" fn(
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                u64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+            ) -> f64 = core::mem::transmute_copy(&ptr);
+            let res = f(
+                iargs[0], iargs[1], iargs[2], iargs[3], iargs[4], iargs[5], fargs[0], fargs[1],
+                fargs[2], fargs[3], fargs[4], fargs[5],
+            );
             return Ok(f64_to_detached(res));
         }
-        let raw = match arg_types.len() {
-            0 => {
-                let f: unsafe extern "C" fn() -> u64 = core::mem::transmute_copy(&ptr);
-                f()
-            }
-            1 => {
-                let f: unsafe extern "C" fn(u64) -> u64 = core::mem::transmute_copy(&ptr);
-                f(iargs[0])
-            }
-            2 => {
-                let f: unsafe extern "C" fn(u64, u64) -> u64 = core::mem::transmute_copy(&ptr);
-                f(iargs[0], iargs[1])
-            }
-            3 => {
-                let f: unsafe extern "C" fn(u64, u64, u64) -> u64 = core::mem::transmute_copy(&ptr);
-                f(iargs[0], iargs[1], iargs[2])
-            }
-            _ => {
-                let f: unsafe extern "C" fn(u64, u64, u64, u64) -> u64 =
-                    core::mem::transmute_copy(&ptr);
-                f(iargs[0], iargs[1], iargs[2], iargs[3])
-            }
-        };
+        let f: unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            f64,
+            f64,
+            f64,
+            f64,
+            f64,
+            f64,
+        ) -> u64 = core::mem::transmute_copy(&ptr);
+        let raw = f(
+            iargs[0], iargs[1], iargs[2], iargs[3], iargs[4], iargs[5], fargs[0], fargs[1],
+            fargs[2], fargs[3], fargs[4], fargs[5],
+        );
         Ok(unmarshal_int_ret(raw, ret_ty))
     }
 }
