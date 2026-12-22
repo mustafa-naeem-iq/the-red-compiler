@@ -8,7 +8,7 @@ pub use frontends::legacy::cruby;
 pub use frontends::legacy::{runtime_lifter, yarv, zend};
 pub use frontends::ruby::ruby_frontend;
 pub use red_core::{
-    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, port, slab,
+    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, pkg, port, slab,
     value,
 };
 pub(crate) use red_core::{pg, sys, tls};
@@ -56,10 +56,15 @@ pub use io_reactor::{IoMetrics, SocketId};
 pub use ir::{Inst, IrBuilder, IrError, IrFunction, LabelId, SelectCond, VReg};
 pub use nif::{NifFn, NifKind};
 pub use opt::OptResult;
+pub use pkg::{
+    apply_relocations, link_and_load_pkg, IrRelocation, LinkedPkgInfo, PkgFunction, RedPkg,
+    RelocKind,
+};
 pub use port::{PortMetrics, PortPoolConfig};
 pub use ruby_frontend::{
-    load_ruby_file, load_ruby_program, preprocess_ruby_file, reload_ruby_file_if_changed,
-    run_ruby_main, LoadedRubyProgram, RubyFrontendError,
+    load_ruby_file, load_ruby_file_with_pkgs, load_ruby_program, pack_ruby_file, pack_ruby_program,
+    preprocess_ruby_file, reload_ruby_file_if_changed, run_ruby_main, LoadedRubyProgram,
+    RubyFrontendError,
 };
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::{CoatQuality, ManifestFileEntry, SlabManifest};

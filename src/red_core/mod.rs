@@ -10,6 +10,7 @@ pub mod ir;
 pub mod nif;
 pub mod opt;
 pub(crate) mod pg;
+pub mod pkg;
 pub mod port;
 pub mod slab;
 pub(crate) mod sys;

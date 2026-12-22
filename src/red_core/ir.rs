@@ -157,6 +157,11 @@ impl IrFunction {
     /// Produces a deterministic binary fingerprint of this function's lowered Red IR
     /// for per-function `SlotKey` hashing.
     pub fn fingerprint(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    /// Lossless zero-dependency binary serialization of `IrFunction`.
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + self.insts.len() * 16);
         out.extend_from_slice(&self.num_vregs.to_le_bytes());
         out.extend_from_slice(&self.num_labels.to_le_bytes());
@@ -337,6 +342,184 @@ impl IrFunction {
         out
     }
 
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        fn ru8(b: &[u8], p: &mut usize) -> Option<u8> {
+            let v = *b.get(*p)?;
+            *p += 1;
+            Some(v)
+        }
+        fn ru16(b: &[u8], p: &mut usize) -> Option<u16> {
+            let end = p.checked_add(2)?;
+            let v = u16::from_le_bytes(b.get(*p..end)?.try_into().ok()?);
+            *p = end;
+            Some(v)
+        }
+        fn ru32(b: &[u8], p: &mut usize) -> Option<u32> {
+            let end = p.checked_add(4)?;
+            let v = u32::from_le_bytes(b.get(*p..end)?.try_into().ok()?);
+            *p = end;
+            Some(v)
+        }
+        fn ru64(b: &[u8], p: &mut usize) -> Option<u64> {
+            let end = p.checked_add(8)?;
+            let v = u64::from_le_bytes(b.get(*p..end)?.try_into().ok()?);
+            *p = end;
+            Some(v)
+        }
+        fn ri64(b: &[u8], p: &mut usize) -> Option<i64> {
+            Some(ru64(b, p)? as i64)
+        }
+        fn rv(b: &[u8], p: &mut usize) -> Option<VReg> {
+            Some(VReg(ru16(b, p)?))
+        }
+        fn rl(b: &[u8], p: &mut usize) -> Option<LabelId> {
+            Some(LabelId(ru16(b, p)?))
+        }
+
+        let mut p = 0usize;
+        let num_vregs = ru16(buf, &mut p)?;
+        let num_labels = ru16(buf, &mut p)?;
+        let count = ru32(buf, &mut p)? as usize;
+        let mut insts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tag = ru8(buf, &mut p)?;
+            let inst = match tag {
+                1 => Inst::Param {
+                    dst: rv(buf, &mut p)?,
+                    index: ru8(buf, &mut p)?,
+                },
+                2 => Inst::ConstI64 {
+                    dst: rv(buf, &mut p)?,
+                    imm: ri64(buf, &mut p)?,
+                },
+                3 => Inst::Mov {
+                    dst: rv(buf, &mut p)?,
+                    src: rv(buf, &mut p)?,
+                },
+                4 => Inst::Add {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                5 => Inst::Sub {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                6 => Inst::Mul {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                7 => Inst::Div {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                8 => Inst::Mod {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                9 => Inst::BitAnd {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                10 => Inst::BitOr {
+                    dst: rv(buf, &mut p)?,
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                11 => Inst::ShlImm {
+                    dst: rv(buf, &mut p)?,
+                    src: rv(buf, &mut p)?,
+                    shift: ru8(buf, &mut p)?,
+                },
+                12 => Inst::SarImm {
+                    dst: rv(buf, &mut p)?,
+                    src: rv(buf, &mut p)?,
+                    shift: ru8(buf, &mut p)?,
+                },
+                13 => Inst::GuardTagEq {
+                    src: rv(buf, &mut p)?,
+                    mask: ru64(buf, &mut p)?,
+                    expected: ru64(buf, &mut p)?,
+                },
+                14 => Inst::GuardEq {
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                15 => Inst::GuardNotEq {
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                },
+                16 => Inst::Label(rl(buf, &mut p)?),
+                17 => Inst::Jump {
+                    target: rl(buf, &mut p)?,
+                },
+                18 => Inst::BranchLt {
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                    if_true: rl(buf, &mut p)?,
+                    if_false: rl(buf, &mut p)?,
+                },
+                19 => Inst::BranchEq {
+                    lhs: rv(buf, &mut p)?,
+                    rhs: rv(buf, &mut p)?,
+                    if_true: rl(buf, &mut p)?,
+                    if_false: rl(buf, &mut p)?,
+                },
+                20 => {
+                    let dst = rv(buf, &mut p)?;
+                    let cond = match ru8(buf, &mut p)? {
+                        0 => SelectCond::Eq,
+                        1 => SelectCond::Ne,
+                        2 => SelectCond::Lt,
+                        3 => SelectCond::Ult,
+                        _ => return None,
+                    };
+                    Inst::Select {
+                        dst,
+                        cond,
+                        lhs: rv(buf, &mut p)?,
+                        rhs: rv(buf, &mut p)?,
+                        if_true: rv(buf, &mut p)?,
+                        if_false: rv(buf, &mut p)?,
+                    }
+                }
+                21 => Inst::CallHelper {
+                    dst: rv(buf, &mut p)?,
+                    helper_idx: ru16(buf, &mut p)?,
+                    arg0: rv(buf, &mut p)?,
+                    arg1: rv(buf, &mut p)?,
+                },
+                22 => Inst::CallSlot {
+                    dst: rv(buf, &mut p)?,
+                    slot_id: ru32(buf, &mut p)?,
+                    arg0: rv(buf, &mut p)?,
+                    arg1: rv(buf, &mut p)?,
+                },
+                23 => Inst::Reduce {
+                    cost: ru16(buf, &mut p)?,
+                },
+                24 => Inst::Ret {
+                    src: rv(buf, &mut p)?,
+                },
+                _ => return None,
+            };
+            insts.push(inst);
+        }
+        if p != buf.len() {
+            return None;
+        }
+        Some(Self {
+            num_vregs,
+            num_labels,
+            insts,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), IrError> {
         if self.insts.is_empty() {
             return Err(IrError::EmptyFunction);
@@ -490,6 +673,10 @@ impl IrBuilder {
         let l = LabelId(self.num_labels);
         self.num_labels = self.num_labels.checked_add(1).expect("label overflow");
         l
+    }
+
+    pub fn next_inst_index(&self) -> u32 {
+        self.insts.len() as u32
     }
 
     pub fn param(&mut self, index: u8) -> VReg {

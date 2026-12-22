@@ -35,12 +35,13 @@ use crate::actor::{
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
+use crate::pkg::{link_and_load_pkg, IrRelocation, PkgFunction, RedPkg, RelocKind};
 use crate::slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 use crate::value::{
     intern_shape, intern_symbol, register_class_ancestors, register_class_shape,
     restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
-    snapshot_symbols, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_OBJECT,
-    RED_TYPE_RANGE, RED_UNDEF,
+    snapshot_symbols, symbol_name, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE,
+    RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5921,6 +5922,7 @@ fn build_slot_layout(
     persistent_map: &BTreeMap<String, SlotId>,
     prev_next_slot_id: SlotId,
     prev_class_fields: &BTreeMap<String, Vec<String>>,
+    external_fns: &BTreeMap<String, (SlotId, u8)>,
 ) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
     let mut slot_ids = Vec::new();
@@ -5996,6 +5998,26 @@ fn build_slot_layout(
                 is_coroutine: stmts_contain_receive(&f.body),
             },
         );
+    }
+
+    for (ext_name, &(ext_sid, ext_arity)) in external_fns {
+        if !fn_sigs.contains_key(ext_name) {
+            let params = (0..ext_arity)
+                .map(|i| ParamSpec {
+                    name: format!("_p{i}"),
+                    default: None,
+                })
+                .collect();
+            fn_sigs.insert(
+                ext_name.clone(),
+                FnSig {
+                    slot: ext_sid,
+                    params,
+                    kw_params: Vec::new(),
+                    is_coroutine: false,
+                },
+            );
+        }
     }
 
     let entry_slot = if !prog.top_level.is_empty() {
@@ -6081,9 +6103,89 @@ struct FnLowerer<'a> {
     coro_fresh_label: Option<LabelId>,
     coro_dispatch_label: Option<LabelId>,
     coro_resume_points: Vec<(i64, LabelId, usize)>,
+    relocs: Vec<IrRelocation>,
 }
 
 impl<'a> FnLowerer<'a> {
+    fn emit_sym_imm(&mut self, name: &str) -> VReg {
+        let idx = self.b.next_inst_index();
+        let v = self
+            .b
+            .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+        self.relocs.push(IrRelocation {
+            inst_index: idx,
+            kind: RelocKind::SymbolImm,
+            target: name.to_string(),
+        });
+        v
+    }
+
+    fn emit_sym_id_imm(&mut self, sym_id: u32) -> VReg {
+        let idx = self.b.next_inst_index();
+        let v = self.b.const_i64(RedValue::from_symbol(sym_id).0);
+        if let Some(name) = symbol_name(sym_id) {
+            self.relocs.push(IrRelocation {
+                inst_index: idx,
+                kind: RelocKind::SymbolImm,
+                target: name,
+            });
+        }
+        v
+    }
+
+    fn emit_class_shape_imm(&mut self, class_name: &str, shape_id: u32) -> VReg {
+        let idx = self.b.next_inst_index();
+        let v = self.b.const_i64(RedValue::from_int(shape_id as i64).0);
+        self.relocs.push(IrRelocation {
+            inst_index: idx,
+            kind: RelocKind::ClassShapeImm,
+            target: class_name.to_string(),
+        });
+        v
+    }
+
+    fn slot_name_for_id(&self, slot_id: SlotId) -> Option<String> {
+        self.layout
+            .slot_names
+            .iter()
+            .zip(self.layout.slot_ids.iter())
+            .find(|(_, &sid)| sid == slot_id)
+            .map(|(n, _)| n.clone())
+            .or_else(|| {
+                self.layout
+                    .slot_map
+                    .iter()
+                    .find(|(_, &sid)| sid == slot_id)
+                    .map(|(n, _)| n.clone())
+            })
+    }
+
+    fn emit_slot_id_raw(&mut self, slot_id: SlotId) -> VReg {
+        let idx = self.b.next_inst_index();
+        let v = self.b.const_i64(slot_id as i64);
+        if let Some(target) = self.slot_name_for_id(slot_id) {
+            self.relocs.push(IrRelocation {
+                inst_index: idx,
+                kind: RelocKind::SlotImmRaw,
+                target,
+            });
+        }
+        v
+    }
+
+    fn emit_slot_id_fixnum(&mut self, slot_id: SlotId) -> VReg {
+        let idx = self.b.next_inst_index();
+        let v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
+        if let Some(target) = self.slot_name_for_id(slot_id) {
+            self.relocs.push(IrRelocation {
+                inst_index: idx,
+                kind: RelocKind::SlotImmFixnum,
+                target,
+            });
+        }
+        v
+    }
+
     fn new(layout: &'a SlotLayout, current_class: Option<String>) -> Self {
         let mut b = IrBuilder::new();
         let zero = b.const_i64(0);
@@ -6124,6 +6226,7 @@ impl<'a> FnLowerer<'a> {
             coro_fresh_label: None,
             coro_dispatch_label: None,
             coro_resume_points: Vec::new(),
+            relocs: Vec::new(),
         }
     }
 
@@ -6316,7 +6419,7 @@ impl<'a> FnLowerer<'a> {
                 .b
                 .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
             for (k, v) in kw_args {
-                let ks = self.b.const_i64(RedValue::from_symbol(intern_symbol(k)).0);
+                let ks = self.emit_sym_imm(k);
                 let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, *v, self.zero);
                 let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, opt_map, ks);
             }
@@ -6371,7 +6474,7 @@ impl<'a> FnLowerer<'a> {
     fn lower_closure_alloc(&mut self, closure_id: usize) -> Result<VReg, RubyFrontendError> {
         let plan = &self.layout.closures[closure_id];
         let slot_id = self.layout.closure_slots[closure_id];
-        let slot_v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
+        let slot_v = self.emit_slot_id_fixnum(slot_id);
         let env_v = if plan.captures.is_empty() {
             self.nil
         } else {
@@ -6440,8 +6543,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn emit_sym_str(&mut self, text: &str) -> VReg {
-        let sym_id = intern_symbol(text);
-        let sym_v = self.b.const_i64(RedValue::from_symbol(sym_id).0);
+        let sym_v = self.emit_sym_imm(text);
         self.b
             .call_helper(ACTOR_HELPER_STR_FROM_SYM, sym_v, self.zero)
     }
@@ -6674,9 +6776,7 @@ impl<'a> FnLowerer<'a> {
             self.b
                 .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v)
         } else {
-            let fld = self
-                .b
-                .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+            let fld = self.emit_sym_imm(name);
             self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld)
         }
     }
@@ -6689,9 +6789,7 @@ impl<'a> FnLowerer<'a> {
                 .b
                 .call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
         } else {
-            let fld = self
-                .b
-                .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+            let fld = self.emit_sym_imm(name);
             let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, self.zero);
             let _ = self.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
         }
@@ -7414,9 +7512,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Bool(true) => Ok(self.v_true),
             Expr::Bool(false) => Ok(self.v_false),
             Expr::Nil => Ok(self.nil),
-            Expr::Sym(s) | Expr::Const(s) => {
-                Ok(self.b.const_i64(RedValue::from_symbol(intern_symbol(s)).0))
-            }
+            Expr::Sym(s) | Expr::Const(s) => Ok(self.emit_sym_imm(s)),
             Expr::Str(s) => Ok(self.emit_sym_str(s)),
             Expr::SelfRef => self
                 .locals
@@ -7465,9 +7561,7 @@ impl<'a> FnLowerer<'a> {
                         .b
                         .call_helper(ACTOR_HELPER_OBJ_GET_SLOT, self_v, slot_v))
                 } else {
-                    let fld = self
-                        .b
-                        .const_i64(RedValue::from_symbol(intern_symbol(name)).0);
+                    let fld = self.emit_sym_imm(name);
                     Ok(self.b.call_helper(ACTOR_HELPER_OBJ_GET_FIELD, self_v, fld))
                 }
             }
@@ -7769,7 +7863,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     self.nil
                 };
-                let slot_v = self.b.const_i64(slot_id as i64);
+                let slot_v = self.emit_slot_id_raw(slot_id);
                 let raw_pid = self.b.call_helper(ACTOR_HELPER_SPAWN, slot_v, init_v);
                 Ok(self.emit_tag_pid(raw_pid))
             }
@@ -7827,7 +7921,7 @@ impl<'a> FnLowerer<'a> {
                         ))
                     }
                 };
-                let slot_v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
+                let slot_v = self.emit_slot_id_fixnum(slot_id);
                 Ok(self.b.call_helper(ACTOR_HELPER_TCP_LISTEN, port, slot_v))
             }
             "tls_listen" => {
@@ -7853,7 +7947,7 @@ impl<'a> FnLowerer<'a> {
                 let _ = self
                     .b
                     .call_helper(ACTOR_HELPER_PUSH_ARG, key_path, self.zero);
-                let slot_v = self.b.const_i64(RedValue::from_int(slot_id as i64).0);
+                let slot_v = self.emit_slot_id_fixnum(slot_id);
                 Ok(self.b.call_helper(ACTOR_HELPER_TLS_LISTEN, port, slot_v))
             }
             "tcp_local_port" => {
@@ -8003,7 +8097,7 @@ impl<'a> FnLowerer<'a> {
                 let init_v = self.lower_expr(&args[1])?;
                 let max_r = self.lower_expr(&args[2])?;
                 let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, max_r, self.zero);
-                let slot_v = self.b.const_i64(slot_id as i64);
+                let slot_v = self.emit_slot_id_raw(slot_id);
                 let raw_pid = self
                     .b
                     .call_helper(ACTOR_HELPER_SPAWN_SUPERVISED, slot_v, init_v);
@@ -8670,14 +8764,10 @@ impl<'a> FnLowerer<'a> {
         for (k, v) in kw_args {
             kw_regs.push((k.clone(), self.lower_expr(v)?));
         }
-        let cls_v = self
-            .b
-            .const_i64(RedValue::from_symbol(intern_symbol(class_name)).0);
+        let cls_v = self.emit_sym_imm(class_name);
         let obj = if let Some(shape) = self.layout.class_shapes.get(class_name) {
             if !shape.field_syms.is_empty() {
-                let shape_v = self
-                    .b
-                    .const_i64(RedValue::from_int(shape.shape_id as i64).0);
+                let shape_v = self.emit_class_shape_imm(class_name, shape.shape_id);
                 self.b
                     .call_helper(ACTOR_HELPER_OBJ_NEW_SIZED, cls_v, shape_v)
             } else {
@@ -8753,9 +8843,7 @@ impl<'a> FnLowerer<'a> {
                     kw_regs.push((k.clone(), self.lower_expr(v)?));
                 }
                 let blk_v = self.eval_block_opt(block, block_arg)?;
-                let cls_sym_v = self
-                    .b
-                    .const_i64(RedValue::from_symbol(intern_symbol(cls)).0);
+                let cls_sym_v = self.emit_sym_imm(cls);
                 return self.call_sig_slot(
                     &format!("{cls}.self.{method}"),
                     &sig,
@@ -9206,7 +9294,7 @@ impl<'a> FnLowerer<'a> {
             let l_done = self.b.new_label();
             for csym in matching_syms {
                 let l_next = self.b.new_label();
-                let cv = self.b.const_i64(RedValue::from_symbol(csym).0);
+                let cv = self.emit_sym_id_imm(csym);
                 self.b.branch_eq(cls_sym, cv, l_yes, l_next);
                 self.b.bind_label(l_next);
             }
@@ -9241,7 +9329,7 @@ impl<'a> FnLowerer<'a> {
             for m in methods {
                 let l_try_str = self.b.new_label();
                 let l_next = self.b.new_label();
-                let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(m)).0);
+                let ms = self.emit_sym_imm(m);
                 self.b.branch_eq(mv, ms, l_yes, l_try_str);
                 self.b.bind_label(l_try_str);
                 let s = self.emit_sym_str(m);
@@ -9268,7 +9356,7 @@ impl<'a> FnLowerer<'a> {
         ] {
             let l_try_str = self.b.new_label();
             let l_next = self.b.new_label();
-            let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(u)).0);
+            let ms = self.emit_sym_imm(u);
             self.b.branch_eq(mv, ms, l_yes, l_try_str);
             self.b.bind_label(l_try_str);
             let s = self.emit_sym_str(u);
@@ -9338,7 +9426,7 @@ impl<'a> FnLowerer<'a> {
             let l_chk_cls = self.b.new_label();
             let l_try_str = self.b.new_label();
             let l_next_m = self.b.new_label();
-            let ms = self.b.const_i64(RedValue::from_symbol(intern_symbol(m)).0);
+            let ms = self.emit_sym_imm(m);
             self.b.branch_eq(mv, ms, l_chk_cls, l_try_str);
             self.b.bind_label(l_try_str);
             let s = self.emit_sym_str(m);
@@ -9347,7 +9435,7 @@ impl<'a> FnLowerer<'a> {
             self.b.bind_label(l_chk_cls);
             for cid in csyms {
                 let l_next_c = self.b.new_label();
-                let cv = self.b.const_i64(RedValue::from_symbol(cid).0);
+                let cv = self.emit_sym_id_imm(cid);
                 self.b.branch_eq(cls_sym, cv, l_yes, l_next_c);
                 self.b.bind_label(l_next_c);
             }
@@ -9426,7 +9514,7 @@ impl<'a> FnLowerer<'a> {
         for (cid, sig) in &compat {
             let l_match = self.b.new_label();
             let l_next = self.b.new_label();
-            let c_val = self.b.const_i64(RedValue::from_symbol(*cid).0);
+            let c_val = self.emit_sym_id_imm(*cid);
             self.b.branch_eq(cls_sym, c_val, l_match, l_next);
             self.b.bind_label(l_match);
             let r = self.call_sig_slot(
@@ -9450,7 +9538,14 @@ impl<'a> FnLowerer<'a> {
         Ok(out)
     }
 
-    fn finish(mut self, body: &[Stmt]) -> Result<IrFunction, RubyFrontendError> {
+    fn finish(self, body: &[Stmt]) -> Result<IrFunction, RubyFrontendError> {
+        self.finish_with_relocs(body).map(|(ir, _)| ir)
+    }
+
+    fn finish_with_relocs(
+        mut self,
+        body: &[Stmt],
+    ) -> Result<(IrFunction, Vec<IrRelocation>), RubyFrontendError> {
         let last = self.lower_stmts(body)?;
         self.b.mov(self.ret_val, last);
         self.b.jump(self.ret_label);
@@ -9507,9 +9602,21 @@ impl<'a> FnLowerer<'a> {
                 .position(|i| *i == Inst::Label(self.ret_label))
                 .expect("ret label missing");
             let dispatch_block: Vec<Inst> = ir.insts.drain(disp_pos..ret_pos).collect();
+            let dispatch_len = dispatch_block.len() as u32;
+            let shift_back = (disp_pos - fresh_pos) as u32;
+            let fp = fresh_pos as u32;
+            let dp = disp_pos as u32;
+            let rp = ret_pos as u32;
+            for r in &mut self.relocs {
+                if r.inst_index >= fp && r.inst_index < dp {
+                    r.inst_index += dispatch_len;
+                } else if r.inst_index >= dp && r.inst_index < rp {
+                    r.inst_index -= shift_back;
+                }
+            }
             ir.insts.splice(fresh_pos..fresh_pos, dispatch_block);
         }
-        Ok(ir)
+        Ok((ir, self.relocs))
     }
 }
 
@@ -9518,6 +9625,14 @@ fn lower_function(
     def: &FnDef,
     current_class: Option<&str>,
 ) -> Result<IrFunction, RubyFrontendError> {
+    lower_function_with_relocs(layout, def, current_class).map(|(ir, _)| ir)
+}
+
+fn lower_function_with_relocs(
+    layout: &SlotLayout,
+    def: &FnDef,
+    current_class: Option<&str>,
+) -> Result<(IrFunction, Vec<IrRelocation>), RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, current_class.map(|s| s.to_string()));
     lowerer.in_class_method = is_class_method_name(&def.name);
     lowerer.current_fn_params = def.params.clone();
@@ -9652,13 +9767,20 @@ fn lower_function(
         );
     }
 
-    lowerer.finish(&def.body)
+    lowerer.finish_with_relocs(&def.body)
 }
 
 fn lower_closure_slot(
     layout: &SlotLayout,
     plan: &ClosurePlan,
 ) -> Result<IrFunction, RubyFrontendError> {
+    lower_closure_slot_with_relocs(layout, plan).map(|(ir, _)| ir)
+}
+
+fn lower_closure_slot_with_relocs(
+    layout: &SlotLayout,
+    plan: &ClosurePlan,
+) -> Result<(IrFunction, Vec<IrRelocation>), RubyFrontendError> {
     let mut lowerer = FnLowerer::new(layout, plan.current_class.clone());
     lowerer.in_class_method = plan.in_class_method;
     let closure_val = lowerer.b.param(0);
@@ -9741,7 +9863,7 @@ fn lower_closure_slot(
     }
     lowerer.prebox_locals(&plan.boxed_vars);
 
-    lowerer.finish(&plan.body)
+    lowerer.finish_with_relocs(&plan.body)
 }
 
 #[derive(Clone, Debug)]
@@ -9822,6 +9944,7 @@ fn load_ruby_program_with_files(
     source: &str,
     quality: CoatQuality,
     files: Vec<ManifestFileEntry>,
+    external_fns: &BTreeMap<String, (SlotId, u8)>,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
     let prev_manifest = sys.manifest();
     // Best-effort pin of previously interned symbols/shapes so unrelated edits
@@ -9857,6 +9980,7 @@ fn load_ruby_program_with_files(
         &prev_slot_map,
         prev_next_slot,
         &prev_class_fields,
+        external_fns,
     )?;
     let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
@@ -10016,6 +10140,7 @@ fn load_ruby_program_with_files(
     }
 
     // Phase 4: persist SlabManifest when changed or absent (zero write on pure warm boot).
+    // Preserve any pre-linked `.red.pkg` function entries inside `slot_map` / `next_slot_id`.
     let active_slot_ids: BTreeMap<String, SlotId> = layout
         .slot_names
         .iter()
@@ -10062,7 +10187,7 @@ pub fn load_ruby_program(
     source: &str,
     quality: CoatQuality,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
-    load_ruby_program_with_files(sys, source, quality, Vec::new())
+    load_ruby_program_with_files(sys, source, quality, Vec::new(), &BTreeMap::new())
 }
 
 /// Spawns an isolated entrypoint actor on `prog.entry_slot`, delivers `init_arg`,
@@ -10213,7 +10338,194 @@ pub fn load_ruby_file(
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    load_ruby_program_with_files(sys, &combined, quality, files)
+    load_ruby_program_with_files(sys, &combined, quality, files, &BTreeMap::new())
+}
+
+/// Loads a live `.rb` entrypoint linked against pre-compiled portable `.red.pkg` libraries.
+/// Package functions are resolved into `layout.fn_sigs` so `.rb` code calls them directly
+/// via `Inst::CallSlot` (and may inline them), while `.red.pkg` paths are excluded from
+/// `manifest.files` so `--watch` ignores immutable libraries.
+pub fn load_ruby_file_with_pkgs(
+    sys: &ActorSystem,
+    path: &Path,
+    pkgs: &[RedPkg],
+    quality: CoatQuality,
+) -> Result<LoadedRubyProgram, RubyFrontendError> {
+    let mut external_fns = BTreeMap::new();
+    for pkg in pkgs {
+        let info = link_and_load_pkg(sys, pkg, quality).map_err(RubyFrontendError::new)?;
+        external_fns.extend(info.exported_fns);
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut combined = String::new();
+    let mut files = Vec::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    load_ruby_program_with_files(sys, &combined, quality, files, &external_fns)
+}
+
+/// Compiles Ruby source ahead-of-time into a portable, CPU-independent `RedPkg`
+/// containing name-linked `Red IR` and explicit relocation patch tables.
+pub fn pack_ruby_program(source: &str, pkg_name: &str) -> Result<RedPkg, RubyFrontendError> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser::new(tokens);
+    let mut prog = parser.parse_program()?;
+    let class_ancestors = resolve_program_classes(&mut prog)?;
+    for (cls, ancs) in &class_ancestors {
+        let cls_sym = intern_symbol(cls);
+        let anc_syms: Vec<u32> = ancs.iter().map(|a| intern_symbol(a)).collect();
+        register_class_ancestors(cls_sym, anc_syms);
+    }
+    hoist_program_receives(&mut prog);
+    let analysis = assign_and_analyze_closures(&mut prog);
+    let layout = build_slot_layout(
+        &prog,
+        analysis,
+        class_ancestors.clone(),
+        &BTreeMap::new(),
+        0,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
+    let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
+
+    let rev_slot_names: HashMap<SlotId, String> = layout
+        .slot_names
+        .iter()
+        .zip(layout.slot_ids.iter())
+        .map(|(n, &sid)| (sid, n.clone()))
+        .collect();
+
+    let mut slot_defs: Vec<(SlotId, &str, u8, bool, SlotSource<'_>)> =
+        Vec::with_capacity(layout.slot_names.len());
+    let mut idx = 0usize;
+    for c in &prog.classes {
+        for m in &c.methods {
+            slot_defs.push((
+                layout.slot_ids[idx],
+                &layout.slot_names[idx],
+                m.params.len() as u8,
+                false,
+                SlotSource::Fn(m, Some(&c.name)),
+            ));
+            idx += 1;
+        }
+    }
+    for md in &prog.modules {
+        for m in &md.methods {
+            if !m.name.starts_with("self.") {
+                continue;
+            }
+            slot_defs.push((
+                layout.slot_ids[idx],
+                &layout.slot_names[idx],
+                m.params.len() as u8,
+                false,
+                SlotSource::Fn(m, Some(&md.name)),
+            ));
+            idx += 1;
+        }
+    }
+    for f in &prog.functions {
+        slot_defs.push((
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
+            f.params.len() as u8,
+            true,
+            SlotSource::Fn(f, None),
+        ));
+        idx += 1;
+    }
+    if !prog.top_level.is_empty() {
+        slot_defs.push((
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
+            0,
+            false,
+            SlotSource::TopLevel,
+        ));
+        idx += 1;
+    }
+    for c in &layout.closures {
+        slot_defs.push((
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
+            c.params.len() as u8,
+            false,
+            SlotSource::Closure(c),
+        ));
+        idx += 1;
+    }
+
+    let mut functions = Vec::with_capacity(slot_defs.len());
+    for (_slot_id, slot_name, arity, is_top_level_fn, src) in slot_defs {
+        let (ir, mut relocations) = match src {
+            SlotSource::Fn(def, maybe_class) => {
+                lower_function_with_relocs(&layout, def, maybe_class)?
+            }
+            SlotSource::TopLevel => {
+                let mut lowerer = FnLowerer::new(&layout, None);
+                if stmts_contain_receive(&prog.top_level) {
+                    let mut all_set = BTreeSet::new();
+                    collect_all_locals_in_stmts(&prog.top_level, &mut all_set);
+                    lowerer.begin_coroutine(all_set.into_iter().collect());
+                }
+                let _ = lowerer.b.param(0);
+                let _ = lowerer.b.param(1);
+                lowerer.prebox_locals(&layout.top_boxed);
+                if !lowerer.coro_enabled {
+                    lowerer.known_ints = compute_known_int_locals(
+                        &prog.top_level,
+                        &[],
+                        &[],
+                        None,
+                        &layout.top_boxed,
+                    );
+                }
+                lowerer.finish_with_relocs(&prog.top_level)?
+            }
+            SlotSource::Closure(plan) => lower_closure_slot_with_relocs(&layout, plan)?,
+        };
+        for (inst_idx, inst) in ir.insts.iter().enumerate() {
+            if let Inst::CallSlot { slot_id, .. } = *inst {
+                let target = rev_slot_names.get(&slot_id).cloned().ok_or_else(|| {
+                    RubyFrontendError::new(format!(
+                        "unresolved internal CallSlot({slot_id}) in {slot_name}"
+                    ))
+                })?;
+                relocations.push(IrRelocation {
+                    inst_index: inst_idx as u32,
+                    kind: RelocKind::SlotCall,
+                    target,
+                });
+            }
+        }
+        functions.push(PkgFunction {
+            name: slot_name.to_string(),
+            arity,
+            is_top_level_fn,
+            ir,
+            relocations,
+        });
+    }
+
+    let mut ancestors_vec: Vec<(String, Vec<String>)> = class_ancestors.into_iter().collect();
+    ancestors_vec.sort_by(|a, b| a.0.cmp(&b.0));
+    let class_fields_vec: Vec<(String, Vec<String>)> = layout.class_fields.into_iter().collect();
+
+    Ok(RedPkg {
+        name: pkg_name.to_string(),
+        source_lang: "ruby".to_string(),
+        class_ancestors: ancestors_vec,
+        class_fields: class_fields_vec,
+        functions,
+    })
+}
+
+/// Resolves `require_relative` directives from `path` and compiles them into a portable `RedPkg`.
+pub fn pack_ruby_file(path: &Path, pkg_name: &str) -> Result<RedPkg, RubyFrontendError> {
+    let combined = preprocess_ruby_file(path)?;
+    pack_ruby_program(&combined, pkg_name)
 }
 
 /// Live hot-reload poll helper for `--watch`: checks `mtime_ns`/`size` of all tracked
@@ -10235,6 +10547,6 @@ pub fn reload_ruby_file_if_changed(
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    let prog = load_ruby_program_with_files(sys, &combined, quality, files)?;
+    let prog = load_ruby_program_with_files(sys, &combined, quality, files, &BTreeMap::new())?;
     Ok(Some(prog))
 }

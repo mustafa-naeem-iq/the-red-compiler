@@ -7,8 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use red_compiler::{
-    install_shutdown_signal_flag, load_ruby_file, reload_ruby_file_if_changed, run_ruby_main,
-    ActorId, ActorSystem, CoatQuality, DetachedValue, NodeConfig, PortPoolConfig, RED_NIL,
+    install_shutdown_signal_flag, link_and_load_pkg, load_ruby_file, load_ruby_file_with_pkgs,
+    pack_ruby_file, reload_ruby_file_if_changed, run_ruby_main, ActorId, ActorSystem, CoatQuality,
+    DetachedValue, NodeConfig, PortPoolConfig, RedPkg, RED_NIL,
 };
 
 static SERVE_STOP: AtomicBool = AtomicBool::new(false);
@@ -18,11 +19,15 @@ fn print_usage() {
         "red — Standalone RedActor + red.dust Ruby runtime (zero CRuby dependency)\n\
          \n\
          USAGE:\n\
-         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--node <name> --cookie <secret> --node-listen <addr> --node-cert <pem> --node-key <pem> [--connect <addr>]...] [--serve] [--watch] <file.rb>\n\
+         \tred run [--slab <path>] [--pkg <lib.red.pkg>]... [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--node <name> --cookie <secret> --node-listen <addr> --node-cert <pem> --node-key <pem> [--connect <addr>]...] [--serve] [--watch] <file.rb>\n\
          \tred build [--slab <path>] <file.rb>\n\
+         \tred pack [--name <name>] [-o <out.red.pkg>] <file.rb>\n\
          \n\
          OPTIONS:\n\
          \t--slab <path>              Path to red.dust cache (default: <file.rb>.red.dust)\n\
+         \t--pkg <lib.red.pkg>        Link portable .red.pkg library (repeatable)\n\
+         \t-o, --out <path>           Output path for `red pack` (default: <file.rb>.red.pkg)\n\
+         \t--name <name>              Package name for `red pack`\n\
          \t--workers <n>              Scheduler worker threads (1..=16, default: 4)\n\
          \t--timeout-ms <ms>          Idle wait timeout for run mode (default: 5000)\n\
          \t--port <name>=<n>:<p>[:a]  Register supervised Brick 3 Port pool (repeatable)\n\
@@ -76,6 +81,7 @@ enum Cmd {
     Run {
         file: PathBuf,
         slab: PathBuf,
+        pkgs: Vec<PathBuf>,
         workers: usize,
         timeout_ms: u64,
         serve: bool,
@@ -87,6 +93,11 @@ enum Cmd {
     Build {
         file: PathBuf,
         slab: PathBuf,
+    },
+    Pack {
+        file: PathBuf,
+        out: PathBuf,
+        name: String,
     },
 }
 
@@ -101,6 +112,9 @@ fn parse_args() -> Result<Cmd, String> {
     }
 
     let mut slab: Option<PathBuf> = None;
+    let mut pkgs: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut pkg_name: Option<String> = None;
     let mut workers: usize = 4;
     let mut timeout_ms: u64 = 5000;
     let mut port_timeout_ms: u64 = 3000;
@@ -126,6 +140,24 @@ fn parse_args() -> Result<Cmd, String> {
                     .next()
                     .ok_or_else(|| "--slab requires a path".to_string())?;
                 slab = Some(PathBuf::from(p));
+            }
+            "--pkg" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--pkg requires a .red.pkg path".to_string())?;
+                pkgs.push(PathBuf::from(p));
+            }
+            "-o" | "--out" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--out requires a path".to_string())?;
+                out_path = Some(PathBuf::from(p));
+            }
+            "--name" => {
+                let n = args
+                    .next()
+                    .ok_or_else(|| "--name requires a package name".to_string())?;
+                pkg_name = Some(n);
             }
             "--workers" => {
                 let n = args
@@ -262,6 +294,7 @@ fn parse_args() -> Result<Cmd, String> {
         "run" => Ok(Cmd::Run {
             file,
             slab,
+            pkgs,
             workers,
             timeout_ms,
             serve,
@@ -271,6 +304,20 @@ fn parse_args() -> Result<Cmd, String> {
             connect,
         }),
         "build" => Ok(Cmd::Build { file, slab }),
+        "pack" => {
+            let out = out_path.unwrap_or_else(|| {
+                let mut p = file.as_os_str().to_os_string();
+                p.push(".red.pkg");
+                PathBuf::from(p)
+            });
+            let name = pkg_name.unwrap_or_else(|| {
+                file.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("pkg")
+                    .to_string()
+            });
+            Ok(Cmd::Pack { file, out, name })
+        }
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -308,9 +355,32 @@ fn main() {
                 elapsed
             );
         }
+        Cmd::Pack { file, out, name } => {
+            let t0 = Instant::now();
+            let pkg = pack_ruby_file(&file, &name).unwrap_or_else(|e| {
+                eprintln!("pack error: {e}");
+                process::exit(1);
+            });
+            pkg.save(&out).unwrap_or_else(|e| {
+                eprintln!("error writing {}: {e}", out.display());
+                process::exit(1);
+            });
+            let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            let reloc_count: usize = pkg.functions.iter().map(|f| f.relocations.len()).sum();
+            eprintln!(
+                "[red pack] name={} out={} fns={} relocs={} size={}B time={:.2?}",
+                pkg.name,
+                out.display(),
+                pkg.functions.len(),
+                reloc_count,
+                bytes,
+                t0.elapsed()
+            );
+        }
         Cmd::Run {
             file,
             slab,
+            pkgs,
             workers,
             timeout_ms,
             serve,
@@ -349,7 +419,34 @@ fn main() {
                 }
             }
             let t0 = Instant::now();
-            let prog = load_ruby_file(&sys, &file, CoatQuality::Sealed).unwrap_or_else(|e| {
+            let prog = if pkgs.is_empty() {
+                load_ruby_file(&sys, &file, CoatQuality::Sealed)
+            } else {
+                let loaded_pkgs: Vec<RedPkg> = pkgs
+                    .iter()
+                    .map(|p| {
+                        let pkg = RedPkg::load(p).unwrap_or_else(|e| {
+                            eprintln!("error loading pkg {}: {e}", p.display());
+                            process::exit(1);
+                        });
+                        let info =
+                            link_and_load_pkg(&sys, &pkg, CoatQuality::Sealed).unwrap_or_else(|e| {
+                                eprintln!("error linking pkg {}: {e}", p.display());
+                                process::exit(1);
+                            });
+                        eprintln!(
+                            "[red pkg] name={} fns={} cold={} warm={}",
+                            info.name,
+                            info.slot_ids.len(),
+                            info.cold_compiled,
+                            info.warm_hits
+                        );
+                        pkg
+                    })
+                    .collect();
+                load_ruby_file_with_pkgs(&sys, &file, &loaded_pkgs, CoatQuality::Sealed)
+            }
+            .unwrap_or_else(|e| {
                 eprintln!("compile error: {e}");
                 process::exit(1);
             });
