@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use red_compiler::{
-    install_shutdown_signal_flag, load_ruby_file, run_ruby_main, ActorId, ActorSystem, CoatQuality,
-    DetachedValue, NodeConfig, PortPoolConfig, RED_NIL,
+    install_shutdown_signal_flag, load_ruby_file, reload_ruby_file_if_changed, run_ruby_main,
+    ActorId, ActorSystem, CoatQuality, DetachedValue, NodeConfig, PortPoolConfig, RED_NIL,
 };
 
 static SERVE_STOP: AtomicBool = AtomicBool::new(false);
@@ -18,7 +18,7 @@ fn print_usage() {
         "red — Standalone RedActor + red.dust Ruby runtime (zero CRuby dependency)\n\
          \n\
          USAGE:\n\
-         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--node <name> --cookie <secret> --node-listen <addr> --node-cert <pem> --node-key <pem> [--connect <addr>]...] [--serve] <file.rb>\n\
+         \tred run [--slab <path>] [--workers <n>] [--timeout-ms <ms>] [--port <spec>] [--port-timeout-ms <ms>] [--node <name> --cookie <secret> --node-listen <addr> --node-cert <pem> --node-key <pem> [--connect <addr>]...] [--serve] [--watch] <file.rb>\n\
          \tred build [--slab <path>] <file.rb>\n\
          \n\
          OPTIONS:\n\
@@ -33,7 +33,8 @@ fn print_usage() {
          \t--node-cert <pem>          Cluster node TLS certificate PEM path\n\
          \t--node-key <pem>           Cluster node TLS private key PEM path\n\
          \t--connect <addr>           Connect to remote peer node TLS address (repeatable)\n\
-         \t--serve                    Keep runtime alive serving async kqueue/epoll I/O\n"
+         \t--serve                    Keep runtime alive serving async kqueue/epoll I/O\n\
+         \t--watch                    Live hot-reload modified .rb functions during --serve\n"
     );
 }
 
@@ -78,6 +79,7 @@ enum Cmd {
         workers: usize,
         timeout_ms: u64,
         serve: bool,
+        watch: bool,
         ports: Vec<PortPoolConfig>,
         node: Option<NodeConfig>,
         connect: Vec<String>,
@@ -104,6 +106,7 @@ fn parse_args() -> Result<Cmd, String> {
     let mut port_timeout_ms: u64 = 3000;
     let mut port_specs: Vec<String> = Vec::new();
     let mut serve = false;
+    let mut watch = false;
     let mut node_name: Option<String> = None;
     let mut node_cookie: Option<String> = None;
     let mut node_listen: Option<String> = None;
@@ -193,6 +196,9 @@ fn parse_args() -> Result<Cmd, String> {
             "--serve" => {
                 serve = true;
             }
+            "--watch" => {
+                watch = true;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
@@ -248,6 +254,10 @@ fn parse_args() -> Result<Cmd, String> {
         None
     };
 
+    if watch && !serve {
+        return Err("--watch requires --serve".to_string());
+    }
+
     match sub.as_str() {
         "run" => Ok(Cmd::Run {
             file,
@@ -255,6 +265,7 @@ fn parse_args() -> Result<Cmd, String> {
             workers,
             timeout_ms,
             serve,
+            watch,
             ports,
             node,
             connect,
@@ -303,6 +314,7 @@ fn main() {
             workers,
             timeout_ms,
             serve,
+            watch,
             ports,
             node,
             connect,
@@ -358,8 +370,30 @@ fn main() {
                     process::exit(1);
                 }
                 let _ = sys.wait_idle(Duration::from_millis(timeout_ms));
-                eprintln!("[red serve] reactor running (Ctrl-C or SIGTERM to drain)");
+                eprintln!(
+                    "[red serve] reactor running (watch={}, Ctrl-C or SIGTERM to drain)",
+                    watch
+                );
+                let mut last_poll = Instant::now();
                 while !SERVE_STOP.load(Ordering::Acquire) {
+                    if watch && last_poll.elapsed() >= Duration::from_millis(100) {
+                        last_poll = Instant::now();
+                        let rt0 = Instant::now();
+                        match reload_ruby_file_if_changed(&sys, &file, CoatQuality::Sealed) {
+                            Ok(Some(updated)) => {
+                                eprintln!(
+                                    "[red watch] reloaded cold={} warm={} time={:.2?}",
+                                    updated.cold_compiled,
+                                    updated.warm_hits,
+                                    rt0.elapsed()
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!("[red watch] reload skipped: {e}");
+                            }
+                        }
+                    }
                     thread::sleep(Duration::from_millis(20));
                 }
                 eprintln!("[red serve] shutdown signal received, draining...");

@@ -37,9 +37,10 @@ use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
 use crate::slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 use crate::value::{
-    intern_shape, intern_symbol, register_class_ancestors, restore_manifest_runtime_state,
-    snapshot_class_ancestors_named, snapshot_shapes, snapshot_symbols, DetachedValue, RedValue,
-    RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
+    intern_shape, intern_symbol, register_class_ancestors, register_class_shape,
+    restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
+    snapshot_symbols, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_OBJECT,
+    RED_TYPE_RANGE, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3409,20 +3410,43 @@ fn resolve_class_ivar_order(
     ordered
 }
 
-fn compute_class_shapes(prog: &Program) -> HashMap<String, ClassShapeLayout> {
+fn compute_class_shapes(
+    prog: &Program,
+    prev_class_fields: &BTreeMap<String, Vec<String>>,
+) -> (
+    HashMap<String, ClassShapeLayout>,
+    BTreeMap<String, Vec<String>>,
+) {
     let class_map: HashMap<String, &ClassDef> =
         prog.classes.iter().map(|c| (c.name.clone(), c)).collect();
     let mut cache = HashMap::new();
     let mut layouts = HashMap::new();
+    let mut next_class_fields = prev_class_fields.clone();
     for c in &prog.classes {
-        let ivars = resolve_class_ivar_order(&c.name, &class_map, &mut cache);
+        let discovered = resolve_class_ivar_order(&c.name, &class_map, &mut cache);
+        // Append-only live shape evolution: preserve existing @ivar slot indices
+        // across hot-reloads and append newly introduced @ivars strictly at the end.
+        let ivars = if let Some(prev) = prev_class_fields.get(&c.name) {
+            let mut merged = prev.clone();
+            let mut seen: HashSet<String> = merged.iter().cloned().collect();
+            for iv in discovered {
+                if seen.insert(iv.clone()) {
+                    merged.push(iv);
+                }
+            }
+            merged
+        } else {
+            discovered
+        };
         let mut field_slots = HashMap::with_capacity(ivars.len());
         let mut field_syms = Vec::with_capacity(ivars.len());
-        for (idx, iv) in ivars.into_iter().enumerate() {
-            field_syms.push(intern_symbol(&iv));
-            field_slots.insert(iv, idx);
+        for (idx, iv) in ivars.iter().enumerate() {
+            field_syms.push(intern_symbol(iv));
+            field_slots.insert(iv.clone(), idx);
         }
         let shape_id = intern_shape(&field_syms);
+        register_class_shape(intern_symbol(&c.name), shape_id);
+        next_class_fields.insert(c.name.clone(), ivars);
         layouts.insert(
             c.name.clone(),
             ClassShapeLayout {
@@ -3432,7 +3456,7 @@ fn compute_class_shapes(prog: &Program) -> HashMap<String, ClassShapeLayout> {
             },
         );
     }
-    layouts
+    (layouts, next_class_fields)
 }
 
 fn expr_is_known_int_static(expr: &Expr, known_ints: &HashSet<String>) -> bool {
@@ -5862,6 +5886,7 @@ struct SlotLayout {
     fn_sigs: HashMap<String, FnSig>,
     class_sigs: HashMap<(String, String), FnSig>,
     class_shapes: HashMap<String, ClassShapeLayout>,
+    class_fields: BTreeMap<String, Vec<String>>,
     class_ancestors: HashMap<String, Vec<String>>,
     method_dispatch: HashMap<String, Vec<(u32, FnSig)>>,
     entry_slot: SlotId,
@@ -5895,6 +5920,7 @@ fn build_slot_layout(
     class_ancestors: HashMap<String, Vec<String>>,
     persistent_map: &BTreeMap<String, SlotId>,
     prev_next_slot_id: SlotId,
+    prev_class_fields: &BTreeMap<String, Vec<String>>,
 ) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
     let mut slot_ids = Vec::new();
@@ -5997,7 +6023,7 @@ fn build_slot_layout(
         closure_slots.push(sid);
     }
 
-    let class_shapes = compute_class_shapes(prog);
+    let (class_shapes, class_fields) = compute_class_shapes(prog, prev_class_fields);
 
     Ok(SlotLayout {
         slot_names,
@@ -6007,6 +6033,7 @@ fn build_slot_layout(
         fn_sigs,
         class_sigs,
         class_shapes,
+        class_fields,
         class_ancestors,
         method_dispatch,
         entry_slot,
@@ -9775,11 +9802,19 @@ fn manifest_matches_disk(
             return false;
         }
     }
-    restore_manifest_runtime_state(
+    if !restore_manifest_runtime_state(
         &manifest.symbols,
         &manifest.shapes,
         &manifest.class_ancestors,
-    )
+    ) {
+        return false;
+    }
+    for (cls_name, fields) in &manifest.class_fields {
+        let field_syms: Vec<u32> = fields.iter().map(|f| intern_symbol(f)).collect();
+        let shape_id = intern_shape(&field_syms);
+        register_class_shape(intern_symbol(cls_name), shape_id);
+    }
+    true
 }
 
 fn load_ruby_program_with_files(
@@ -9799,6 +9834,10 @@ fn load_ruby_program_with_files(
         .map(|m| m.slot_map.clone())
         .unwrap_or_default();
     let prev_next_slot = prev_manifest.as_ref().map(|m| m.next_slot_id).unwrap_or(0);
+    let prev_class_fields = prev_manifest
+        .as_ref()
+        .map(|m| m.class_fields.clone())
+        .unwrap_or_default();
 
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(tokens);
@@ -9817,6 +9856,7 @@ fn load_ruby_program_with_files(
         class_ancestors,
         &prev_slot_map,
         prev_next_slot,
+        &prev_class_fields,
     )?;
     let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
@@ -9987,6 +10027,7 @@ fn load_ruby_program_with_files(
         symbols: snapshot_symbols(),
         shapes: snapshot_shapes(),
         class_ancestors: snapshot_class_ancestors_named(),
+        class_fields: layout.class_fields,
         slot_map: layout.slot_map,
         next_slot_id: layout.next_slot_id,
         entry_slot: layout.entry_slot,
@@ -9998,6 +10039,7 @@ fn load_ruby_program_with_files(
             || prev.slot_names != new_manifest.slot_names
             || prev.entry_slot != new_manifest.entry_slot
             || prev.slot_map != new_manifest.slot_map
+            || prev.class_fields != new_manifest.class_fields
     });
     if manifest_changed {
         sys.set_manifest(&new_manifest)
@@ -10172,4 +10214,27 @@ pub fn load_ruby_file(
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
     load_ruby_program_with_files(sys, &combined, quality, files)
+}
+
+/// Live hot-reload poll helper for `--watch`: checks `mtime_ns`/`size` of all tracked
+/// source files in `sys.manifest()` and returns `Ok(None)` without reading or parsing
+/// when unchanged. On change, performs a full parse/lower before mutating any live
+/// dispatch slots so syntax errors never disrupt running actors.
+pub fn reload_ruby_file_if_changed(
+    sys: &ActorSystem,
+    path: &Path,
+    quality: CoatQuality,
+) -> Result<Option<LoadedRubyProgram>, RubyFrontendError> {
+    if let Some(manifest) = sys.manifest() {
+        if manifest_matches_disk(sys, path, &manifest, quality) {
+            return Ok(None);
+        }
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut combined = String::new();
+    let mut files = Vec::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    let prog = load_ruby_program_with_files(sys, &combined, quality, files)?;
+    Ok(Some(prog))
 }

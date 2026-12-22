@@ -58,19 +58,19 @@ pub use nif::{NifFn, NifKind};
 pub use opt::OptResult;
 pub use port::{PortMetrics, PortPoolConfig};
 pub use ruby_frontend::{
-    load_ruby_file, load_ruby_program, preprocess_ruby_file, run_ruby_main, LoadedRubyProgram,
-    RubyFrontendError,
+    load_ruby_file, load_ruby_program, preprocess_ruby_file, reload_ruby_file_if_changed,
+    run_ruby_main, LoadedRubyProgram, RubyFrontendError,
 };
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 pub use sys::install_shutdown_signal_flag;
 pub use value::{
-    intern_symbol, register_class_ancestors, restore_manifest_runtime_state,
-    snapshot_class_ancestors_named, snapshot_shapes, snapshot_symbols, symbol_name, ActorHeap,
-    DetachedValue, HeapError, HeapObject, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY,
-    RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT, RED_TYPE_FROZEN_BIN, RED_TYPE_INT,
-    RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID, RED_TYPE_RANGE, RED_TYPE_STR,
-    RED_TYPE_SYM, RED_UNDEF,
+    class_shape, intern_symbol, register_class_ancestors, register_class_shape,
+    restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
+    snapshot_symbols, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
+    RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY, RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT,
+    RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID,
+    RED_TYPE_RANGE, RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
 };
 pub use yarv::{
     compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,

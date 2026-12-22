@@ -53,6 +53,9 @@ fn manifest_persists_across_reopen_and_compaction() {
         symbols: vec!["Object".to_string(), "Calc".to_string()],
         shapes: vec![vec![], vec![1]],
         class_ancestors: vec![("Calc".to_string(), vec!["Object".to_string()])],
+        class_fields: [("Calc".to_string(), vec!["@x".to_string()])]
+            .into_iter()
+            .collect(),
         slot_map: [("Calc#add".to_string(), 0), ("__main__".to_string(), 1)]
             .into_iter()
             .collect(),

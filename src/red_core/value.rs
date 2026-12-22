@@ -283,6 +283,23 @@ pub fn register_class_ancestors(class_sym: u32, ancestor_syms: Vec<u32>) {
         .insert(class_sym, ancestor_syms);
 }
 
+static CLASS_SHAPES: OnceLock<RwLock<HashMap<u32, u32>>> = OnceLock::new();
+
+fn class_shapes_map() -> &'static RwLock<HashMap<u32, u32>> {
+    CLASS_SHAPES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn register_class_shape(class_sym: u32, shape_id: u32) {
+    class_shapes_map()
+        .write()
+        .unwrap()
+        .insert(class_sym, shape_id);
+}
+
+pub fn class_shape(class_sym: u32) -> Option<u32> {
+    class_shapes_map().read().unwrap().get(&class_sym).copied()
+}
+
 pub fn class_has_ancestor(class_sym: u32, target_sym: u32) -> bool {
     if class_sym == target_sym {
         return true;
@@ -1179,16 +1196,29 @@ impl ActorHeap {
         slot_idx: usize,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        let fields = match self.get_mut(obj).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Object { fields, .. } => fields,
+        let (class_id, fields) = match self.get_mut(obj).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Object { class_id, fields } => (*class_id, fields),
             _ => return Err(HeapError::TypeMismatch),
         };
         if let Some(slot) = fields.get_mut(slot_idx) {
             slot.1 = val;
-            Ok(val)
-        } else {
-            Err(HeapError::IndexOutOfBounds)
+            return Ok(val);
         }
+        // Live shape-evolution guard: allow growing an older live instance when
+        // its class's evolved append-only shape now includes `slot_idx`.
+        let Some(shape_id) = class_shape(class_id) else {
+            return Err(HeapError::IndexOutOfBounds);
+        };
+        let field_syms = shape_fields(shape_id);
+        if slot_idx >= field_syms.len() {
+            return Err(HeapError::IndexOutOfBounds);
+        }
+        while fields.len() <= slot_idx {
+            let sym = field_syms[fields.len()];
+            fields.push((sym, RedValue::nil()));
+        }
+        fields[slot_idx].1 = val;
+        Ok(val)
     }
 
     pub fn obj_get_field(&self, obj: RedValue, field_id: u32) -> Result<RedValue, HeapError> {

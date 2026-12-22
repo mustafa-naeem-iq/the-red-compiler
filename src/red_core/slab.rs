@@ -16,7 +16,7 @@ const OP_INVALIDATE: u8 = 2;
 const OP_MANIFEST: u8 = 3;
 const COMMITTED_OFFSET_IN_REC: u64 = 6;
 const MANIFEST_MAGIC: &[u8; 4] = b"RMNF";
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,6 +62,7 @@ pub struct SlabManifest {
     pub symbols: Vec<String>,
     pub shapes: Vec<Vec<u32>>,
     pub class_ancestors: Vec<(String, Vec<String>)>,
+    pub class_fields: BTreeMap<String, Vec<String>>,
     pub slot_map: BTreeMap<String, SlotId>,
     pub next_slot_id: SlotId,
     pub entry_slot: SlotId,
@@ -132,6 +133,15 @@ impl SlabManifest {
             }
         }
 
+        out.extend_from_slice(&(self.class_fields.len() as u32).to_le_bytes());
+        for (cls, fields) in &self.class_fields {
+            push_str(&mut out, cls);
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for f in fields {
+                push_str(&mut out, f);
+            }
+        }
+
         out.extend_from_slice(&(self.slot_map.len() as u32).to_le_bytes());
         for (name, &sid) in &self.slot_map {
             push_str(&mut out, name);
@@ -198,6 +208,18 @@ impl SlabManifest {
             class_ancestors.push((cls, ancs));
         }
 
+        let cf_count = read_u32(buf, &mut pos)? as usize;
+        let mut class_fields = BTreeMap::new();
+        for _ in 0..cf_count {
+            let cls = read_str(buf, &mut pos)?;
+            let fcount = read_u32(buf, &mut pos)? as usize;
+            let mut fields = Vec::with_capacity(fcount);
+            for _ in 0..fcount {
+                fields.push(read_str(buf, &mut pos)?);
+            }
+            class_fields.insert(cls, fields);
+        }
+
         let map_count = read_u32(buf, &mut pos)? as usize;
         let mut slot_map = BTreeMap::new();
         for _ in 0..map_count {
@@ -224,6 +246,7 @@ impl SlabManifest {
             symbols,
             shapes,
             class_ancestors,
+            class_fields,
             slot_map,
             next_slot_id,
             entry_slot,
