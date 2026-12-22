@@ -13,6 +13,7 @@ pub mod opt;
 pub(crate) mod pg;
 pub mod pkg;
 pub mod port;
+pub mod regex_engine;
 pub mod slab;
 pub(crate) mod sys;
 pub(crate) mod tls;

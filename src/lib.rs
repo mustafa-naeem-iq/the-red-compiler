@@ -8,8 +8,8 @@ pub use frontends::legacy::cruby;
 pub use frontends::legacy::{runtime_lifter, yarv, zend};
 pub use frontends::ruby::ruby_frontend;
 pub use red_core::{
-    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, pkg, port, slab,
-    value,
+    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, pkg, port,
+    regex_engine, slab, value,
 };
 pub(crate) use red_core::{ffi, pg, sys, tls};
 
@@ -34,6 +34,11 @@ pub use actor::{
     ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH, ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS,
     ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS, ACTOR_HELPER_RANGE_NEW,
     ACTOR_HELPER_RANGE_NEW_EXCL, ACTOR_HELPER_RANGE_TO_A, ACTOR_HELPER_RECV_TRY,
+    ACTOR_HELPER_REGEX_GSUB, ACTOR_HELPER_REGEX_MATCH, ACTOR_HELPER_REGEX_MATCH_BOOL,
+    ACTOR_HELPER_REGEX_MATCH_INDEX, ACTOR_HELPER_REGEX_NEW, ACTOR_HELPER_REGEX_SCAN,
+    ACTOR_HELPER_REGEX_SOURCE, ACTOR_HELPER_REGEX_SUB,
+    ACTOR_HELPER_ARG_COUNT, ACTOR_HELPER_ARR_EXTEND, ACTOR_HELPER_ARR_SLICE,
+    ACTOR_HELPER_MAP_MERGE, ACTOR_HELPER_PUSH_ARGS_ARRAY,
     ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER, ACTOR_HELPER_RESCUE_EXIT,
     ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_CLASS, ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT,
     ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB, ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND,
@@ -75,7 +80,7 @@ pub use value::{
     snapshot_symbols, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
     RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY, RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT,
     RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID,
-    RED_TYPE_RANGE, RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
+    RED_TYPE_RANGE, RED_TYPE_REGEX, RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
 };
 pub use yarv::{
     compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,

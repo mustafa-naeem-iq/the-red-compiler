@@ -11,6 +11,8 @@ const SSL_VERIFY_PEER: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
 const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+const TLSEXT_NAMETYPE_HOST_NAME: core::ffi::c_long = 0;
 
 type TlsMethodFn = unsafe extern "C" fn() -> *const c_void;
 type SslCtxNewFn = unsafe extern "C" fn(method: *const c_void) -> *mut c_void;
@@ -22,6 +24,13 @@ type SslCtxSetVerifyFn =
     unsafe extern "C" fn(ctx: *mut c_void, mode: c_int, callback: *const c_void);
 type SslCtxLoadVerifyLocationsFn =
     unsafe extern "C" fn(ctx: *mut c_void, ca_file: *const c_char, ca_path: *const c_char) -> c_int;
+type SslCtxSetDefaultVerifyPathsFn = unsafe extern "C" fn(ctx: *mut c_void) -> c_int;
+type SslCtrlFn = unsafe extern "C" fn(
+    ssl: *mut c_void,
+    cmd: c_int,
+    larg: core::ffi::c_long,
+    parg: *mut c_void,
+) -> core::ffi::c_long;
 type SslNewFn = unsafe extern "C" fn(ctx: *mut c_void) -> *mut c_void;
 type SslFreeFn = unsafe extern "C" fn(ssl: *mut c_void);
 type SslSetFdFn = unsafe extern "C" fn(ssl: *mut c_void, fd: c_int) -> c_int;
@@ -42,6 +51,8 @@ struct OpenSslApi {
     ssl_ctx_check_private_key: SslCtxCheckKeyFn,
     ssl_ctx_set_verify: SslCtxSetVerifyFn,
     ssl_ctx_load_verify_locations: SslCtxLoadVerifyLocationsFn,
+    ssl_ctx_set_default_verify_paths: SslCtxSetDefaultVerifyPathsFn,
+    ssl_ctrl: SslCtrlFn,
     ssl_new: SslNewFn,
     ssl_free: SslFreeFn,
     ssl_set_fd: SslSetFdFn,
@@ -134,6 +145,14 @@ fn load_openssl() -> Result<&'static OpenSslApi, io::Error> {
                     handle,
                     "SSL_CTX_load_verify_locations",
                 )?),
+                ssl_ctx_set_default_verify_paths: core::mem::transmute::<
+                    *mut c_void,
+                    SslCtxSetDefaultVerifyPathsFn,
+                >(sym(
+                    handle,
+                    "SSL_CTX_set_default_verify_paths",
+                )?),
+                ssl_ctrl: core::mem::transmute::<*mut c_void, SslCtrlFn>(sym(handle, "SSL_ctrl")?),
                 ssl_new: core::mem::transmute::<*mut c_void, SslNewFn>(sym(handle, "SSL_new")?),
                 ssl_free: core::mem::transmute::<*mut c_void, SslFreeFn>(sym(handle, "SSL_free")?),
                 ssl_set_fd: core::mem::transmute::<*mut c_void, SslSetFdFn>(sym(
@@ -272,6 +291,40 @@ impl TlsClientCtx {
             Ok(Self { raw: ctx, api })
         }
     }
+
+    pub fn new_system(ca_file: Option<&str>, verify_peer: bool) -> io::Result<Self> {
+        let api = load_openssl()?;
+        unsafe {
+            let method = (api.tls_client_method)();
+            let ctx = (api.ssl_ctx_new)(method);
+            if ctx.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "SSL_CTX_new (client) returned null",
+                ));
+            }
+            if !verify_peer {
+                (api.ssl_ctx_set_verify)(ctx, SSL_VERIFY_NONE, core::ptr::null());
+            } else if let Some(ca_path) = ca_file {
+                let ca_c = CString::new(ca_path).map_err(|_| {
+                    (api.ssl_ctx_free)(ctx);
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid CA cert path")
+                })?;
+                if (api.ssl_ctx_load_verify_locations)(ctx, ca_c.as_ptr(), core::ptr::null()) != 1 {
+                    (api.ssl_ctx_free)(ctx);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to load CA cert file '{ca_path}'"),
+                    ));
+                }
+                (api.ssl_ctx_set_verify)(ctx, SSL_VERIFY_PEER, core::ptr::null());
+            } else {
+                let _ = (api.ssl_ctx_set_default_verify_paths)(ctx);
+                (api.ssl_ctx_set_verify)(ctx, SSL_VERIFY_PEER, core::ptr::null());
+            }
+            Ok(Self { raw: ctx, api })
+        }
+    }
 }
 
 impl Drop for TlsClientCtx {
@@ -360,6 +413,27 @@ impl TlsConn {
 
     pub fn is_handshake_done(&self) -> bool {
         self.handshake_done
+    }
+
+    pub fn set_sni_hostname(&mut self, host: &str) -> io::Result<()> {
+        let c = CString::new(host)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI hostname"))?;
+        let rc = unsafe {
+            (self.api.ssl_ctrl)(
+                self.ssl,
+                SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                TLSEXT_NAMETYPE_HOST_NAME,
+                c.as_ptr() as *mut c_void,
+            )
+        };
+        if rc == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("SSL_set_tlsext_host_name failed for '{host}'"),
+            ))
+        }
     }
 
     pub fn drive_handshake(&mut self) -> TlsHandshakeState {

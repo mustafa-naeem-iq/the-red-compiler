@@ -133,6 +133,19 @@ pub const ACTOR_HELPER_RANGE_NEW_EXCL: u16 = 103;
 pub const ACTOR_HELPER_RANGE_TO_A: u16 = 104;
 pub const ACTOR_HELPER_INCLUDE: u16 = 105;
 pub const ACTOR_HELPER_RANGE_BOUNDS: u16 = 106;
+pub const ACTOR_HELPER_REGEX_NEW: u16 = 107;
+pub const ACTOR_HELPER_REGEX_MATCH_INDEX: u16 = 108;
+pub const ACTOR_HELPER_REGEX_MATCH: u16 = 109;
+pub const ACTOR_HELPER_REGEX_MATCH_BOOL: u16 = 110;
+pub const ACTOR_HELPER_REGEX_SCAN: u16 = 111;
+pub const ACTOR_HELPER_REGEX_SUB: u16 = 112;
+pub const ACTOR_HELPER_REGEX_GSUB: u16 = 113;
+pub const ACTOR_HELPER_REGEX_SOURCE: u16 = 114;
+pub const ACTOR_HELPER_ARG_COUNT: u16 = 115;
+pub const ACTOR_HELPER_PUSH_ARGS_ARRAY: u16 = 116;
+pub const ACTOR_HELPER_MAP_MERGE: u16 = 117;
+pub const ACTOR_HELPER_ARR_EXTEND: u16 = 118;
+pub const ACTOR_HELPER_ARR_SLICE: u16 = 119;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -839,6 +852,165 @@ unsafe extern "C" fn helper_range_bounds(ctx: *mut VmContext, val: i64, kind_raw
         .range_bounds(RedValue(val), kind)
         .map(|rv| rv.0)
         .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_regex_new(ctx: *mut VmContext, pat_raw: i64, flags_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(pat) = e.heap.str_bytes(RedValue(pat_raw)).map(|s| s.to_string()) else {
+        return fail_actor(ctx, e, -4);
+    };
+    let flags = RedValue(flags_raw).as_int().unwrap_or(0) as u8;
+    e.heap
+        .alloc_regex(pat, flags)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| {
+            if e.rescue_depth > 0 {
+                if let Ok(msg) = e.heap.alloc_str("RegexpError: invalid regular expression") {
+                    e.exception_pending = Some(msg);
+                    return RED_UNDEF;
+                }
+            }
+            fail_actor(ctx, e, -12)
+        })
+}
+
+unsafe extern "C" fn helper_regex_match_index(ctx: *mut VmContext, lhs: i64, rhs: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .regex_match_index(RedValue(lhs), RedValue(rhs))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_regex_match(ctx: *mut VmContext, lhs: i64, rhs: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .regex_match_array(RedValue(lhs), RedValue(rhs))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_regex_match_bool(ctx: *mut VmContext, lhs: i64, rhs: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .regex_match_bool(RedValue(lhs), RedValue(rhs))
+        .map(|b| RedValue::from_bool(b).0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_regex_scan(ctx: *mut VmContext, s_raw: i64, re_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .regex_scan(RedValue(s_raw), RedValue(re_raw))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_regex_sub(ctx: *mut VmContext, s_raw: i64, pat_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(rep_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    e.heap
+        .regex_or_str_sub(RedValue(s_raw), RedValue(pat_raw), RedValue(rep_raw), false)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_regex_gsub(ctx: *mut VmContext, s_raw: i64, pat_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Some(rep_raw) = e.arg_stack.pop() else {
+        return fail_actor(ctx, e, -7);
+    };
+    e.heap
+        .regex_or_str_sub(RedValue(s_raw), RedValue(pat_raw), RedValue(rep_raw), true)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_regex_source(ctx: *mut VmContext, re_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .regex_source(RedValue(re_raw))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -12))
+}
+
+unsafe extern "C" fn helper_arg_count(ctx: *mut VmContext, _a: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    RedValue::from_int(e.arg_stack.len() as i64).0
+}
+
+unsafe extern "C" fn helper_push_args_array(ctx: *mut VmContext, arr_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(items) = e.heap.array_items_cloned(RedValue(arr_raw)) else {
+        return fail_actor(ctx, e, -6);
+    };
+    if e.arg_stack.len() + items.len() > MAX_ARG_STACK {
+        return fail_actor(ctx, e, -7);
+    }
+    let count = items.len();
+    for item in items.into_iter().rev() {
+        e.arg_stack.push(item.0);
+    }
+    RedValue::from_int(count as i64).0
+}
+
+unsafe extern "C" fn helper_map_merge(ctx: *mut VmContext, dst_raw: i64, src_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_merge_into(RedValue(dst_raw), RedValue(src_raw))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_arr_extend(ctx: *mut VmContext, dst_raw: i64, src_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let items = if let Ok(v) = e.heap.array_items_cloned(RedValue(src_raw)) {
+        v
+    } else if let Ok(arr) = e.heap.range_to_a(RedValue(src_raw)) {
+        match e.heap.array_items_cloned(arr) {
+            Ok(v) => v,
+            Err(_) => return fail_actor(ctx, e, -6),
+        }
+    } else {
+        vec![RedValue(src_raw)]
+    };
+    for item in items {
+        if e.heap.arr_push(RedValue(dst_raw), item).is_err() {
+            return fail_actor(ctx, e, -6);
+        }
+    }
+    dst_raw
+}
+
+unsafe extern "C" fn helper_arr_slice(ctx: *mut VmContext, arr_raw: i64, start_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let end_opt_raw = e.arg_stack.pop().unwrap_or(RED_NIL);
+    let Ok(items) = e.heap.array_items_cloned(RedValue(arr_raw)) else {
+        return fail_actor(ctx, e, -6);
+    };
+    let len = items.len() as i64;
+    let mut start = RedValue(start_raw).as_int().unwrap_or(0);
+    if start < 0 {
+        start = (len + start).max(0);
+    }
+    let end = if end_opt_raw == RED_NIL {
+        len
+    } else {
+        let mut ev = RedValue(end_opt_raw).as_int().unwrap_or(len);
+        if ev < 0 {
+            ev = (len + ev).max(0);
+        }
+        ev.min(len)
+    };
+    let s = start.clamp(0, len) as usize;
+    let en = end.clamp(s as i64, len) as usize;
+    let slice = items[s..en].to_vec();
+    e.heap
+        .alloc_array(slice)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
 }
 
 unsafe extern "C" fn helper_val_eq(ctx: *mut VmContext, a: i64, b: i64) -> i64 {
@@ -1832,7 +2004,7 @@ impl ActorSystem {
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
         let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 107] = [
+        let helpers: [SlotFn; 120] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -1940,6 +2112,19 @@ impl ActorSystem {
             helper_range_to_a,
             helper_include,
             helper_range_bounds,
+            helper_regex_new,
+            helper_regex_match_index,
+            helper_regex_match,
+            helper_regex_match_bool,
+            helper_regex_scan,
+            helper_regex_sub,
+            helper_regex_gsub,
+            helper_regex_source,
+            helper_arg_count,
+            helper_push_args_array,
+            helper_map_merge,
+            helper_arr_extend,
+            helper_arr_slice,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);

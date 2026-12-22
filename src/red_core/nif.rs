@@ -839,6 +839,10 @@ fn json_write_val(val: &DetachedValue, out: &mut String, depth: usize) -> Result
             };
             json_escape_into(&s, out);
         }
+        DetachedValue::Regex { pattern, flags } => {
+            let f = crate::regex_engine::flags_to_string(*flags);
+            json_escape_into(&format!("/{pattern}/{f}"), out);
+        }
     }
     Ok(())
 }
@@ -1381,6 +1385,563 @@ fn nif_crypto_random_hex(args: &[DetachedValue]) -> Result<DetachedValue, String
     Ok(DetachedValue::Str(to_hex_lower(&buf)))
 }
 
+// ---------------------------------------------------------------------------
+// File / Dir NIFs (DirtyIo)
+// ---------------------------------------------------------------------------
+
+fn nif_fs_read(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("fs_read expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_read", 0)?;
+    let content = std::fs::read_to_string(&path).map_err(|e| format!("fs_read '{path}': {e}"))?;
+    Ok(DetachedValue::Str(content))
+}
+
+fn nif_fs_write(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 2 {
+        return Err("fs_write expects 2 arguments (path, content)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_write", 0)?;
+    let content = match &args[1] {
+        DetachedValue::Str(s) => s.as_bytes().to_vec(),
+        DetachedValue::FrozenBin(b) => b.to_vec(),
+        other => other.display_string().into_bytes(),
+    };
+    let len = content.len() as i64;
+    std::fs::write(&path, &content).map_err(|e| format!("fs_write '{path}': {e}"))?;
+    Ok(DetachedValue::Imm(RedValue::from_int(len).0))
+}
+
+fn nif_fs_append(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    use std::io::Write;
+    if args.len() != 2 {
+        return Err("fs_append expects 2 arguments (path, content)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_append", 0)?;
+    let content = match &args[1] {
+        DetachedValue::Str(s) => s.as_bytes().to_vec(),
+        DetachedValue::FrozenBin(b) => b.to_vec(),
+        other => other.display_string().into_bytes(),
+    };
+    let len = content.len() as i64;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("fs_append '{path}': {e}"))?;
+    f.write_all(&content)
+        .map_err(|e| format!("fs_append '{path}': {e}"))?;
+    Ok(DetachedValue::Imm(RedValue::from_int(len).0))
+}
+
+fn nif_fs_exists(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("fs_exists expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_exists", 0)?;
+    let exists = std::path::Path::new(&path).exists();
+    Ok(DetachedValue::Imm(RedValue::from_bool(exists).0))
+}
+
+fn nif_fs_delete(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("fs_delete expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_delete", 0)?;
+    std::fs::remove_file(&path).map_err(|e| format!("fs_delete '{path}': {e}"))?;
+    Ok(DetachedValue::Imm(RED_TRUE))
+}
+
+fn nif_fs_stat(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("fs_stat expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "fs_stat", 0)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("fs_stat '{path}': {e}"))?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok(DetachedValue::Map(vec![
+        (
+            DetachedValue::Str("size".to_string()),
+            DetachedValue::Imm(RedValue::from_int(meta.len() as i64).0),
+        ),
+        (
+            DetachedValue::Str("is_file".to_string()),
+            DetachedValue::Imm(RedValue::from_bool(meta.is_file()).0),
+        ),
+        (
+            DetachedValue::Str("is_dir".to_string()),
+            DetachedValue::Imm(RedValue::from_bool(meta.is_dir()).0),
+        ),
+        (
+            DetachedValue::Str("mtime_ms".to_string()),
+            DetachedValue::Imm(RedValue::from_int(mtime_ms).0),
+        ),
+    ]))
+}
+
+fn nif_dir_entries(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("dir_entries expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "dir_entries", 0)?;
+    let rd = std::fs::read_dir(&path).map_err(|e| format!("dir_entries '{path}': {e}"))?;
+    let mut names = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("dir_entries '{path}': {e}"))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(DetachedValue::Array(
+        names.into_iter().map(DetachedValue::Str).collect(),
+    ))
+}
+
+fn nif_dir_mkdir_p(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("dir_mkdir_p expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "dir_mkdir_p", 0)?;
+    std::fs::create_dir_all(&path).map_err(|e| format!("dir_mkdir_p '{path}': {e}"))?;
+    Ok(DetachedValue::Imm(RED_TRUE))
+}
+
+fn nif_dir_rmdir(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if args.len() != 1 {
+        return Err("dir_rmdir expects 1 argument (path)".to_string());
+    }
+    let path = extract_str_or_sym(&args[0], "dir_rmdir", 0)?;
+    std::fs::remove_dir(&path).map_err(|e| format!("dir_rmdir '{path}': {e}"))?;
+    Ok(DetachedValue::Imm(RED_TRUE))
+}
+
+// ---------------------------------------------------------------------------
+// Time NIFs (Fast)
+// ---------------------------------------------------------------------------
+
+fn monotonic_origin() -> std::time::Instant {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+fn nif_time_now_ms(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_now_ms expects 0 arguments".to_string());
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    Ok(DetachedValue::Imm(RedValue::from_int(ms).0))
+}
+
+fn nif_time_now_f(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_now_f expects 0 arguments".to_string());
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    Ok(DetachedValue::Float(secs))
+}
+
+fn nif_time_monotonic_ms(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_monotonic_ms expects 0 arguments".to_string());
+    }
+    let ms = monotonic_origin().elapsed().as_millis() as i64;
+    Ok(DetachedValue::Imm(RedValue::from_int(ms).0))
+}
+
+fn nif_time_monotonic_ns(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    if !args.is_empty() {
+        return Err("time_monotonic_ns expects 0 arguments".to_string());
+    }
+    let ns = monotonic_origin().elapsed().as_nanos() as i64;
+    Ok(DetachedValue::Imm(RedValue::from_int(ns).0))
+}
+
+// ---------------------------------------------------------------------------
+// Outbound HTTP / HTTPS Client NIF (DirtyIo)
+// ---------------------------------------------------------------------------
+
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    target: String,
+    host_header: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("http_request: URL must start with http:// or https://".to_string());
+    };
+    let (authority, raw_target) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let target = match raw_target.find('#') {
+        Some(i) => &raw_target[..i],
+        None => raw_target,
+    };
+    let target = if target.is_empty() {
+        "/".to_string()
+    } else if target.starts_with('?') {
+        format!("/{target}")
+    } else {
+        target.to_string()
+    };
+
+    let default_port: u16 = if https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| "http_request: invalid IPv6 host".to_string())?;
+        let h = after_open[..close].to_string();
+        let rem = &after_open[close + 1..];
+        let p = if let Some(ps) = rem.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| "http_request: invalid port".to_string())?
+        } else if rem.is_empty() {
+            default_port
+        } else {
+            return Err("http_request: invalid authority".to_string());
+        };
+        (h, p)
+    } else if let Some(colon) = authority.rfind(':') {
+        let h = authority[..colon].to_string();
+        let p = authority[colon + 1..]
+            .parse::<u16>()
+            .map_err(|_| "http_request: invalid port".to_string())?;
+        (h, p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err("http_request: empty host in URL".to_string());
+    }
+    let host_header = if host.contains(':') {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        target,
+        host_header,
+    })
+}
+
+enum HttpStream {
+    Plain(std::net::TcpStream),
+    Tls {
+        tls: crate::tls::TlsConn,
+        _tcp: std::net::TcpStream,
+    },
+}
+
+impl HttpStream {
+    fn write_all_bytes(&mut self, mut buf: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        match self {
+            HttpStream::Plain(s) => s
+                .write_all(buf)
+                .map_err(|e| format!("http_request write: {e}")),
+            HttpStream::Tls { tls, .. } => {
+                while !buf.is_empty() {
+                    match tls.write(buf) {
+                        crate::tls::TlsIoResult::Ok(n) => buf = &buf[n..],
+                        crate::tls::TlsIoResult::WantRead | crate::tls::TlsIoResult::WantWrite => {
+                            std::thread::yield_now();
+                        }
+                        crate::tls::TlsIoResult::Eof => {
+                            return Err("http_request TLS write EOF".to_string());
+                        }
+                        crate::tls::TlsIoResult::Error => {
+                            return Err("http_request TLS write error".to_string());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        use std::io::Read;
+        match self {
+            HttpStream::Plain(s) => s.read(buf).map_err(|e| format!("http_request read: {e}")),
+            HttpStream::Tls { tls, .. } => loop {
+                match tls.read(buf) {
+                    crate::tls::TlsIoResult::Ok(n) => return Ok(n),
+                    crate::tls::TlsIoResult::WantRead | crate::tls::TlsIoResult::WantWrite => {
+                        std::thread::yield_now();
+                    }
+                    crate::tls::TlsIoResult::Eof => return Ok(0),
+                    crate::tls::TlsIoResult::Error => {
+                        return Err("http_request TLS read error".to_string());
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn detached_map_key_matches(k: &DetachedValue, name: &str) -> bool {
+    match k {
+        DetachedValue::Str(s) => s == name,
+        DetachedValue::Imm(raw) => RedValue(*raw)
+            .as_symbol()
+            .and_then(symbol_name)
+            .map(|s| s == name)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn nif_http_request(args: &[DetachedValue]) -> Result<DetachedValue, String> {
+    use std::net::ToSocketAddrs;
+    use std::os::unix::io::AsRawFd;
+    use std::time::Duration;
+
+    if args.len() < 2 || args.len() > 5 {
+        return Err(
+            "http_request expects 2..=5 arguments (method, url[, headers, body, opts])".to_string(),
+        );
+    }
+    let method = extract_str_or_sym(&args[0], "http_request", 0)?.to_ascii_uppercase();
+    let url = extract_str_or_sym(&args[1], "http_request", 1)?;
+    let parsed = parse_http_url(&url)?;
+
+    let mut req_headers: Vec<(String, String)> = Vec::new();
+    if let Some(DetachedValue::Map(entries)) = args.get(2) {
+        for (k, v) in entries {
+            let ks = extract_str_or_sym(k, "http_request", 2)?;
+            let vs = match v {
+                DetachedValue::Str(s) => s.clone(),
+                other => other.display_string(),
+            };
+            req_headers.push((ks, vs));
+        }
+    }
+
+    let body = match args.get(3) {
+        None | Some(DetachedValue::Imm(RED_NIL)) => String::new(),
+        Some(DetachedValue::Str(s)) => s.clone(),
+        Some(DetachedValue::FrozenBin(b)) => String::from_utf8_lossy(b).into_owned(),
+        Some(other) => other.display_string(),
+    };
+
+    let mut timeout_ms: u64 = 15_000;
+    let mut ca_file: Option<String> = None;
+    let mut insecure = false;
+    if let Some(DetachedValue::Map(opts)) = args.get(4) {
+        for (k, v) in opts {
+            if detached_map_key_matches(k, "timeout_ms") {
+                if let DetachedValue::Imm(raw) = v {
+                    if let Some(ms) = RedValue(*raw).as_int() {
+                        if ms > 0 {
+                            timeout_ms = ms as u64;
+                        }
+                    }
+                }
+            } else if detached_map_key_matches(k, "ca_file") {
+                if let DetachedValue::Str(s) = v {
+                    if !s.is_empty() {
+                        ca_file = Some(s.clone());
+                    }
+                }
+            } else if detached_map_key_matches(k, "insecure") {
+                if let DetachedValue::Imm(raw) = v {
+                    insecure = *raw == RED_TRUE;
+                }
+            }
+        }
+    }
+
+    let timeout = Duration::from_millis(timeout_ms);
+    let addr = format!("{}:{}", parsed.host, parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("http_request resolve '{}:{}': {e}", parsed.host, parsed.port))?
+        .next()
+        .ok_or_else(|| format!("http_request: no address for '{}'", parsed.host))?;
+    let tcp = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("http_request connect: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_nodelay(true);
+
+    let mut stream = if parsed.https {
+        let ctx = crate::tls::TlsClientCtx::new_system(ca_file.as_deref(), !insecure)
+            .map_err(|e| format!("http_request TLS ctx: {e}"))?;
+        let mut tls = crate::tls::TlsConn::new_client(&ctx, tcp.as_raw_fd())
+            .map_err(|e| format!("http_request TLS conn: {e}"))?;
+        if parsed.host.parse::<std::net::IpAddr>().is_err() {
+            let _ = tls.set_sni_hostname(&parsed.host);
+        }
+        loop {
+            match tls.drive_handshake() {
+                crate::tls::TlsHandshakeState::Done => break,
+                crate::tls::TlsHandshakeState::WantRead
+                | crate::tls::TlsHandshakeState::WantWrite => {
+                    std::thread::yield_now();
+                }
+                crate::tls::TlsHandshakeState::Error => {
+                    return Err("http_request TLS handshake failed".to_string());
+                }
+            }
+        }
+        HttpStream::Tls { tls, _tcp: tcp }
+    } else {
+        HttpStream::Plain(tcp)
+    };
+
+    let has_host = req_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let has_conn = req_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
+    let has_cl = req_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+
+    let mut req = format!("{method} {} HTTP/1.1\r\n", parsed.target);
+    if !has_host {
+        req.push_str(&format!("Host: {}\r\n", parsed.host_header));
+    }
+    if !has_conn {
+        req.push_str("Connection: close\r\n");
+    }
+    if !body.is_empty() && !has_cl {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (k, v) in &req_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+
+    stream.write_all_bytes(req.as_bytes())?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let header_end = loop {
+        if let Some(idx) = find_header_end(&buf) {
+            break idx;
+        }
+        let n = stream.read_some(&mut tmp)?;
+        if n == 0 {
+            return Err("http_request: unexpected EOF before response headers".to_string());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| "http_request: invalid header UTF-8".to_string())?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "http_request: missing status line".to_string())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| format!("http_request: invalid status line '{status_line}'"))?;
+
+    let mut resp_headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_string();
+            if kl == "content-length" {
+                content_length = vt.parse::<usize>().ok();
+            } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            resp_headers.push((DetachedValue::Str(kl), DetachedValue::Str(vt)));
+        }
+    }
+
+    let mut body_raw = buf[header_end + 4..].to_vec();
+    let no_body = method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+    if !no_body {
+        if is_chunked {
+            const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+            body_raw = loop {
+                if let Some((_, decoded)) = decode_chunked_body(&body_raw, MAX_HTTP_BODY)? {
+                    break decoded;
+                }
+                let n = stream.read_some(&mut tmp)?;
+                if n == 0 {
+                    return Err("http_request: truncated chunked response body".to_string());
+                }
+                body_raw.extend_from_slice(&tmp[..n]);
+            };
+        } else if let Some(cl) = content_length {
+            while body_raw.len() < cl {
+                let n = stream.read_some(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body_raw.extend_from_slice(&tmp[..n]);
+            }
+            body_raw.truncate(cl);
+        } else {
+            loop {
+                let n = stream.read_some(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body_raw.extend_from_slice(&tmp[..n]);
+            }
+        }
+    } else {
+        body_raw.clear();
+    }
+
+    let body_str = String::from_utf8_lossy(&body_raw).into_owned();
+    Ok(DetachedValue::Map(vec![
+        (
+            DetachedValue::Str("status".to_string()),
+            DetachedValue::Imm(RedValue::from_int(status).0),
+        ),
+        (
+            DetachedValue::Str("headers".to_string()),
+            DetachedValue::Map(resp_headers),
+        ),
+        (
+            DetachedValue::Str("body".to_string()),
+            DetachedValue::Str(body_str),
+        ),
+    ]))
+}
+
 pub(crate) struct NifRegistry {
     entries: Mutex<HashMap<String, (NifKind, NifFn)>>,
     _sqlite_store: Arc<SqliteStore>,
@@ -1469,6 +2030,32 @@ impl NifRegistry {
             "crypto_random_hex",
             NifKind::Fast,
             Arc::new(|args| nif_crypto_random_hex(args)),
+        );
+        reg.register("fs_read", NifKind::DirtyIo, Arc::new(nif_fs_read));
+        reg.register("fs_write", NifKind::DirtyIo, Arc::new(nif_fs_write));
+        reg.register("fs_append", NifKind::DirtyIo, Arc::new(nif_fs_append));
+        reg.register("fs_exists", NifKind::DirtyIo, Arc::new(nif_fs_exists));
+        reg.register("fs_delete", NifKind::DirtyIo, Arc::new(nif_fs_delete));
+        reg.register("fs_stat", NifKind::DirtyIo, Arc::new(nif_fs_stat));
+        reg.register("dir_entries", NifKind::DirtyIo, Arc::new(nif_dir_entries));
+        reg.register("dir_mkdir_p", NifKind::DirtyIo, Arc::new(nif_dir_mkdir_p));
+        reg.register("dir_rmdir", NifKind::DirtyIo, Arc::new(nif_dir_rmdir));
+        reg.register("time_now_ms", NifKind::Fast, Arc::new(nif_time_now_ms));
+        reg.register("time_now_f", NifKind::Fast, Arc::new(nif_time_now_f));
+        reg.register(
+            "time_monotonic_ms",
+            NifKind::Fast,
+            Arc::new(nif_time_monotonic_ms),
+        );
+        reg.register(
+            "time_monotonic_ns",
+            NifKind::Fast,
+            Arc::new(nif_time_monotonic_ns),
+        );
+        reg.register(
+            "http_request",
+            NifKind::DirtyIo,
+            Arc::new(nif_http_request),
         );
         crate::pg::register_pg_nifs(&reg, &pg_store);
         crate::ffi::register_ffi_nifs(&reg, &ffi_store);

@@ -50,6 +50,7 @@ const VAL_MAP: u8 = 10;
 const VAL_OBJECT: u8 = 11;
 const VAL_UNDEF: u8 = 12;
 const VAL_RANGE: u8 = 13;
+const VAL_REGEX: u8 = 14;
 
 /// Configuration for enabling BEAM-style multi-node distribution over TLS on an `ActorSystem`.
 #[derive(Clone, Debug)]
@@ -1123,6 +1124,11 @@ impl DistRuntime {
                 out.extend_from_slice(&end.to_be_bytes());
                 out.push(u8::from(*exclusive));
             }
+            DetachedValue::Regex { pattern, flags } => {
+                out.push(VAL_REGEX);
+                write_str(out, pattern);
+                out.push(*flags);
+            }
         }
         Ok(())
     }
@@ -1216,6 +1222,11 @@ impl DistRuntime {
                     end,
                     exclusive: excl_b != 0,
                 })
+            }
+            VAL_REGEX => {
+                let pattern = r.read_str()?;
+                let flags = r.read_bytes(1)?[0];
+                Ok(DetachedValue::Regex { pattern, flags })
             }
             _ => Err(()),
         }

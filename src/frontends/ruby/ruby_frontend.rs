@@ -21,12 +21,17 @@ use crate::actor::{
     ACTOR_HELPER_POP_ARG, ACTOR_HELPER_PORT_CALL, ACTOR_HELPER_PORT_CALL_ASYNC, ACTOR_HELPER_PUSH,
     ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS,
     ACTOR_HELPER_RANGE_NEW, ACTOR_HELPER_RANGE_NEW_EXCL, ACTOR_HELPER_RANGE_TO_A,
+    ACTOR_HELPER_ARR_EXTEND, ACTOR_HELPER_ARR_SLICE,
+    ACTOR_HELPER_MAP_MERGE, ACTOR_HELPER_PUSH_ARGS_ARRAY,
+    ACTOR_HELPER_REGEX_GSUB, ACTOR_HELPER_REGEX_MATCH, ACTOR_HELPER_REGEX_MATCH_BOOL,
+    ACTOR_HELPER_REGEX_MATCH_INDEX, ACTOR_HELPER_REGEX_NEW, ACTOR_HELPER_REGEX_SCAN,
+    ACTOR_HELPER_REGEX_SOURCE, ACTOR_HELPER_REGEX_SUB,
     ACTOR_HELPER_RECV_TRY, ACTOR_HELPER_REGISTER, ACTOR_HELPER_RESCUE_ENTER,
     ACTOR_HELPER_RESCUE_EXIT, ACTOR_HELPER_RUBY_ADD, ACTOR_HELPER_RUBY_CLASS,
     ACTOR_HELPER_RUBY_DIV, ACTOR_HELPER_RUBY_LT, ACTOR_HELPER_RUBY_MUL, ACTOR_HELPER_RUBY_SUB,
     ACTOR_HELPER_SELF_PID, ACTOR_HELPER_SEND, ACTOR_HELPER_SEND_AFTER, ACTOR_HELPER_SPAWN,
     ACTOR_HELPER_SPAWN_SUPERVISED, ACTOR_HELPER_STR_ENDS_WITH, ACTOR_HELPER_STR_FREEZE,
-    ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_REPLACE, ACTOR_HELPER_STR_SPLIT,
+    ACTOR_HELPER_STR_FROM_SYM, ACTOR_HELPER_STR_SPLIT,
     ACTOR_HELPER_STR_STARTS_WITH, ACTOR_HELPER_STR_STRIP, ACTOR_HELPER_TAKE_EXC,
     ACTOR_HELPER_TCP_CLOSE, ACTOR_HELPER_TCP_CONNECT, ACTOR_HELPER_TCP_LISTEN,
     ACTOR_HELPER_TCP_LOCAL_PORT, ACTOR_HELPER_TCP_WRITE, ACTOR_HELPER_TLS_LISTEN,
@@ -41,7 +46,7 @@ use crate::value::{
     intern_shape, intern_symbol, register_class_ancestors, register_class_shape,
     restore_manifest_runtime_state, snapshot_class_ancestors_named, snapshot_shapes,
     snapshot_symbols, symbol_name, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE,
-    RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
+    RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_TYPE_REGEX, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +75,7 @@ enum TokenKind {
     Int(i64),
     Float(f64),
     Str(String),
+    Regex(String, String),
     Sym(String),
     Ident(String),
     Const(String),
@@ -110,9 +116,12 @@ enum TokenKind {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     EqEq,
+    EqTilde,
+    BangTilde,
     NotEq,
     Lt,
     Le,
@@ -123,6 +132,7 @@ enum TokenKind {
     OrOrEq,
     AndAndEq,
     Amp,
+    AmpDot,
     Pipe,
     Bang,
     Eq,
@@ -227,6 +237,8 @@ fn tokenize_into(
                     | TokenKind::Slash
                     | TokenKind::Percent
                     | TokenKind::EqEq
+                    | TokenKind::EqTilde
+                    | TokenKind::BangTilde
                     | TokenKind::NotEq
                     | TokenKind::Lt
                     | TokenKind::Le
@@ -250,13 +262,280 @@ fn tokenize_into(
                     | TokenKind::Question
                     | TokenKind::Comma
                     | TokenKind::Dot
+                    | TokenKind::AmpDot
                     | TokenKind::DotDot
                     | TokenKind::DotDotDot
                     | TokenKind::LParen
                     | TokenKind::LBracket
                     | TokenKind::LBrace
+                    | TokenKind::StarStar
             )
         )
+    };
+
+    let prev_allows_regex = |toks: &[Token]| -> bool {
+        if toks.len() == base_len {
+            return true;
+        }
+        !matches!(
+            toks.last().map(|t| &t.kind),
+            Some(
+                TokenKind::Int(_)
+                    | TokenKind::Float(_)
+                    | TokenKind::Str(_)
+                    | TokenKind::Regex(_, _)
+                    | TokenKind::Sym(_)
+                    | TokenKind::Ident(_)
+                    | TokenKind::Const(_)
+                    | TokenKind::Ivar(_)
+                    | TokenKind::KwTrue
+                    | TokenKind::KwFalse
+                    | TokenKind::KwNil
+                    | TokenKind::KwSelf
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::RBrace
+            )
+        )
+    };
+
+    struct PendingHeredoc {
+        ident: String,
+        strip_indent: bool,
+        allow_indented_end: bool,
+        interpolate: bool,
+        start_line: usize,
+        tok_idx: usize,
+    }
+    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+
+    let consume_heredocs = |source: &str,
+                            bytes: &[u8],
+                            i: &mut usize,
+                            line: &mut usize,
+                            tokens: &mut Vec<Token>,
+                            pending: &mut Vec<PendingHeredoc>|
+     -> Result<(), RubyFrontendError> {
+        let queue = core::mem::take(pending);
+        let mut idx_shift: usize = 0;
+        for hd in queue {
+            let mut raw_lines: Vec<String> = Vec::new();
+            let mut closed = false;
+            while *i < bytes.len() {
+                let line_start = *i;
+                while *i < bytes.len() && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+                let mut content = &source[line_start..*i];
+                if let Some(stripped) = content.strip_suffix('\r') {
+                    content = stripped;
+                }
+                if *i < bytes.len() && bytes[*i] == b'\n' {
+                    *i += 1;
+                    *line += 1;
+                }
+                let is_end = if hd.allow_indented_end || hd.strip_indent {
+                    content.trim() == hd.ident
+                } else {
+                    content == hd.ident
+                };
+                if is_end {
+                    closed = true;
+                    break;
+                }
+                raw_lines.push(content.to_string());
+            }
+            if !closed {
+                return Err(RubyFrontendError::new(format!(
+                    "line {}: unterminated heredoc '{}'",
+                    hd.start_line, hd.ident
+                )));
+            }
+            let min_indent = if hd.strip_indent {
+                raw_lines
+                    .iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+                    .min()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut body = String::new();
+            for l in &raw_lines {
+                if hd.strip_indent && min_indent > 0 {
+                    let drop_n = min_indent.min(
+                        l.bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count(),
+                    );
+                    body.push_str(&l[drop_n..]);
+                } else {
+                    body.push_str(l);
+                }
+                body.push('\n');
+            }
+            let replacement = if hd.interpolate {
+                let mut rep_toks = Vec::new();
+                let mut lit = String::new();
+                let mut interp_pieces = 0usize;
+                let bb = body.as_bytes();
+                let mut j = 0usize;
+                while j < bb.len() {
+                    if bb[j] == b'#' && j + 1 < bb.len() && bb[j + 1] == b'{' {
+                        if interp_pieces == 0 {
+                            rep_toks.push(Token {
+                                kind: TokenKind::LParen,
+                                line: hd.start_line,
+                            });
+                            if !lit.is_empty() {
+                                rep_toks.push(Token {
+                                    kind: TokenKind::Str(core::mem::take(&mut lit)),
+                                    line: hd.start_line,
+                                });
+                                rep_toks.push(Token {
+                                    kind: TokenKind::Plus,
+                                    line: hd.start_line,
+                                });
+                            }
+                        } else {
+                            rep_toks.push(Token {
+                                kind: TokenKind::Plus,
+                                line: hd.start_line,
+                            });
+                            if !lit.is_empty() {
+                                rep_toks.push(Token {
+                                    kind: TokenKind::Str(core::mem::take(&mut lit)),
+                                    line: hd.start_line,
+                                });
+                                rep_toks.push(Token {
+                                    kind: TokenKind::Plus,
+                                    line: hd.start_line,
+                                });
+                            }
+                        }
+                        j += 2;
+                        let es = j;
+                        let mut depth = 1usize;
+                        let mut iq: Option<u8> = None;
+                        while j < bb.len() && depth > 0 {
+                            let cb = bb[j];
+                            if let Some(q) = iq {
+                                if cb == b'\\' && j + 1 < bb.len() {
+                                    j += 2;
+                                    continue;
+                                }
+                                if cb == q {
+                                    iq = None;
+                                }
+                            } else if cb == b'"' || cb == b'\'' {
+                                iq = Some(cb);
+                            } else if cb == b'{' {
+                                depth += 1;
+                            } else if cb == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            j += 1;
+                        }
+                        if depth != 0 {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {}: unterminated interpolation in heredoc",
+                                hd.start_line
+                            )));
+                        }
+                        let expr_src = &body[es..j];
+                        j += 1;
+                        rep_toks.push(Token {
+                            kind: TokenKind::LParen,
+                            line: hd.start_line,
+                        });
+                        tokenize_into(expr_src, hd.start_line, &mut rep_toks)?;
+                        rep_toks.push(Token {
+                            kind: TokenKind::RParen,
+                            line: hd.start_line,
+                        });
+                        rep_toks.push(Token {
+                            kind: TokenKind::Dot,
+                            line: hd.start_line,
+                        });
+                        rep_toks.push(Token {
+                            kind: TokenKind::Ident("to_s".to_string()),
+                            line: hd.start_line,
+                        });
+                        interp_pieces += 1;
+                        continue;
+                    }
+                    if bb[j] == b'\\' && j + 1 < bb.len() {
+                        match bb[j + 1] {
+                            b'n' => {
+                                lit.push('\n');
+                                j += 2;
+                                continue;
+                            }
+                            b't' => {
+                                lit.push('\t');
+                                j += 2;
+                                continue;
+                            }
+                            b'r' => {
+                                lit.push('\r');
+                                j += 2;
+                                continue;
+                            }
+                            b'\\' => {
+                                lit.push('\\');
+                                j += 2;
+                                continue;
+                            }
+                            b'#' => {
+                                lit.push('#');
+                                j += 2;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ch = body[j..].chars().next().unwrap();
+                    lit.push(ch);
+                    j += ch.len_utf8();
+                }
+                if interp_pieces == 0 {
+                    vec![Token {
+                        kind: TokenKind::Str(lit),
+                        line: hd.start_line,
+                    }]
+                } else {
+                    if !lit.is_empty() {
+                        rep_toks.push(Token {
+                            kind: TokenKind::Plus,
+                            line: hd.start_line,
+                        });
+                        rep_toks.push(Token {
+                            kind: TokenKind::Str(lit),
+                            line: hd.start_line,
+                        });
+                    }
+                    rep_toks.push(Token {
+                        kind: TokenKind::RParen,
+                        line: hd.start_line,
+                    });
+                    rep_toks
+                }
+            } else {
+                vec![Token {
+                    kind: TokenKind::Str(body),
+                    line: hd.start_line,
+                }]
+            };
+            let target_idx = hd.tok_idx + idx_shift;
+            let added = replacement.len();
+            tokens.splice(target_idx..=target_idx, replacement);
+            idx_shift += added.saturating_sub(1);
+        }
+        Ok(())
     };
 
     while i < bytes.len() {
@@ -285,6 +564,9 @@ fn tokenize_into(
                     }
                 }
                 i += 1;
+                if b == b'\n' && !pending_heredocs.is_empty() {
+                    consume_heredocs(source, bytes, &mut i, &mut line, tokens, &mut pending_heredocs)?;
+                }
             }
             b'(' => {
                 paren_depth += 1;
@@ -709,6 +991,12 @@ fn tokenize_into(
                         line,
                     });
                     i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    tokens.push(Token {
+                        kind: TokenKind::StarStar,
+                        line,
+                    });
+                    i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Star,
@@ -718,7 +1006,66 @@ fn tokenize_into(
                 }
             }
             b'/' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                if prev_allows_regex(tokens) {
+                    let start_line = line;
+                    i += 1;
+                    let mut pat = String::new();
+                    let mut in_class = false;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        let ch = source[i..].chars().next().unwrap();
+                        if ch == '\\' && i + 1 < bytes.len() {
+                            let next_ch = source[i + 1..].chars().next().unwrap();
+                            if next_ch == '/' {
+                                pat.push('/');
+                            } else {
+                                pat.push('\\');
+                                pat.push(next_ch);
+                            }
+                            if next_ch == '\n' {
+                                line += 1;
+                            }
+                            i += 1 + next_ch.len_utf8();
+                            continue;
+                        }
+                        if ch == '[' && !in_class {
+                            in_class = true;
+                            pat.push(ch);
+                            i += 1;
+                            continue;
+                        }
+                        if ch == ']' && in_class {
+                            in_class = false;
+                            pat.push(ch);
+                            i += 1;
+                            continue;
+                        }
+                        if ch == '/' && !in_class {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        if ch == '\n' {
+                            line += 1;
+                        }
+                        pat.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if !closed {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {start_line}: unterminated regex literal"
+                        )));
+                    }
+                    let mut flags = String::new();
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        flags.push(bytes[i] as char);
+                        i += 1;
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::Regex(pat, flags),
+                        line: start_line,
+                    });
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::SlashEq,
                         line,
@@ -760,6 +1107,12 @@ fn tokenize_into(
                         line,
                     });
                     i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
+                    tokens.push(Token {
+                        kind: TokenKind::EqTilde,
+                        line,
+                    });
+                    i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Eq,
@@ -772,6 +1125,12 @@ fn tokenize_into(
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token {
                         kind: TokenKind::NotEq,
+                        line,
+                    });
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
+                    tokens.push(Token {
+                        kind: TokenKind::BangTilde,
                         line,
                     });
                     i += 2;
@@ -791,11 +1150,79 @@ fn tokenize_into(
                     });
                     i += 2;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
-                    tokens.push(Token {
-                        kind: TokenKind::Shl,
-                        line,
-                    });
-                    i += 2;
+                    let mut parsed_hd = None;
+                    let is_squiggly = i + 2 < bytes.len() && bytes[i + 2] == b'~';
+                    if (prev_allows_regex(tokens) || is_squiggly) && i + 2 < bytes.len() {
+                        let mut p = i + 2;
+                        let mut strip_indent = false;
+                        let mut allow_indented_end = false;
+                        if bytes[p] == b'~' {
+                            strip_indent = true;
+                            allow_indented_end = true;
+                            p += 1;
+                        } else if bytes[p] == b'-' {
+                            allow_indented_end = true;
+                            p += 1;
+                        }
+                        if p < bytes.len() {
+                            let (interpolate, quote) = if bytes[p] == b'\'' {
+                                p += 1;
+                                (false, Some(b'\''))
+                            } else if bytes[p] == b'"' {
+                                p += 1;
+                                (true, Some(b'"'))
+                            } else {
+                                (true, None)
+                            };
+                            let id_start = p;
+                            while p < bytes.len()
+                                && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_')
+                            {
+                                p += 1;
+                            }
+                            if p > id_start {
+                                let valid_close = match quote {
+                                    Some(q) => {
+                                        if p < bytes.len() && bytes[p] == q {
+                                            p += 1;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    None => true,
+                                };
+                                if valid_close {
+                                    let ident =
+                                        String::from_utf8_lossy(&bytes[id_start..if quote.is_some() { p - 1 } else { p }])
+                                            .into_owned();
+                                    parsed_hd = Some((p, ident, strip_indent, allow_indented_end, interpolate));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((end_p, ident, strip_indent, allow_indented_end, interpolate)) = parsed_hd {
+                        let tok_idx = tokens.len();
+                        tokens.push(Token {
+                            kind: TokenKind::Str(String::new()),
+                            line,
+                        });
+                        pending_heredocs.push(PendingHeredoc {
+                            ident,
+                            strip_indent,
+                            allow_indented_end,
+                            interpolate,
+                            start_line: line,
+                            tok_idx,
+                        });
+                        i = end_p;
+                    } else {
+                        tokens.push(Token {
+                            kind: TokenKind::Shl,
+                            line,
+                        });
+                        i += 2;
+                    }
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Lt,
@@ -840,6 +1267,13 @@ fn tokenize_into(
                 });
                 i += 2;
             }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'.' => {
+                tokens.push(Token {
+                    kind: TokenKind::AmpDot,
+                    line,
+                });
+                i += 2;
+            }
             b'&' => {
                 tokens.push(Token {
                     kind: TokenKind::Amp,
@@ -875,6 +1309,13 @@ fn tokenize_into(
                 )));
             }
         }
+    }
+
+    if !pending_heredocs.is_empty() {
+        return Err(RubyFrontendError::new(format!(
+            "line {}: unterminated heredoc '{}'",
+            pending_heredocs[0].start_line, pending_heredocs[0].ident
+        )));
     }
 
     Ok(())
@@ -922,7 +1363,9 @@ fn is_class_method_name(name: &str) -> bool {
 struct FnDef {
     name: String,
     params: Vec<ParamSpec>,
+    rest_param: Option<String>,
     kw_params: Vec<KwParamSpec>,
+    kw_rest_param: Option<String>,
     block_param: Option<String>,
     body: Vec<Stmt>,
     super_target: Option<String>,
@@ -950,6 +1393,18 @@ enum BinOp {
     And,
     Or,
     Shl,
+    Match,
+    NotMatch,
+}
+
+#[derive(Clone, Debug)]
+enum AssignTarget {
+    Local(String),
+    Ivar(String),
+    Discard,
+    SplatLocal(String),
+    SplatIvar(String),
+    SplatDiscard,
 }
 
 #[derive(Clone, Debug)]
@@ -957,6 +1412,10 @@ enum Stmt {
     Assign {
         name: String,
         value: Expr,
+    },
+    MultiAssign {
+        targets: Vec<AssignTarget>,
+        values: Vec<Expr>,
     },
     CompoundAssign {
         name: String,
@@ -1032,6 +1491,7 @@ enum Stmt {
 #[derive(Clone, Debug)]
 struct Block {
     params: Vec<ParamSpec>,
+    rest_param: Option<String>,
     body: Vec<Stmt>,
     closure_id: Option<usize>,
 }
@@ -1045,6 +1505,12 @@ enum Expr {
     Sym(String),
     Const(String),
     Str(String),
+    Regex {
+        pattern: String,
+        flags: String,
+    },
+    Splat(Box<Expr>),
+    DoubleSplat(Box<Expr>),
     Var(String),
     Ivar(String),
     SelfRef,
@@ -1073,6 +1539,14 @@ enum Expr {
         block: Option<Block>,
         block_arg: Option<Box<Expr>>,
     },
+    SafeCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+        kw_args: Vec<(String, Expr)>,
+        block: Option<Block>,
+        block_arg: Option<Box<Expr>>,
+    },
     Super {
         explicit_args: Option<Vec<Expr>>,
         kw_args: Vec<(String, Expr)>,
@@ -1081,6 +1555,8 @@ enum Expr {
     },
     Lambda {
         params: Vec<ParamSpec>,
+        rest_param: Option<String>,
+        kw_rest_param: Option<String>,
         body: Vec<Stmt>,
         closure_id: usize,
     },
@@ -1242,7 +1718,9 @@ impl Parser {
                 methods.push(FnDef {
                     name: attr.clone(),
                     params: Vec::new(),
+                    rest_param: None,
                     kw_params: Vec::new(),
+                    kw_rest_param: None,
                     block_param: None,
                     body: vec![Stmt::Expr(Expr::Ivar(ivar.clone()))],
                     super_target: None,
@@ -1255,7 +1733,9 @@ impl Parser {
                         name: "val".to_string(),
                         default: None,
                     }],
+                    rest_param: None,
                     kw_params: Vec::new(),
+                    kw_rest_param: None,
                     block_param: None,
                     body: vec![Stmt::IvarAssign {
                         name: ivar,
@@ -1440,13 +1920,17 @@ impl Parser {
             raw_name
         };
         let mut params = Vec::new();
+        let mut rest_param: Option<String> = None;
         let mut kw_params = Vec::new();
+        let mut kw_rest_param: Option<String> = None;
         let mut block_param: Option<String> = None;
         let mut seen_default = false;
         let mut seen_kw = false;
         let parse_param_list = |this: &mut Self,
                                 params: &mut Vec<ParamSpec>,
+                                rest_param: &mut Option<String>,
                                 kw_params: &mut Vec<KwParamSpec>,
+                                kw_rest_param: &mut Option<String>,
                                 block_param: &mut Option<String>,
                                 seen_default: &mut bool,
                                 seen_kw: &mut bool|
@@ -1464,6 +1948,58 @@ impl Parser {
                     };
                     *block_param = Some(bname);
                     break;
+                }
+                if matches!(this.cur().kind, TokenKind::StarStar) {
+                    this.advance();
+                    if kw_rest_param.is_some() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: duplicate **kwargs parameter"
+                        )));
+                    }
+                    let kname = match this.advance().kind {
+                        TokenKind::Ident(p) => p,
+                        other => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {line}: expected kwrest param name after '**', got {other:?}"
+                            )))
+                        }
+                    };
+                    *kw_rest_param = Some(kname);
+                    *seen_kw = true;
+                    if matches!(this.cur().kind, TokenKind::Comma) {
+                        this.advance();
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(this.cur().kind, TokenKind::Star) {
+                    this.advance();
+                    if rest_param.is_some() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: duplicate *rest parameter"
+                        )));
+                    }
+                    if *seen_kw {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: *rest parameter cannot follow keyword parameters"
+                        )));
+                    }
+                    let rname = match this.advance().kind {
+                        TokenKind::Ident(p) => p,
+                        other => {
+                            return Err(RubyFrontendError::new(format!(
+                                "line {line}: expected rest param name after '*', got {other:?}"
+                            )))
+                        }
+                    };
+                    *rest_param = Some(rname);
+                    if matches!(this.cur().kind, TokenKind::Comma) {
+                        this.advance();
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
                 let pname = match this.advance().kind {
                     TokenKind::Ident(p) => p,
@@ -1498,6 +2034,11 @@ impl Parser {
                             "line {line}: positional parameter '{pname}' cannot follow keyword parameter"
                         )));
                     }
+                    if rest_param.is_some() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: positional parameter '{pname}' cannot follow *rest parameter"
+                        )));
+                    }
                     let default = if matches!(this.cur().kind, TokenKind::Eq) {
                         this.advance();
                         *seen_default = true;
@@ -1529,7 +2070,9 @@ impl Parser {
                 parse_param_list(
                     self,
                     &mut params,
+                    &mut rest_param,
                     &mut kw_params,
+                    &mut kw_rest_param,
                     &mut block_param,
                     &mut seen_default,
                     &mut seen_kw,
@@ -1541,11 +2084,16 @@ impl Parser {
                 )));
             }
             self.advance();
-        } else if matches!(self.cur().kind, TokenKind::Ident(_) | TokenKind::Amp) {
+        } else if matches!(
+            self.cur().kind,
+            TokenKind::Ident(_) | TokenKind::Star | TokenKind::StarStar | TokenKind::Amp
+        ) {
             parse_param_list(
                 self,
                 &mut params,
+                &mut rest_param,
                 &mut kw_params,
+                &mut kw_rest_param,
                 &mut block_param,
                 &mut seen_default,
                 &mut seen_kw,
@@ -1563,7 +2111,9 @@ impl Parser {
         Ok(FnDef {
             name,
             params,
+            rest_param,
             kw_params,
+            kw_rest_param,
             block_param,
             body,
             super_target: None,
@@ -1584,7 +2134,118 @@ impl Parser {
         Ok(stmts)
     }
 
+    fn try_parse_multi_assign(&mut self) -> Result<Option<Stmt>, RubyFrontendError> {
+        let saved = self.pos;
+        let mut targets = Vec::new();
+        let mut splat_count = 0usize;
+        loop {
+            let target = match self.cur().kind.clone() {
+                TokenKind::Star => {
+                    self.advance();
+                    splat_count += 1;
+                    match self.cur().kind.clone() {
+                        TokenKind::Ident(n) => {
+                            self.advance();
+                            if n == "_" {
+                                AssignTarget::SplatDiscard
+                            } else {
+                                AssignTarget::SplatLocal(n)
+                            }
+                        }
+                        TokenKind::Ivar(n) => {
+                            self.advance();
+                            AssignTarget::SplatIvar(n)
+                        }
+                        _ => {
+                            self.pos = saved;
+                            return Ok(None);
+                        }
+                    }
+                }
+                TokenKind::Ident(n) => {
+                    self.advance();
+                    if n == "_" {
+                        AssignTarget::Discard
+                    } else {
+                        AssignTarget::Local(n)
+                    }
+                }
+                TokenKind::Ivar(n) => {
+                    self.advance();
+                    AssignTarget::Ivar(n)
+                }
+                _ => {
+                    self.pos = saved;
+                    return Ok(None);
+                }
+            };
+            targets.push(target);
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.advance();
+                if matches!(self.cur().kind, TokenKind::Eq) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if !matches!(self.cur().kind, TokenKind::Eq) || (targets.len() < 2 && splat_count == 0) {
+            self.pos = saved;
+            return Ok(None);
+        }
+        if splat_count > 1 {
+            return Err(RubyFrontendError::new(format!(
+                "line {}: multiple splat targets in multi-assignment",
+                self.cur().line
+            )));
+        }
+        self.advance(); // consume '='
+        let mut values = Vec::new();
+        loop {
+            values.push(self.parse_expr()?);
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(Some(Stmt::MultiAssign { targets, values }))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, RubyFrontendError> {
+        let stmt = if matches!(
+            self.cur().kind,
+            TokenKind::Ident(_) | TokenKind::Ivar(_) | TokenKind::Star
+        ) {
+            if let Some(ma) = self.try_parse_multi_assign()? {
+                ma
+            } else {
+                self.parse_stmt_inner()?
+            }
+        } else {
+            self.parse_stmt_inner()?
+        };
+        let stmt = if matches!(self.cur().kind, TokenKind::KwIf | TokenKind::KwUnless) {
+            let is_unless = matches!(self.advance().kind, TokenKind::KwUnless);
+            let raw_cond = self.parse_expr()?;
+            let cond = if is_unless {
+                Expr::Unary(UnaryOp::Not, Box::new(raw_cond))
+            } else {
+                raw_cond
+            };
+            Stmt::If {
+                cond,
+                then_body: vec![stmt],
+                else_body: Vec::new(),
+            }
+        } else {
+            stmt
+        };
+        self.expect_stmt_end()?;
+        Ok(stmt)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, RubyFrontendError> {
         let stmt = match &self.cur().kind {
             TokenKind::KwIf => self.parse_if(false)?,
             TokenKind::KwUnless => self.parse_if(true)?,
@@ -1843,23 +2504,6 @@ impl Parser {
                 }
             }
         };
-        let stmt = if matches!(self.cur().kind, TokenKind::KwIf | TokenKind::KwUnless) {
-            let is_unless = matches!(self.advance().kind, TokenKind::KwUnless);
-            let raw_cond = self.parse_expr()?;
-            let cond = if is_unless {
-                Expr::Unary(UnaryOp::Not, Box::new(raw_cond))
-            } else {
-                raw_cond
-            };
-            Stmt::If {
-                cond,
-                then_body: vec![stmt],
-                else_body: Vec::new(),
-            }
-        } else {
-            stmt
-        };
-        self.expect_stmt_end()?;
         Ok(stmt)
     }
 
@@ -2137,6 +2781,8 @@ impl Parser {
             let op = match self.cur().kind {
                 TokenKind::EqEq => BinOp::Eq,
                 TokenKind::NotEq => BinOp::Ne,
+                TokenKind::EqTilde => BinOp::Match,
+                TokenKind::BangTilde => BinOp::NotMatch,
                 _ => break,
             };
             self.advance();
@@ -2233,7 +2879,19 @@ impl Parser {
                     block_arg = Some(Box::new(self.parse_expr()?));
                     break;
                 }
-                if matches!(self.cur().kind, TokenKind::Ident(_))
+                if matches!(self.cur().kind, TokenKind::StarStar) {
+                    self.advance();
+                    let kv = self.parse_expr()?;
+                    kw_args.push(("**".to_string(), Expr::DoubleSplat(Box::new(kv))));
+                } else if matches!(self.cur().kind, TokenKind::Star) {
+                    if !kw_args.is_empty() {
+                        return Err(RubyFrontendError::new(format!(
+                            "line {line}: splat positional argument cannot follow keyword arguments"
+                        )));
+                    }
+                    self.advance();
+                    args.push(Expr::Splat(Box::new(self.parse_expr()?)));
+                } else if matches!(self.cur().kind, TokenKind::Ident(_))
                     && matches!(self.peek(1), TokenKind::Colon)
                 {
                     let TokenKind::Ident(kname) = self.advance().kind else {
@@ -2276,6 +2934,7 @@ impl Parser {
         self.advance(); // consume '{' or 'do'
         self.skip_newlines();
         let mut params = Vec::new();
+        let mut rest_param: Option<String> = None;
         if matches!(self.cur().kind, TokenKind::OrOr) {
             self.advance();
             self.skip_newlines();
@@ -2284,6 +2943,24 @@ impl Parser {
             let mut seen_default = false;
             if !matches!(self.cur().kind, TokenKind::Pipe) {
                 loop {
+                    if matches!(self.cur().kind, TokenKind::Star) {
+                        self.advance();
+                        let rname = match self.advance().kind {
+                            TokenKind::Ident(name) => name,
+                            other => {
+                                return Err(RubyFrontendError::new(format!(
+                                    "line {line}: expected rest block parameter name, got {other:?}"
+                                )))
+                            }
+                        };
+                        rest_param = Some(rname);
+                        if matches!(self.cur().kind, TokenKind::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
                     let pname = match self.advance().kind {
                         TokenKind::Ident(name) => name,
                         other => {
@@ -2332,6 +3009,7 @@ impl Parser {
         self.advance();
         Ok(Some(Block {
             params,
+            rest_param,
             body,
             closure_id: None,
         }))
@@ -2341,7 +3019,8 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         loop {
             match self.cur().kind {
-                TokenKind::Dot => {
+                TokenKind::Dot | TokenKind::AmpDot => {
+                    let is_safe = matches!(self.cur().kind, TokenKind::AmpDot);
                     self.advance();
                     let line = self.cur().line;
                     if matches!(self.cur().kind, TokenKind::LParen) {
@@ -2352,13 +3031,24 @@ impl Parser {
                                 "line {line}: both block arg and actual block given"
                             )));
                         }
-                        expr = Expr::MethodCall {
-                            receiver: Box::new(expr),
-                            method: "call".to_string(),
-                            args,
-                            kw_args,
-                            block,
-                            block_arg,
+                        expr = if is_safe {
+                            Expr::SafeCall {
+                                receiver: Box::new(expr),
+                                method: "call".to_string(),
+                                args,
+                                kw_args,
+                                block,
+                                block_arg,
+                            }
+                        } else {
+                            Expr::MethodCall {
+                                receiver: Box::new(expr),
+                                method: "call".to_string(),
+                                args,
+                                kw_args,
+                                block,
+                                block_arg,
+                            }
                         };
                         continue;
                     }
@@ -2368,7 +3058,8 @@ impl Parser {
                             Some(kw) => kw.to_string(),
                             None => {
                                 return Err(RubyFrontendError::new(format!(
-                                    "line {line}: expected method name after '.', got {other:?}"
+                                    "line {line}: expected method name after '{}', got {other:?}",
+                                    if is_safe { "&." } else { "." }
                                 )))
                             }
                         },
@@ -2385,7 +3076,7 @@ impl Parser {
                             "line {line}: both block arg and actual block given"
                         )));
                     }
-                    if method == "new" {
+                    if !is_safe && method == "new" {
                         match &expr {
                             Expr::Const(name) | Expr::Var(name) if name == "Proc" => {
                                 let Some(blk) = block else {
@@ -2400,6 +3091,8 @@ impl Parser {
                                 }
                                 expr = Expr::Lambda {
                                     params: blk.params,
+                                    rest_param: blk.rest_param,
+                                    kw_rest_param: None,
                                     body: blk.body,
                                     closure_id: 0,
                                 };
@@ -2420,13 +3113,24 @@ impl Parser {
                             _ => {}
                         }
                     }
-                    expr = Expr::MethodCall {
-                        receiver: Box::new(expr),
-                        method,
-                        args,
-                        kw_args,
-                        block,
-                        block_arg,
+                    expr = if is_safe {
+                        Expr::SafeCall {
+                            receiver: Box::new(expr),
+                            method,
+                            args,
+                            kw_args,
+                            block,
+                            block_arg,
+                        }
+                    } else {
+                        Expr::MethodCall {
+                            receiver: Box::new(expr),
+                            method,
+                            args,
+                            kw_args,
+                            block,
+                            block_arg,
+                        }
                     };
                 }
                 TokenKind::LBracket => {
@@ -2494,6 +3198,7 @@ impl Parser {
             TokenKind::KwSelf => Ok(Expr::SelfRef),
             TokenKind::Sym(s) => Ok(Expr::Sym(s)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
+            TokenKind::Regex(pattern, flags) => Ok(Expr::Regex { pattern, flags }),
             TokenKind::Ivar(s) => Ok(Expr::Ivar(s)),
             TokenKind::Const(mut c) => {
                 while matches!(self.cur().kind, TokenKind::ColonColon) {
@@ -2516,11 +3221,49 @@ impl Parser {
             TokenKind::ThinArrow => {
                 let line = tok.line;
                 let mut params = Vec::new();
+                let mut rest_param: Option<String> = None;
+                let mut kw_rest_param: Option<String> = None;
                 if matches!(self.cur().kind, TokenKind::LParen) {
                     self.advance();
                     let mut seen_default = false;
                     if !matches!(self.cur().kind, TokenKind::RParen) {
                         loop {
+                            if matches!(self.cur().kind, TokenKind::StarStar) {
+                                self.advance();
+                                let kname = match self.advance().kind {
+                                    TokenKind::Ident(p) => p,
+                                    other => {
+                                        return Err(RubyFrontendError::new(format!(
+                                            "line {line}: expected kwrest lambda param, got {other:?}"
+                                        )))
+                                    }
+                                };
+                                kw_rest_param = Some(kname);
+                                if matches!(self.cur().kind, TokenKind::Comma) {
+                                    self.advance();
+                                    continue;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if matches!(self.cur().kind, TokenKind::Star) {
+                                self.advance();
+                                let rname = match self.advance().kind {
+                                    TokenKind::Ident(p) => p,
+                                    other => {
+                                        return Err(RubyFrontendError::new(format!(
+                                            "line {line}: expected rest lambda param, got {other:?}"
+                                        )))
+                                    }
+                                };
+                                rest_param = Some(rname);
+                                if matches!(self.cur().kind, TokenKind::Comma) {
+                                    self.advance();
+                                    continue;
+                                } else {
+                                    break;
+                                }
+                            }
                             let pname = match self.advance().kind {
                                 TokenKind::Ident(p) => p,
                                 other => {
@@ -2558,15 +3301,33 @@ impl Parser {
                         )));
                     }
                     self.advance();
-                } else if matches!(self.cur().kind, TokenKind::Ident(_)) {
+                } else if matches!(self.cur().kind, TokenKind::Ident(_) | TokenKind::Star | TokenKind::StarStar) {
                     loop {
-                        let TokenKind::Ident(pname) = self.advance().kind else {
-                            unreachable!();
-                        };
-                        params.push(ParamSpec {
-                            name: pname,
-                            default: None,
-                        });
+                        if matches!(self.cur().kind, TokenKind::StarStar) {
+                            self.advance();
+                            let TokenKind::Ident(kname) = self.advance().kind else {
+                                return Err(RubyFrontendError::new(format!(
+                                    "line {line}: expected kwrest lambda param"
+                                )));
+                            };
+                            kw_rest_param = Some(kname);
+                        } else if matches!(self.cur().kind, TokenKind::Star) {
+                            self.advance();
+                            let TokenKind::Ident(rname) = self.advance().kind else {
+                                return Err(RubyFrontendError::new(format!(
+                                    "line {line}: expected rest lambda param"
+                                )));
+                            };
+                            rest_param = Some(rname);
+                        } else {
+                            let TokenKind::Ident(pname) = self.advance().kind else {
+                                unreachable!();
+                            };
+                            params.push(ParamSpec {
+                                name: pname,
+                                default: None,
+                            });
+                        }
                         if matches!(self.cur().kind, TokenKind::Comma) {
                             self.advance();
                         } else {
@@ -2579,16 +3340,19 @@ impl Parser {
                         "line {line}: expected '{{ ... }}' or 'do ... end' body after '->'"
                     )));
                 };
-                if !blk.params.is_empty() {
-                    if !params.is_empty() {
+                if !blk.params.is_empty() || blk.rest_param.is_some() {
+                    if !params.is_empty() || rest_param.is_some() {
                         return Err(RubyFrontendError::new(format!(
                             "line {line}: duplicate parameter list in '->' lambda"
                         )));
                     }
                     params = blk.params;
+                    rest_param = blk.rest_param;
                 }
                 Ok(Expr::Lambda {
                     params,
+                    rest_param,
+                    kw_rest_param,
                     body: blk.body,
                     closure_id: 0,
                 })
@@ -2671,6 +3435,8 @@ impl Parser {
                     let blk = self.parse_block_expr()?.unwrap();
                     return Ok(Expr::Lambda {
                         params: blk.params,
+                        rest_param: blk.rest_param,
+                        kw_rest_param: None,
                         body: blk.body,
                         closure_id: 0,
                     });
@@ -2719,7 +3485,12 @@ impl Parser {
                 let mut items = Vec::new();
                 if !matches!(self.cur().kind, TokenKind::RBracket) {
                     loop {
-                        items.push(self.parse_expr()?);
+                        if matches!(self.cur().kind, TokenKind::Star) {
+                            self.advance();
+                            items.push(Expr::Splat(Box::new(self.parse_expr()?)));
+                        } else {
+                            items.push(self.parse_expr()?);
+                        }
                         if matches!(self.cur().kind, TokenKind::Comma) {
                             self.advance();
                             if matches!(self.cur().kind, TokenKind::RBracket) {
@@ -2745,7 +3516,11 @@ impl Parser {
                 if !matches!(self.cur().kind, TokenKind::RBrace) {
                     loop {
                         self.skip_newlines();
-                        let (k, v) = if matches!(self.cur().kind, TokenKind::Ident(_))
+                        let (k, v) = if matches!(self.cur().kind, TokenKind::StarStar) {
+                            self.advance();
+                            let h = self.parse_expr()?;
+                            (Expr::DoubleSplat(Box::new(h)), Expr::Nil)
+                        } else if matches!(self.cur().kind, TokenKind::Ident(_))
                             && matches!(self.peek(1), TokenKind::Colon)
                         {
                             let key_name = match self.advance().kind {
@@ -2874,6 +3649,14 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             kw_args,
             block,
             block_arg,
+        }
+        | Expr::SafeCall {
+            receiver,
+            method,
+            args,
+            kw_args,
+            block,
+            block_arg,
         } => {
             if let Expr::Const(cls) = receiver.as_ref() {
                 if cls == "JSON" && args.len() == 1 {
@@ -2881,6 +3664,40 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                         acc.push(("json_parse".to_string(), intern_symbol("json_parse")));
                     } else if method == "generate" {
                         acc.push(("json_generate".to_string(), intern_symbol("json_generate")));
+                    }
+                } else if cls == "File" {
+                    let nif = match method.as_str() {
+                        "read" => Some("fs_read"),
+                        "write" => Some("fs_write"),
+                        "append" => Some("fs_append"),
+                        "exist?" | "exists?" => Some("fs_exists"),
+                        "delete" => Some("fs_delete"),
+                        "stat" => Some("fs_stat"),
+                        _ => None,
+                    };
+                    if let Some(nn) = nif {
+                        acc.push((nn.to_string(), intern_symbol(nn)));
+                    }
+                } else if cls == "Dir" {
+                    let nif = match method.as_str() {
+                        "entries" => Some("dir_entries"),
+                        "mkdir" | "mkdir_p" => Some("dir_mkdir_p"),
+                        "rmdir" => Some("dir_rmdir"),
+                        _ => None,
+                    };
+                    if let Some(nn) = nif {
+                        acc.push((nn.to_string(), intern_symbol(nn)));
+                    }
+                } else if cls == "Time" {
+                    let nif = match method.as_str() {
+                        "now" | "now_f" => Some("time_now_f"),
+                        "now_ms" => Some("time_now_ms"),
+                        "monotonic_ms" => Some("time_monotonic_ms"),
+                        "monotonic_ns" => Some("time_monotonic_ns"),
+                        _ => None,
+                    };
+                    if let Some(nn) = nif {
+                        acc.push((nn.to_string(), intern_symbol(nn)));
                     }
                 }
             }
@@ -2905,6 +3722,11 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
                     | "start_with?"
                     | "end_with?"
                     | "gsub"
+                    | "sub"
+                    | "match"
+                    | "match?"
+                    | "scan"
+                    | "source"
                     | "to_i"
                     | "to_f"
                     | "to_a"
@@ -2981,6 +3803,12 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
         Expr::Range { start, end, .. } => {
             collect_symbols_in_expr(start, acc);
             collect_symbols_in_expr(end, acc);
+        }
+        Expr::Regex { pattern, .. } => {
+            acc.push((pattern.clone(), intern_symbol(pattern)));
+        }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => {
+            collect_symbols_in_expr(inner, acc);
         }
         Expr::Super {
             explicit_args,
@@ -3059,6 +3887,16 @@ fn collect_symbols_in_stmts(stmts: &[Stmt], acc: &mut Vec<(String, u32)>) {
             | Stmt::OrAssign { value, .. }
             | Stmt::AndAssign { value, .. } => {
                 collect_symbols_in_expr(value, acc);
+            }
+            Stmt::MultiAssign { targets, values } => {
+                for t in targets {
+                    if let AssignTarget::Ivar(n) | AssignTarget::SplatIvar(n) = t {
+                        acc.push((n.clone(), intern_symbol(n)));
+                    }
+                }
+                for v in values {
+                    collect_symbols_in_expr(v, acc);
+                }
             }
             Stmt::IvarAssign { name, value }
             | Stmt::IvarCompoundAssign { name, value, .. }
@@ -3280,6 +4118,14 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
             block,
             block_arg,
             ..
+        }
+        | Expr::SafeCall {
+            receiver,
+            args,
+            kw_args,
+            block,
+            block_arg,
+            ..
         } => {
             collect_ivars_in_expr(receiver, seen, out);
             for a in args {
@@ -3320,6 +4166,10 @@ fn collect_ivars_in_expr(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<
             collect_ivars_in_expr(start, seen, out);
             collect_ivars_in_expr(end, seen, out);
         }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => {
+            collect_ivars_in_expr(inner, seen, out);
+        }
+        Expr::Regex { .. } => {}
         Expr::Lambda { body, .. } => collect_ivars_in_stmts(body, seen, out),
         Expr::NewObject { args, kw_args, .. } => {
             for a in args {
@@ -3386,6 +4236,18 @@ fn collect_ivars_in_stmts(stmts: &[Stmt], seen: &mut HashSet<String>, out: &mut 
                     out.push(name.clone());
                 }
                 collect_ivars_in_expr(value, seen, out);
+            }
+            Stmt::MultiAssign { targets, values } => {
+                for t in targets {
+                    if let AssignTarget::Ivar(n) | AssignTarget::SplatIvar(n) = t {
+                        if seen.insert(n.clone()) {
+                            out.push(n.clone());
+                        }
+                    }
+                }
+                for v in values {
+                    collect_ivars_in_expr(v, seen, out);
+                }
             }
             Stmt::Assign { value, .. }
             | Stmt::CompoundAssign { value, .. }
@@ -3570,6 +4432,10 @@ impl<'a> KnownIntScan<'a> {
                 self.scan_expr(start, assigned);
                 self.scan_expr(end, assigned);
             }
+            Expr::Splat(inner) | Expr::DoubleSplat(inner) => {
+                self.scan_expr(inner, assigned);
+            }
+            Expr::Regex { .. } => {}
             Expr::Call {
                 args,
                 kw_args,
@@ -3595,6 +4461,14 @@ impl<'a> KnownIntScan<'a> {
                 }
             }
             Expr::MethodCall {
+                receiver,
+                args,
+                kw_args,
+                block,
+                block_arg,
+                ..
+            }
+            | Expr::SafeCall {
                 receiver,
                 args,
                 kw_args,
@@ -3727,6 +4601,16 @@ impl<'a> KnownIntScan<'a> {
                     self.assigns.push((name.clone(), value, None));
                     if !self.excluded.contains(name) {
                         assigned.insert(name.clone());
+                    }
+                }
+                Stmt::MultiAssign { targets, values } => {
+                    for v in values {
+                        self.scan_expr(v, assigned);
+                    }
+                    for t in targets {
+                        if let AssignTarget::Local(n) | AssignTarget::SplatLocal(n) = t {
+                            self.bad.insert(n.clone());
+                        }
                     }
                 }
                 Stmt::CompoundAssign { name, op, value } => {
@@ -3958,7 +4842,9 @@ fn compute_program_salt(
 struct FnSig {
     slot: SlotId,
     params: Vec<ParamSpec>,
+    has_rest: bool,
     kw_params: Vec<KwParamSpec>,
+    has_kw_rest: bool,
     is_coroutine: bool,
 }
 
@@ -3973,30 +4859,42 @@ impl FnSig {
         self.params.len()
     }
     fn accepts_call(&self, pos_count: usize, kw_names: &[&str]) -> bool {
-        if !self.kw_params.is_empty() {
+        if self.has_rest {
+            if pos_count < self.min_args() {
+                return false;
+            }
+        } else if !self.kw_params.is_empty() || self.has_kw_rest {
             if pos_count < self.min_args() || pos_count > self.max_args() {
                 return false;
             }
+        } else if kw_names.is_empty() {
+            return pos_count >= self.min_args() && pos_count <= self.max_args();
+        } else {
+            let eff = pos_count + 1;
+            return eff >= self.min_args() && eff <= self.max_args();
+        }
+        if !self.kw_params.is_empty() || self.has_kw_rest {
             for (i, &k) in kw_names.iter().enumerate() {
+                if k == "**" {
+                    continue;
+                }
                 if kw_names[..i].contains(&k) {
                     return false;
                 }
-                if !self.kw_params.iter().any(|kp| kp.name == k) {
+                if !self.has_kw_rest && !self.kw_params.iter().any(|kp| kp.name == k) {
                     return false;
                 }
             }
             for kp in &self.kw_params {
-                if kp.default.is_none() && !kw_names.contains(&kp.name.as_str()) {
+                if kp.default.is_none()
+                    && !kw_names.contains(&kp.name.as_str())
+                    && !kw_names.contains(&"**")
+                {
                     return false;
                 }
             }
-            true
-        } else if kw_names.is_empty() {
-            pos_count >= self.min_args() && pos_count <= self.max_args()
-        } else {
-            let eff = pos_count + 1;
-            eff >= self.min_args() && eff <= self.max_args()
         }
+        true
     }
 }
 
@@ -4004,6 +4902,8 @@ impl FnSig {
 struct ClosurePlan {
     id: usize,
     params: Vec<ParamSpec>,
+    rest_param: Option<String>,
+    kw_rest_param: Option<String>,
     body: Vec<Stmt>,
     current_class: Option<String>,
     in_class_method: bool,
@@ -4037,6 +4937,7 @@ fn stmt_contains_closure(stmt: &Stmt) -> bool {
         | Stmt::Raise(value)
         | Stmt::Return(Some(value))
         | Stmt::Expr(value) => expr_contains_closure(value),
+        Stmt::MultiAssign { values, .. } => values.iter().any(expr_contains_closure),
         Stmt::IndexAssign { target, key, value }
         | Stmt::IndexOrAssign { target, key, value }
         | Stmt::IndexAndAssign { target, key, value } => {
@@ -4078,6 +4979,8 @@ fn expr_contains_closure(expr: &Expr) -> bool {
         Expr::Range { start, end, .. } => {
             expr_contains_closure(start) || expr_contains_closure(end)
         }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => expr_contains_closure(inner),
+        Expr::Regex { .. } => false,
         Expr::Call {
             args,
             kw_args,
@@ -4091,6 +4994,14 @@ fn expr_contains_closure(expr: &Expr) -> bool {
                 || block_arg.as_deref().is_some_and(expr_contains_closure)
         }
         Expr::MethodCall {
+            receiver,
+            args,
+            kw_args,
+            block,
+            block_arg,
+            ..
+        }
+        | Expr::SafeCall {
             receiver,
             args,
             kw_args,
@@ -4201,6 +5112,7 @@ fn stmt_contains_receive(stmt: &Stmt) -> bool {
         | Stmt::Raise(value)
         | Stmt::Return(Some(value))
         | Stmt::Expr(value) => expr_contains_receive(value),
+        Stmt::MultiAssign { values, .. } => values.iter().any(expr_contains_receive),
         Stmt::IndexAssign { target, key, value }
         | Stmt::IndexOrAssign { target, key, value }
         | Stmt::IndexAndAssign { target, key, value } => {
@@ -4254,7 +5166,17 @@ fn expr_contains_receive(expr: &Expr) -> bool {
         Expr::Range { start, end, .. } => {
             expr_contains_receive(start) || expr_contains_receive(end)
         }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => expr_contains_receive(inner),
+        Expr::Regex { .. } => false,
         Expr::MethodCall {
+            receiver,
+            args,
+            kw_args,
+            block,
+            block_arg,
+            ..
+        }
+        | Expr::SafeCall {
             receiver,
             args,
             kw_args,
@@ -4369,6 +5291,8 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_all_locals_in_expr(start, out);
             collect_all_locals_in_expr(end, out);
         }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => collect_all_locals_in_expr(inner, out),
+        Expr::Regex { .. } => {}
         Expr::Call {
             args,
             kw_args,
@@ -4386,6 +5310,13 @@ fn collect_all_locals_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::MethodCall {
+            receiver,
+            args,
+            kw_args,
+            block_arg,
+            ..
+        }
+        | Expr::SafeCall {
             receiver,
             args,
             kw_args,
@@ -4489,6 +5420,16 @@ fn collect_all_locals_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             | Stmt::AndAssign { name, value } => {
                 out.insert(name.clone());
                 collect_all_locals_in_expr(value, out);
+            }
+            Stmt::MultiAssign { targets, values } => {
+                for t in targets {
+                    if let AssignTarget::Local(n) | AssignTarget::SplatLocal(n) = t {
+                        out.insert(n.clone());
+                    }
+                }
+                for v in values {
+                    collect_all_locals_in_expr(v, out);
+                }
             }
             Stmt::IvarAssign { value, .. }
             | Stmt::IvarCompoundAssign { value, .. }
@@ -4642,6 +5583,13 @@ impl ReceiveHoister {
                         value: v,
                     });
                 }
+            }
+            Stmt::MultiAssign { targets, values } => {
+                let hvals = self.hoist_list_prefix(values, out);
+                out.push(Stmt::MultiAssign {
+                    targets: targets.clone(),
+                    values: hvals,
+                });
             }
             Stmt::CompoundAssign { name, op, value } => {
                 let lhs = self.bind_tmp(Expr::Var(name.clone()), out);
@@ -5033,6 +5981,9 @@ impl ReceiveHoister {
                     exclusive: *exclusive,
                 }
             }
+            Expr::Splat(inner) => Expr::Splat(Box::new(self.hoist_expr(inner, out))),
+            Expr::DoubleSplat(inner) => Expr::DoubleSplat(Box::new(self.hoist_expr(inner, out))),
+            Expr::Regex { .. } => expr.clone(),
             Expr::Array(items) => Expr::Array(self.hoist_list_prefix(items, out)),
             Expr::Yield(items) => Expr::Yield(self.hoist_list_prefix(items, out)),
             Expr::Hash(entries) => {
@@ -5129,6 +6080,41 @@ impl ReceiveHoister {
                     .zip(hkw_vals)
                     .collect();
                 Expr::MethodCall {
+                    receiver: hrecv,
+                    method: method.clone(),
+                    args: hseq,
+                    kw_args: hkw,
+                    block: block.clone(),
+                    block_arg: hba,
+                }
+            }
+            Expr::SafeCall {
+                receiver,
+                method,
+                args,
+                kw_args,
+                block,
+                block_arg,
+            } => {
+                let mut seq = Vec::with_capacity(args.len() + kw_args.len() + 2);
+                seq.push((**receiver).clone());
+                seq.extend_from_slice(args);
+                for (_, v) in kw_args {
+                    seq.push(v.clone());
+                }
+                if let Some(ba) = block_arg {
+                    seq.push((**ba).clone());
+                }
+                let mut hseq = self.hoist_list_prefix(&seq, out);
+                let hba = block_arg.as_ref().map(|_| Box::new(hseq.pop().unwrap()));
+                let hrecv = Box::new(hseq.remove(0));
+                let hkw_vals = hseq.split_off(args.len());
+                let hkw = kw_args
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .zip(hkw_vals)
+                    .collect();
+                Expr::SafeCall {
                     receiver: hrecv,
                     method: method.clone(),
                     args: hseq,
@@ -5280,6 +6266,10 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             pre_collect_assigned_in_expr(start, out);
             pre_collect_assigned_in_expr(end, out);
         }
+        Expr::Splat(inner) | Expr::DoubleSplat(inner) => {
+            pre_collect_assigned_in_expr(inner, out);
+        }
+        Expr::Regex { .. } => {}
         Expr::Call {
             args,
             kw_args,
@@ -5315,6 +6305,24 @@ fn pre_collect_assigned_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 if should_inline_iter_block(method, args, kw_args, blk, block_arg.as_deref()) {
                     pre_collect_assigned_in_stmts(&blk.body, out);
                 }
+            }
+            if let Some(ba) = block_arg {
+                pre_collect_assigned_in_expr(ba, out);
+            }
+        }
+        Expr::SafeCall {
+            receiver,
+            args,
+            kw_args,
+            block_arg,
+            ..
+        } => {
+            pre_collect_assigned_in_expr(receiver, out);
+            for a in args {
+                pre_collect_assigned_in_expr(a, out);
+            }
+            for (_, v) in kw_args {
+                pre_collect_assigned_in_expr(v, out);
             }
             if let Some(ba) = block_arg {
                 pre_collect_assigned_in_expr(ba, out);
@@ -5406,6 +6414,16 @@ fn pre_collect_assigned_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             | Stmt::AndAssign { name, value } => {
                 out.insert(name.clone());
                 pre_collect_assigned_in_expr(value, out);
+            }
+            Stmt::MultiAssign { targets, values } => {
+                for t in targets {
+                    if let AssignTarget::Local(n) | AssignTarget::SplatLocal(n) = t {
+                        out.insert(n.clone());
+                    }
+                }
+                for v in values {
+                    pre_collect_assigned_in_expr(v, out);
+                }
             }
             Stmt::IvarAssign { value, .. }
             | Stmt::IvarCompoundAssign { value, .. }
@@ -5511,6 +6529,28 @@ impl<'a> ClosureAnalyzer<'a> {
                         .insert(name.clone());
                 }
             }
+            Stmt::MultiAssign { targets, values } => {
+                for v in values {
+                    self.analyze_expr(v);
+                }
+                for t in targets {
+                    match t {
+                        AssignTarget::Local(name) | AssignTarget::SplatLocal(name) => {
+                            if self.is_owned_in_ancestor(name).is_some() {
+                                self.note_var_use(name);
+                            } else {
+                                self.scopes
+                                    .last_mut()
+                                    .unwrap()
+                                    .owned_vars
+                                    .insert(name.clone());
+                            }
+                        }
+                        AssignTarget::Ivar(_) | AssignTarget::SplatIvar(_) => self.note_self_use(),
+                        AssignTarget::Discard | AssignTarget::SplatDiscard => {}
+                    }
+                }
+            }
             Stmt::IvarAssign { value, .. }
             | Stmt::IvarCompoundAssign { value, .. }
             | Stmt::IvarOrAssign { value, .. }
@@ -5552,7 +6592,13 @@ impl<'a> ClosureAnalyzer<'a> {
         }
     }
 
-    fn analyze_closure(&mut self, params: &mut [ParamSpec], body: &mut [Stmt]) -> usize {
+    fn analyze_closure(
+        &mut self,
+        params: &mut [ParamSpec],
+        rest_param: Option<String>,
+        kw_rest_param: Option<String>,
+        body: &mut [Stmt],
+    ) -> usize {
         for p in params.iter_mut() {
             if let Some(d) = &mut p.default {
                 self.analyze_expr(d);
@@ -5563,6 +6609,12 @@ impl<'a> ClosureAnalyzer<'a> {
         let mut owned = HashSet::new();
         for p in params.iter() {
             owned.insert(p.name.clone());
+        }
+        if let Some(r) = &rest_param {
+            owned.insert(r.clone());
+        }
+        if let Some(k) = &kw_rest_param {
+            owned.insert(k.clone());
         }
         let mut assigned = HashSet::new();
         pre_collect_assigned_in_stmts(body, &mut assigned);
@@ -5581,6 +6633,8 @@ impl<'a> ClosureAnalyzer<'a> {
         self.closures.push(ClosurePlan {
             id: cid,
             params: Vec::new(),
+            rest_param: None,
+            kw_rest_param: None,
             body: Vec::new(),
             current_class: current_class.clone(),
             in_class_method,
@@ -5599,6 +6653,8 @@ impl<'a> ClosureAnalyzer<'a> {
         let frame = self.scopes.pop().unwrap();
         let plan = &mut self.closures[cid];
         plan.params = params.to_vec();
+        plan.rest_param = rest_param;
+        plan.kw_rest_param = kw_rest_param;
         plan.body = body.to_vec();
         plan.captures = frame.captures;
         plan.boxed_vars = frame.boxed_vars;
@@ -5645,6 +6701,10 @@ impl<'a> ClosureAnalyzer<'a> {
                 self.analyze_expr(start);
                 self.analyze_expr(end);
             }
+            Expr::Splat(inner) | Expr::DoubleSplat(inner) => {
+                self.analyze_expr(inner);
+            }
+            Expr::Regex { .. } => {}
             Expr::Call {
                 name,
                 args,
@@ -5673,7 +6733,12 @@ impl<'a> ClosureAnalyzer<'a> {
                     self.analyze_expr(ba);
                 }
                 if let Some(blk) = block {
-                    let cid = self.analyze_closure(&mut blk.params, &mut blk.body);
+                    let cid = self.analyze_closure(
+                        &mut blk.params,
+                        blk.rest_param.clone(),
+                        None,
+                        &mut blk.body,
+                    );
                     blk.closure_id = Some(cid);
                 }
             }
@@ -5711,9 +6776,42 @@ impl<'a> ClosureAnalyzer<'a> {
                             }
                         }
                     } else {
-                        let cid = self.analyze_closure(&mut blk.params, &mut blk.body);
+                        let cid = self.analyze_closure(
+                            &mut blk.params,
+                            blk.rest_param.clone(),
+                            None,
+                            &mut blk.body,
+                        );
                         blk.closure_id = Some(cid);
                     }
+                }
+            }
+            Expr::SafeCall {
+                receiver,
+                args,
+                kw_args,
+                block,
+                block_arg,
+                ..
+            } => {
+                self.analyze_expr(receiver);
+                for a in args.iter_mut() {
+                    self.analyze_expr(a);
+                }
+                for (_, v) in kw_args.iter_mut() {
+                    self.analyze_expr(v);
+                }
+                if let Some(ba) = block_arg {
+                    self.analyze_expr(ba);
+                }
+                if let Some(blk) = block {
+                    let cid = self.analyze_closure(
+                        &mut blk.params,
+                        blk.rest_param.clone(),
+                        None,
+                        &mut blk.body,
+                    );
+                    blk.closure_id = Some(cid);
                 }
             }
             Expr::Super {
@@ -5735,16 +6833,28 @@ impl<'a> ClosureAnalyzer<'a> {
                     self.analyze_expr(ba);
                 }
                 if let Some(blk) = block {
-                    let cid = self.analyze_closure(&mut blk.params, &mut blk.body);
+                    let cid = self.analyze_closure(
+                        &mut blk.params,
+                        blk.rest_param.clone(),
+                        None,
+                        &mut blk.body,
+                    );
                     blk.closure_id = Some(cid);
                 }
             }
             Expr::Lambda {
                 params,
+                rest_param,
+                kw_rest_param,
                 body,
                 closure_id,
             } => {
-                let cid = self.analyze_closure(params, body);
+                let cid = self.analyze_closure(
+                    params,
+                    rest_param.clone(),
+                    kw_rest_param.clone(),
+                    body,
+                );
                 *closure_id = cid;
             }
             Expr::NewObject { args, kw_args, .. } => {
@@ -6007,7 +7117,9 @@ fn build_slot_layout(
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
+                has_rest: m.rest_param.is_some(),
                 kw_params: m.kw_params.clone(),
+                has_kw_rest: m.kw_rest_param.is_some(),
                 is_coroutine: stmts_contain_receive(&m.body),
             };
             class_sigs.insert((c.name.clone(), m.name.clone()), sig.clone());
@@ -6032,7 +7144,9 @@ fn build_slot_layout(
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
+                has_rest: m.rest_param.is_some(),
                 kw_params: m.kw_params.clone(),
+                has_kw_rest: m.kw_rest_param.is_some(),
                 is_coroutine: stmts_contain_receive(&m.body),
             };
             class_sigs.insert((md.name.clone(), m.name.clone()), sig);
@@ -6054,7 +7168,9 @@ fn build_slot_layout(
             FnSig {
                 slot: sid,
                 params: f.params.clone(),
+                has_rest: f.rest_param.is_some(),
                 kw_params: f.kw_params.clone(),
+                has_kw_rest: f.kw_rest_param.is_some(),
                 is_coroutine: stmts_contain_receive(&f.body),
             },
         );
@@ -6077,7 +7193,9 @@ fn build_slot_layout(
                 FnSig {
                     slot: ext_sid,
                     params,
+                    has_rest: false,
                     kw_params: Vec::new(),
+                    has_kw_rest: false,
                     is_coroutine: false,
                 },
             );
@@ -6100,7 +7218,9 @@ fn build_slot_layout(
             let sig = FnSig {
                 slot: ext_sid,
                 params,
+                has_rest: false,
                 kw_params: Vec::new(),
+                has_kw_rest: false,
                 is_coroutine: false,
             };
             class_sigs.insert(key, sig.clone());
@@ -6460,6 +7580,157 @@ impl<'a> FnLowerer<'a> {
         self.b.bind_label(l_ok);
     }
 
+    fn lower_args_with_splats(
+        &mut self,
+        args: &[Expr],
+        kw_args: &[(String, Expr)],
+    ) -> Result<(VReg, Option<VReg>), RubyFrontendError> {
+        let pos_arr = self
+            .b
+            .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+        for a in args {
+            if let Expr::Splat(inner) = a {
+                let sv = self.lower_expr(inner)?;
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_EXTEND, pos_arr, sv);
+            } else {
+                let av = self.lower_expr(a)?;
+                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, pos_arr, av);
+            }
+        }
+        let kw_map = if kw_args.is_empty() {
+            None
+        } else {
+            let map = self
+                .b
+                .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
+            for (k, v) in kw_args {
+                if k == "**" {
+                    let src_expr = match v {
+                        Expr::DoubleSplat(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    let hv = self.lower_expr(src_expr)?;
+                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_MERGE, map, hv);
+                } else {
+                    let ks = self.emit_sym_imm(k);
+                    let vv = self.lower_expr(v)?;
+                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, vv, self.zero);
+                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, map, ks);
+                }
+            }
+            Some(map)
+        };
+        Ok((pos_arr, kw_map))
+    }
+
+    fn call_sig_slot_splat(
+        &mut self,
+        sig: &FnSig,
+        fixed_self: Option<VReg>,
+        pos_arr: VReg,
+        kw_map: Option<VReg>,
+        block_v: Option<VReg>,
+    ) -> Result<VReg, RubyFrontendError> {
+        let arr_len = self.b.call_helper(ACTOR_HELPER_LEN, pos_arr, self.zero);
+        let v_undef = self.b.const_i64(RED_UNDEF);
+        let mut all_params = Vec::with_capacity(
+            sig.params.len()
+                + usize::from(sig.has_rest)
+                + sig.kw_params.len()
+                + usize::from(sig.has_kw_rest),
+        );
+        for i in 0..sig.params.len() {
+            let idx_v = self.b.const_i64(RedValue::from_int(i as i64).0);
+            let slot_v = self.b.new_vreg();
+            let l_get = self.b.new_label();
+            let l_miss = self.b.new_label();
+            let l_done = self.b.new_label();
+            self.b.branch_lt(idx_v, arr_len, l_get, l_miss);
+            self.b.bind_label(l_get);
+            let ev = self.b.call_helper(ACTOR_HELPER_ARR_GET, pos_arr, idx_v);
+            self.b.mov(slot_v, ev);
+            self.b.jump(l_done);
+            self.b.bind_label(l_miss);
+            self.b.mov(slot_v, v_undef);
+            self.b.jump(l_done);
+            self.b.bind_label(l_done);
+            all_params.push(slot_v);
+        }
+        if sig.has_rest {
+            let start_v = self
+                .b
+                .const_i64(RedValue::from_int(sig.params.len() as i64).0);
+            let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, self.nil, self.zero);
+            let rest_v = self
+                .b
+                .call_helper(ACTOR_HELPER_ARR_SLICE, pos_arr, start_v);
+            all_params.push(rest_v);
+        }
+        if !sig.kw_params.is_empty() || sig.has_kw_rest {
+            let km = if let Some(m) = kw_map {
+                m
+            } else {
+                self.b.call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero)
+            };
+            for kp in &sig.kw_params {
+                let ks = self.emit_sym_imm(&kp.name);
+                let has = self.b.call_helper(ACTOR_HELPER_HAS_KEY, km, ks);
+                let kv = self.b.new_vreg();
+                let l_hit = self.b.new_label();
+                let l_miss = self.b.new_label();
+                let l_done = self.b.new_label();
+                self.b.branch_eq(has, self.v_true, l_hit, l_miss);
+                self.b.bind_label(l_hit);
+                let got = self.b.call_helper(ACTOR_HELPER_MAP_GET, km, ks);
+                self.b.mov(kv, got);
+                self.b.jump(l_done);
+                self.b.bind_label(l_miss);
+                self.b.mov(kv, v_undef);
+                self.b.jump(l_done);
+                self.b.bind_label(l_done);
+                all_params.push(kv);
+            }
+            if sig.has_kw_rest {
+                if sig.kw_params.is_empty() {
+                    all_params.push(km);
+                } else {
+                    let rest_m = self
+                        .b
+                        .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
+                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_MERGE, rest_m, km);
+                    for kp in &sig.kw_params {
+                        let ks = self.emit_sym_imm(&kp.name);
+                        let _ = self.b.call_helper(ACTOR_HELPER_MAP_DELETE, rest_m, ks);
+                    }
+                    all_params.push(rest_m);
+                }
+            }
+        }
+        let (a0, a1, extra_start) = if let Some(sv) = fixed_self {
+            let arg1 = all_params.first().copied().unwrap_or(self.nil);
+            (sv, arg1, 1usize)
+        } else {
+            let arg0 = all_params.first().copied().unwrap_or(self.nil);
+            let arg1 = all_params.get(1).copied().unwrap_or(self.nil);
+            (arg0, arg1, 2usize)
+        };
+        if all_params.len() > extra_start {
+            for &extra in all_params[extra_start..].iter().rev() {
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, extra, self.zero);
+            }
+        }
+        let blk_arg = block_v.unwrap_or(self.nil);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_BLOCK_PUSH, blk_arg, self.zero);
+        let res = self.b.call_slot(sig.slot, a0, a1);
+        let _ = self
+            .b
+            .call_helper(ACTOR_HELPER_BLOCK_POP, self.zero, self.zero);
+        self.emit_unwind_check();
+        Ok(res)
+    }
+
     fn call_sig_slot(
         &mut self,
         label: &str,
@@ -6476,9 +7747,103 @@ impl<'a> FnLowerer<'a> {
         }
         let min_a = sig.min_args();
         let max_a = sig.max_args();
-        let mut all_params = Vec::with_capacity(max_a + sig.kw_params.len());
+        let mut all_params = Vec::with_capacity(
+            max_a + usize::from(sig.has_rest) + sig.kw_params.len() + usize::from(sig.has_kw_rest),
+        );
 
-        if !sig.kw_params.is_empty() {
+        if sig.has_rest || sig.has_kw_rest {
+            if user_args.len() < min_a || (!sig.has_rest && user_args.len() > max_a) {
+                return Err(RubyFrontendError::new(format!(
+                    "wrong number of arguments for '{label}' (given {}, expected {}..={})",
+                    user_args.len(),
+                    min_a,
+                    if sig.has_rest { "inf".to_string() } else { max_a.to_string() }
+                )));
+            }
+            let fixed_take = user_args.len().min(max_a);
+            all_params.extend_from_slice(&user_args[..fixed_take]);
+            if all_params.len() < max_a {
+                let v_undef = self.b.const_i64(RED_UNDEF);
+                all_params.resize(max_a, v_undef);
+            }
+            if sig.has_rest {
+                let rest_arr = self
+                    .b
+                    .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                for &extra in &user_args[fixed_take..] {
+                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, rest_arr, extra);
+                }
+                all_params.push(rest_arr);
+            }
+            let mut kw_map_reg: Option<VReg> = None;
+            let mut named_kw: HashMap<&str, VReg> = HashMap::new();
+            for (k, v) in kw_args {
+                if k == "**" {
+                    let m = *kw_map_reg.get_or_insert_with(|| {
+                        self.b
+                            .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero)
+                    });
+                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_MERGE, m, *v);
+                } else if sig.kw_params.iter().any(|kp| kp.name == *k) {
+                    named_kw.insert(k.as_str(), *v);
+                } else if !sig.has_kw_rest {
+                    return Err(RubyFrontendError::new(format!(
+                        "unknown keyword argument ':{k}' for '{label}'"
+                    )));
+                }
+            }
+            if !sig.kw_params.is_empty() {
+                let v_undef = self.b.const_i64(RED_UNDEF);
+                for kp in &sig.kw_params {
+                    if let Some(&kv) = named_kw.get(kp.name.as_str()) {
+                        all_params.push(kv);
+                    } else if let Some(m) = kw_map_reg {
+                        let ks = self.emit_sym_imm(&kp.name);
+                        let has = self.b.call_helper(ACTOR_HELPER_HAS_KEY, m, ks);
+                        let kv = self.b.new_vreg();
+                        let l_hit = self.b.new_label();
+                        let l_miss = self.b.new_label();
+                        let l_done = self.b.new_label();
+                        self.b.branch_eq(has, self.v_true, l_hit, l_miss);
+                        self.b.bind_label(l_hit);
+                        let got = self.b.call_helper(ACTOR_HELPER_MAP_GET, m, ks);
+                        self.b.mov(kv, got);
+                        self.b.jump(l_done);
+                        self.b.bind_label(l_miss);
+                        self.b.mov(kv, v_undef);
+                        self.b.jump(l_done);
+                        self.b.bind_label(l_done);
+                        all_params.push(kv);
+                    } else if kp.default.is_some() {
+                        all_params.push(v_undef);
+                    } else {
+                        return Err(RubyFrontendError::new(format!(
+                            "missing required keyword ':{}' for '{label}'",
+                            kp.name
+                        )));
+                    }
+                }
+            }
+            if sig.has_kw_rest {
+                let out_m = self
+                    .b
+                    .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
+                for (k, v) in kw_args {
+                    if k == "**" {
+                        let _ = self.b.call_helper(ACTOR_HELPER_MAP_MERGE, out_m, *v);
+                    } else if !sig.kw_params.iter().any(|kp| kp.name == *k) {
+                        let ks = self.emit_sym_imm(k);
+                        let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, *v, self.zero);
+                        let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, out_m, ks);
+                    }
+                }
+                for kp in &sig.kw_params {
+                    let ks = self.emit_sym_imm(&kp.name);
+                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_DELETE, out_m, ks);
+                }
+                all_params.push(out_m);
+            }
+        } else if !sig.kw_params.is_empty() {
             if user_args.len() < min_a || user_args.len() > max_a {
                 return Err(RubyFrontendError::new(format!(
                     "wrong number of arguments for '{label}' (given {}, expected {}..={})",
@@ -6682,6 +8047,8 @@ impl<'a> FnLowerer<'a> {
             }
             Expr::Var(name) => self.var_classes.get(name).cloned(),
             Expr::NewObject { class_name, .. } => Some(class_name.clone()),
+            Expr::Regex { .. } => Some("Regexp".to_string()),
+            Expr::Lambda { .. } => Some("Proc".to_string()),
             _ => None,
         }
     }
@@ -6734,6 +8101,7 @@ impl<'a> FnLowerer<'a> {
         let before_vc = self.var_classes.clone();
         let mut branch_vcs = Vec::with_capacity(whens.len() + 1);
         let range_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_RANGE).0);
+        let regex_tag = self.b.const_i64(RedValue::from_int(RED_TYPE_REGEX).0);
 
         for (patterns, body) in whens {
             let l_match = self.b.new_label();
@@ -6742,6 +8110,8 @@ impl<'a> FnLowerer<'a> {
                 let pv = self.lower_expr(pat)?;
                 let matched = if matches!(pat, Expr::Range { .. }) {
                     self.b.call_helper(ACTOR_HELPER_INCLUDE, pv, subj_v)
+                } else if matches!(pat, Expr::Regex { .. }) {
+                    self.b.call_helper(ACTOR_HELPER_REGEX_MATCH_BOOL, subj_v, pv)
                 } else if matches!(
                     pat,
                     Expr::Int(_)
@@ -6757,12 +8127,20 @@ impl<'a> FnLowerer<'a> {
                     let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, pv, self.zero);
                     let cmp = self.b.new_vreg();
                     let l_rng = self.b.new_label();
+                    let l_not_rng = self.b.new_label();
+                    let l_re = self.b.new_label();
                     let l_eq = self.b.new_label();
                     let l_chk = self.b.new_label();
-                    self.b.branch_eq(tv, range_tag, l_rng, l_eq);
+                    self.b.branch_eq(tv, range_tag, l_rng, l_not_rng);
                     self.b.bind_label(l_rng);
                     let r_inc = self.b.call_helper(ACTOR_HELPER_INCLUDE, pv, subj_v);
                     self.b.mov(cmp, r_inc);
+                    self.b.jump(l_chk);
+                    self.b.bind_label(l_not_rng);
+                    self.b.branch_eq(tv, regex_tag, l_re, l_eq);
+                    self.b.bind_label(l_re);
+                    let r_m = self.b.call_helper(ACTOR_HELPER_REGEX_MATCH_BOOL, subj_v, pv);
+                    self.b.mov(cmp, r_m);
                     self.b.jump(l_chk);
                     self.b.bind_label(l_eq);
                     let e_eq = self.b.call_helper(ACTOR_HELPER_VAL_EQ, subj_v, pv);
@@ -6923,6 +8301,204 @@ impl<'a> FnLowerer<'a> {
                 let rv = self.lower_expr(value)?;
                 self.write_local_var(name, rv);
                 Ok(rv)
+            }
+            Stmt::MultiAssign { targets, values } => {
+                // Evaluate ALL RHS expressions into fresh temps first so swaps like `a, b = b, a` are atomic.
+                let mut rhs_regs = Vec::with_capacity(values.len());
+                for v in values {
+                    let raw = self.lower_expr(v)?;
+                    let tmp = self.b.new_vreg();
+                    self.b.mov(tmp, raw);
+                    rhs_regs.push(tmp);
+                }
+                let write_target = |this: &mut Self, t: &AssignTarget, rv: VReg| -> Result<(), RubyFrontendError> {
+                    match t {
+                        AssignTarget::Local(n) | AssignTarget::SplatLocal(n) => {
+                            this.var_classes.remove(n);
+                            this.write_local_var(n, rv);
+                        }
+                        AssignTarget::Ivar(n) | AssignTarget::SplatIvar(n) => {
+                            let self_v = *this
+                                .locals
+                                .get("self")
+                                .ok_or_else(|| RubyFrontendError::new("ivar assignment outside instance method"))?;
+                            if let Some(slot_idx) = this.current_ivar_slot(n) {
+                                let slot_v = this.b.const_i64(RedValue::from_int(slot_idx as i64).0);
+                                let _ = this.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, this.zero);
+                                let _ = this.b.call_helper(ACTOR_HELPER_OBJ_SET_SLOT, self_v, slot_v);
+                            } else {
+                                let fld = this.emit_sym_imm(n);
+                                let _ = this.b.call_helper(ACTOR_HELPER_PUSH_ARG, rv, this.zero);
+                                let _ = this.b.call_helper(ACTOR_HELPER_OBJ_SET_FIELD, self_v, fld);
+                            }
+                        }
+                        AssignTarget::Discard | AssignTarget::SplatDiscard => {}
+                    }
+                    Ok(())
+                };
+                let splat_pos = targets.iter().position(|t| {
+                    matches!(
+                        t,
+                        AssignTarget::SplatLocal(_)
+                            | AssignTarget::SplatIvar(_)
+                            | AssignTarget::SplatDiscard
+                    )
+                });
+                if rhs_regs.len() == 1 {
+                    let rhs = rhs_regs[0];
+                    let arr_tag = self
+                        .b
+                        .const_i64(RedValue::from_int(crate::value::RED_TYPE_ARRAY).0);
+                    let tv = self.b.call_helper(ACTOR_HELPER_TYPE_OF, rhs, self.zero);
+                    let l_arr = self.b.new_label();
+                    let l_scalar = self.b.new_label();
+                    let l_done = self.b.new_label();
+                    self.b.branch_eq(tv, arr_tag, l_arr, l_scalar);
+
+                    self.b.bind_label(l_arr);
+                    let len_v = self.b.call_helper(ACTOR_HELPER_LEN, rhs, self.zero);
+                    match splat_pos {
+                        None => {
+                            for (i, t) in targets.iter().enumerate() {
+                                let idx_v = self.b.const_i64(RedValue::from_int(i as i64).0);
+                                let val_v = self.b.new_vreg();
+                                let l_ok = self.b.new_label();
+                                let l_nil = self.b.new_label();
+                                let l_next = self.b.new_label();
+                                self.b.branch_lt(idx_v, len_v, l_ok, l_nil);
+                                self.b.bind_label(l_ok);
+                                let ev = self.b.call_helper(ACTOR_HELPER_ARR_GET, rhs, idx_v);
+                                self.b.mov(val_v, ev);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_nil);
+                                self.b.mov(val_v, self.nil);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_next);
+                                write_target(self, t, val_v)?;
+                            }
+                        }
+                        Some(s) => {
+                            let after = targets.len() - s - 1;
+                            for (i, t) in targets[..s].iter().enumerate() {
+                                let idx_v = self.b.const_i64(RedValue::from_int(i as i64).0);
+                                let val_v = self.b.new_vreg();
+                                let l_ok = self.b.new_label();
+                                let l_nil = self.b.new_label();
+                                let l_next = self.b.new_label();
+                                self.b.branch_lt(idx_v, len_v, l_ok, l_nil);
+                                self.b.bind_label(l_ok);
+                                let ev = self.b.call_helper(ACTOR_HELPER_ARR_GET, rhs, idx_v);
+                                self.b.mov(val_v, ev);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_nil);
+                                self.b.mov(val_v, self.nil);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_next);
+                                write_target(self, t, val_v)?;
+                            }
+                            let s_v = self.b.const_i64(RedValue::from_int(s as i64).0);
+                            let end_v = if after == 0 {
+                                self.nil
+                            } else {
+                                let after_raw = self.b.const_i64(RedValue::from_int(after as i64).0);
+                                let diff = self.b.sub(len_v, after_raw);
+                                let raw_end = self.b.add(diff, self.one_raw);
+                                let clamped = self.b.new_vreg();
+                                let l_keep = self.b.new_label();
+                                let l_clamp = self.b.new_label();
+                                let l_cdone = self.b.new_label();
+                                self.b.branch_lt(raw_end, s_v, l_clamp, l_keep);
+                                self.b.bind_label(l_clamp);
+                                self.b.mov(clamped, s_v);
+                                self.b.jump(l_cdone);
+                                self.b.bind_label(l_keep);
+                                self.b.mov(clamped, raw_end);
+                                self.b.jump(l_cdone);
+                                self.b.bind_label(l_cdone);
+                                clamped
+                            };
+                            let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, end_v, self.zero);
+                            let slice_v = self.b.call_helper(ACTOR_HELPER_ARR_SLICE, rhs, s_v);
+                            write_target(self, &targets[s], slice_v)?;
+                            for (j, t) in targets[s + 1..].iter().enumerate() {
+                                let off = (after - j) as i64;
+                                let off_raw = self.b.const_i64(RedValue::from_int(off).0);
+                                let diff = self.b.sub(len_v, off_raw);
+                                let idx_v = self.b.add(diff, self.one_raw);
+                                let val_v = self.b.new_vreg();
+                                let l_ok = self.b.new_label();
+                                let l_nil = self.b.new_label();
+                                let l_next = self.b.new_label();
+                                self.b.branch_lt(idx_v, s_v, l_nil, l_ok);
+                                self.b.bind_label(l_ok);
+                                let ev = self.b.call_helper(ACTOR_HELPER_ARR_GET, rhs, idx_v);
+                                self.b.mov(val_v, ev);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_nil);
+                                self.b.mov(val_v, self.nil);
+                                self.b.jump(l_next);
+                                self.b.bind_label(l_next);
+                                write_target(self, t, val_v)?;
+                            }
+                        }
+                    }
+                    self.b.jump(l_done);
+
+                    self.b.bind_label(l_scalar);
+                    for (i, t) in targets.iter().enumerate() {
+                        let is_sp = matches!(
+                            t,
+                            AssignTarget::SplatLocal(_)
+                                | AssignTarget::SplatIvar(_)
+                                | AssignTarget::SplatDiscard
+                        );
+                        let val_v = if is_sp {
+                            let arr = self.b.call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                            if i == 0 {
+                                let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, rhs);
+                            }
+                            arr
+                        } else if i == 0 {
+                            rhs
+                        } else {
+                            self.nil
+                        };
+                        write_target(self, t, val_v)?;
+                    }
+                    self.b.jump(l_done);
+                    self.b.bind_label(l_done);
+                    Ok(rhs)
+                } else {
+                    match splat_pos {
+                        None => {
+                            for (i, t) in targets.iter().enumerate() {
+                                let rv = rhs_regs.get(i).copied().unwrap_or(self.nil);
+                                write_target(self, t, rv)?;
+                            }
+                        }
+                        Some(s) => {
+                            let after = targets.len() - s - 1;
+                            for (i, t) in targets[..s].iter().enumerate() {
+                                let rv = rhs_regs.get(i).copied().unwrap_or(self.nil);
+                                write_target(self, t, rv)?;
+                            }
+                            let splat_end = rhs_regs.len().saturating_sub(after).max(s);
+                            let arr = self.b.call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                            if s < rhs_regs.len() {
+                                for &ev in &rhs_regs[s..splat_end.min(rhs_regs.len())] {
+                                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, ev);
+                                }
+                            }
+                            write_target(self, &targets[s], arr)?;
+                            for (j, t) in targets[s + 1..].iter().enumerate() {
+                                let r_idx = splat_end + j;
+                                let rv = rhs_regs.get(r_idx).copied().unwrap_or(self.nil);
+                                write_target(self, t, rv)?;
+                            }
+                        }
+                    }
+                    Ok(rhs_regs.first().copied().unwrap_or(self.nil))
+                }
             }
             Stmt::CompoundAssign { name, op, value } => {
                 let lhs_v = self.read_local_var(name)?;
@@ -7609,6 +9185,13 @@ impl<'a> FnLowerer<'a> {
             BinOp::Gt => Ok(self.lower_cmp(lhs, rhs, expr_hint, true, false)),
             BinOp::Ge => Ok(self.lower_cmp(lhs, rhs, expr_hint, false, true)),
             BinOp::Shl => Ok(self.b.call_helper(ACTOR_HELPER_PUSH, lhs, rhs)),
+            BinOp::Match => Ok(self.b.call_helper(ACTOR_HELPER_REGEX_MATCH_INDEX, lhs, rhs)),
+            BinOp::NotMatch => {
+                let m = self.b.call_helper(ACTOR_HELPER_REGEX_MATCH_BOOL, lhs, rhs);
+                Ok(self
+                    .b
+                    .select(SelectCond::Eq, m, self.v_true, self.v_false, self.v_true))
+            }
             BinOp::And | BinOp::Or => unreachable!("short-circuited in lower_expr"),
         }
     }
@@ -7687,8 +9270,13 @@ impl<'a> FnLowerer<'a> {
                     .b
                     .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
                 for item in items {
-                    let iv = self.lower_expr(item)?;
-                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, iv);
+                    if let Expr::Splat(inner) = item {
+                        let iv = self.lower_expr(inner)?;
+                        let _ = self.b.call_helper(ACTOR_HELPER_ARR_EXTEND, arr, iv);
+                    } else {
+                        let iv = self.lower_expr(item)?;
+                        let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, iv);
+                    }
                 }
                 Ok(arr)
             }
@@ -7697,13 +9285,26 @@ impl<'a> FnLowerer<'a> {
                     .b
                     .call_helper(ACTOR_HELPER_MAP_NEW, self.zero, self.zero);
                 for (k, v) in entries {
-                    let kv = self.lower_expr(k)?;
-                    let vv = self.lower_expr(v)?;
-                    let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, vv, self.zero);
-                    let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, map, kv);
+                    if let Expr::DoubleSplat(inner) = k {
+                        let hv = self.lower_expr(inner)?;
+                        let _ = self.b.call_helper(ACTOR_HELPER_MAP_MERGE, map, hv);
+                    } else {
+                        let kv = self.lower_expr(k)?;
+                        let vv = self.lower_expr(v)?;
+                        let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, vv, self.zero);
+                        let _ = self.b.call_helper(ACTOR_HELPER_MAP_SET, map, kv);
+                    }
                 }
                 Ok(map)
             }
+            Expr::Regex { pattern, flags } => {
+                let flag_bits = crate::regex_engine::parse_flags_str(flags)
+                    .map_err(RubyFrontendError::new)?;
+                let pat_v = self.emit_sym_str(pattern);
+                let flags_v = self.b.const_i64(RedValue::from_int(flag_bits as i64).0);
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_NEW, pat_v, flags_v))
+            }
+            Expr::Splat(inner) | Expr::DoubleSplat(inner) => self.lower_expr(inner),
             Expr::Unary(UnaryOp::Neg, inner) => {
                 if let Expr::Float(f) = inner.as_ref() {
                     let neg_f = -f;
@@ -7873,6 +9474,49 @@ impl<'a> FnLowerer<'a> {
                 block.as_ref(),
                 block_arg.as_deref(),
             ),
+            Expr::SafeCall {
+                receiver,
+                method,
+                args,
+                kw_args,
+                block,
+                block_arg,
+            } => {
+                fn is_always_nil(e: &Expr) -> bool {
+                    match e {
+                        Expr::Nil => true,
+                        Expr::SafeCall { receiver, .. } => is_always_nil(receiver),
+                        _ => false,
+                    }
+                }
+                if is_always_nil(receiver) {
+                    return Ok(self.nil);
+                }
+                let recv_class = self.infer_expr_class(receiver);
+                let rv = self.lower_expr(receiver)?;
+                let out = self.b.new_vreg();
+                let l_nil = self.b.new_label();
+                let l_call = self.b.new_label();
+                let l_done = self.b.new_label();
+                self.b.branch_eq(rv, self.nil, l_nil, l_call);
+                self.b.bind_label(l_nil);
+                self.b.mov(out, self.nil);
+                self.b.jump(l_done);
+                self.b.bind_label(l_call);
+                let res = self.lower_method_call_on_vreg(
+                    recv_class,
+                    rv,
+                    method,
+                    args,
+                    kw_args,
+                    block.as_ref(),
+                    block_arg.as_deref(),
+                )?;
+                self.b.mov(out, res);
+                self.b.jump(l_done);
+                self.b.bind_label(l_done);
+                Ok(out)
+            }
             Expr::Super {
                 explicit_args,
                 kw_args,
@@ -8464,7 +10108,18 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_new_object(&cls, args, kw_args);
                 }
                 let key = format!("self.{name}");
-                if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), key)) {
+                if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), key)).cloned() {
+                    let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                        || kw_args.iter().any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+                    let blk_v = self.eval_block_opt(block, block_arg)?;
+                    let self_v = *self
+                        .locals
+                        .get("self")
+                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                    if has_splat {
+                        let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                        return self.call_sig_slot_splat(&sig, Some(self_v), pos_arr, kw_map, blk_v);
+                    }
                     let mut arg_regs = Vec::with_capacity(args.len());
                     for a in args {
                         arg_regs.push(self.lower_expr(a)?);
@@ -8473,21 +10128,27 @@ impl<'a> FnLowerer<'a> {
                     for (k, v) in kw_args {
                         kw_regs.push((k.clone(), self.lower_expr(v)?));
                     }
-                    let blk_v = self.eval_block_opt(block, block_arg)?;
-                    let self_v = *self
-                        .locals
-                        .get("self")
-                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
                     return self.call_sig_slot(
                         &format!("{cls}.self.{name}"),
-                        sig,
+                        &sig,
                         Some(self_v),
                         &arg_regs,
                         &kw_regs,
                         blk_v,
                     );
                 }
-            } else if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), name.to_string())) {
+            } else if let Some(sig) = self.layout.class_sigs.get(&(cls.clone(), name.to_string())).cloned() {
+                let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                    || kw_args.iter().any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+                let blk_v = self.eval_block_opt(block, block_arg)?;
+                let self_v = *self
+                    .locals
+                    .get("self")
+                    .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                if has_splat {
+                    let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                    return self.call_sig_slot_splat(&sig, Some(self_v), pos_arr, kw_map, blk_v);
+                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_regs.push(self.lower_expr(a)?);
@@ -8496,14 +10157,9 @@ impl<'a> FnLowerer<'a> {
                 for (k, v) in kw_args {
                     kw_regs.push((k.clone(), self.lower_expr(v)?));
                 }
-                let blk_v = self.eval_block_opt(block, block_arg)?;
-                let self_v = *self
-                    .locals
-                    .get("self")
-                    .ok_or_else(|| RubyFrontendError::new("missing self"))?;
                 return self.call_sig_slot(
                     &format!("{cls}#{name}"),
-                    sig,
+                    &sig,
                     Some(self_v),
                     &arg_regs,
                     &kw_regs,
@@ -8512,7 +10168,14 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        if let Some(sig) = self.layout.fn_sigs.get(name) {
+        if let Some(sig) = self.layout.fn_sigs.get(name).cloned() {
+            let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                || kw_args.iter().any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+            let blk_v = self.eval_block_opt(block, block_arg)?;
+            if has_splat {
+                let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                return self.call_sig_slot_splat(&sig, None, pos_arr, kw_map, blk_v);
+            }
             let mut arg_regs = Vec::with_capacity(args.len());
             for a in args {
                 arg_regs.push(self.lower_expr(a)?);
@@ -8521,8 +10184,7 @@ impl<'a> FnLowerer<'a> {
             for (k, v) in kw_args {
                 kw_regs.push((k.clone(), self.lower_expr(v)?));
             }
-            let blk_v = self.eval_block_opt(block, block_arg)?;
-            return self.call_sig_slot(name, sig, None, &arg_regs, &kw_regs, blk_v);
+            return self.call_sig_slot(name, &sig, None, &arg_regs, &kw_regs, blk_v);
         }
 
         Err(RubyFrontendError::new(format!(
@@ -8927,22 +10589,38 @@ impl<'a> FnLowerer<'a> {
             if block.is_none()
                 && block_arg.is_none()
                 && kw_args.is_empty()
-                && cls == "JSON"
-                && args.len() == 1
+                && matches!(cls.as_str(), "JSON" | "File" | "Dir" | "Time")
             {
-                let nif_name = match method {
-                    "parse" => Some("json_parse"),
-                    "generate" => Some("json_generate"),
+                let nif_spec: Option<(&str, usize)> = match (cls.as_str(), method) {
+                    ("JSON", "parse") => Some(("json_parse", 1)),
+                    ("JSON", "generate") => Some(("json_generate", 1)),
+                    ("File", "read") => Some(("fs_read", 1)),
+                    ("File", "write") => Some(("fs_write", 2)),
+                    ("File", "append") => Some(("fs_append", 2)),
+                    ("File", "exist?") | ("File", "exists?") => Some(("fs_exists", 1)),
+                    ("File", "delete") => Some(("fs_delete", 1)),
+                    ("File", "stat") => Some(("fs_stat", 1)),
+                    ("Dir", "entries") => Some(("dir_entries", 1)),
+                    ("Dir", "mkdir") | ("Dir", "mkdir_p") => Some(("dir_mkdir_p", 1)),
+                    ("Dir", "rmdir") => Some(("dir_rmdir", 1)),
+                    ("Time", "now") | ("Time", "now_f") => Some(("time_now_f", 0)),
+                    ("Time", "now_ms") => Some(("time_now_ms", 0)),
+                    ("Time", "monotonic_ms") => Some(("time_monotonic_ms", 0)),
+                    ("Time", "monotonic_ns") => Some(("time_monotonic_ns", 0)),
                     _ => None,
                 };
-                if let Some(nn) = nif_name {
-                    let av = self.lower_expr(&args[0])?;
-                    let nsym = self.emit_sym_str(nn);
-                    let arr = self
-                        .b
-                        .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
-                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, av);
-                    return Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nsym, arr));
+                if let Some((nn, expected_arity)) = nif_spec {
+                    if args.len() == expected_arity {
+                        let arr = self
+                            .b
+                            .call_helper(ACTOR_HELPER_ARR_NEW, self.zero, self.zero);
+                        for a in args {
+                            let av = self.lower_expr(a)?;
+                            let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, av);
+                        }
+                        let nsym = self.emit_sym_str(nn);
+                        return Ok(self.b.call_helper(ACTOR_HELPER_NIF_CALL_SYNC, nsym, arr));
+                    }
                 }
             }
             if let Some(sig) = self
@@ -8951,6 +10629,14 @@ impl<'a> FnLowerer<'a> {
                 .get(&(cls.clone(), format!("self.{method}")))
                 .cloned()
             {
+                let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                    || kw_args.iter().any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+                let blk_v = self.eval_block_opt(block, block_arg)?;
+                let cls_sym_v = self.emit_sym_imm(cls);
+                if has_splat {
+                    let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                    return self.call_sig_slot_splat(&sig, Some(cls_sym_v), pos_arr, kw_map, blk_v);
+                }
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_regs.push(self.lower_expr(a)?);
@@ -8959,8 +10645,6 @@ impl<'a> FnLowerer<'a> {
                 for (k, v) in kw_args {
                     kw_regs.push((k.clone(), self.lower_expr(v)?));
                 }
-                let blk_v = self.eval_block_opt(block, block_arg)?;
-                let cls_sym_v = self.emit_sym_imm(cls);
                 return self.call_sig_slot(
                     &format!("{cls}.self.{method}"),
                     &sig,
@@ -9009,6 +10693,17 @@ impl<'a> FnLowerer<'a> {
                     .get(&(cls.clone(), format!("self.{method}")))
                     .cloned()
                 {
+                    let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                        || kw_args.iter().any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+                    let blk_v = self.eval_block_opt(block, block_arg)?;
+                    let self_v = *self
+                        .locals
+                        .get("self")
+                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
+                    if has_splat {
+                        let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                        return self.call_sig_slot_splat(&sig, Some(self_v), pos_arr, kw_map, blk_v);
+                    }
                     let mut arg_regs = Vec::with_capacity(args.len());
                     for a in args {
                         arg_regs.push(self.lower_expr(a)?);
@@ -9017,11 +10712,6 @@ impl<'a> FnLowerer<'a> {
                     for (k, v) in kw_args {
                         kw_regs.push((k.clone(), self.lower_expr(v)?));
                     }
-                    let blk_v = self.eval_block_opt(block, block_arg)?;
-                    let self_v = *self
-                        .locals
-                        .get("self")
-                        .ok_or_else(|| RubyFrontendError::new("missing self"))?;
                     return self.call_sig_slot(
                         &format!("{cls}.self.{method}"),
                         &sig,
@@ -9135,9 +10825,27 @@ impl<'a> FnLowerer<'a> {
         if method == "call"
             && block.is_none()
             && block_arg.is_none()
-            && kw_args.is_empty()
             && !recv_overrides_method
+            && (kw_args.is_empty()
+                || recv_class.as_deref() == Some("Proc")
+                || !self.layout.method_dispatch.contains_key("call"))
         {
+            let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+                || !kw_args.is_empty();
+            if has_splat {
+                let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+                if let Some(km) = kw_map {
+                    let _ = self.b.call_helper(ACTOR_HELPER_ARR_PUSH, pos_arr, km);
+                }
+                let argc_v = self
+                    .b
+                    .call_helper(ACTOR_HELPER_PUSH_ARGS_ARRAY, pos_arr, self.zero);
+                let res = self
+                    .b
+                    .call_helper(ACTOR_HELPER_CLOSURE_CALL, rv, argc_v);
+                self.emit_unwind_check();
+                return Ok(res);
+            }
             let mut arg_regs = Vec::with_capacity(args.len());
             for a in args {
                 arg_regs.push(self.lower_expr(a)?);
@@ -9149,13 +10857,12 @@ impl<'a> FnLowerer<'a> {
             let is_builtin_candidate = match method {
                 "nil?" | "to_s" | "freeze" | "length" | "size" | "strip" | "to_i" | "to_f"
                 | "keys" | "values" | "empty?" | "to_a" | "first" | "begin" | "last" | "end"
-                | "exclude_end?" | "min" | "max" | "class" => args.is_empty(),
+                | "exclude_end?" | "min" | "max" | "class" | "source" => args.is_empty(),
                 "push" | "include?" | "cover?" | "start_with?" | "end_with?" | "delete"
-                | "has_key?" | "key?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" => {
-                    args.len() == 1
-                }
+                | "has_key?" | "key?" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?"
+                | "match" | "match?" | "scan" => args.len() == 1,
                 "split" | "join" => args.len() <= 1,
-                "gsub" => args.len() == 2,
+                "gsub" | "sub" => args.len() == 2,
                 _ => false,
             };
 
@@ -9190,6 +10897,60 @@ impl<'a> FnLowerer<'a> {
                 }
                 return self.lower_builtin_method(recv_class.as_deref(), rv, method, args);
             }
+        }
+
+        let has_splat = args.iter().any(|a| matches!(a, Expr::Splat(_)))
+            || kw_args
+                .iter()
+                .any(|(k, v)| k == "**" || matches!(v, Expr::DoubleSplat(_)));
+        if has_splat {
+            let (pos_arr, kw_map) = self.lower_args_with_splats(args, kw_args)?;
+            let blk_v = self.eval_block_opt(block, block_arg)?;
+            if let Some(cls) = recv_class {
+                let sig = self
+                    .layout
+                    .class_sigs
+                    .get(&(cls.clone(), method.to_string()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        RubyFrontendError::new(format!("undefined method '.{method}' on {cls}"))
+                    })?;
+                return self.call_sig_slot_splat(&sig, Some(rv), pos_arr, kw_map, blk_v);
+            }
+            let candidates = self
+                .layout
+                .method_dispatch
+                .get(method)
+                .cloned()
+                .ok_or_else(|| {
+                    RubyFrontendError::new(format!(
+                        "cannot resolve method '.{method}' on receiver"
+                    ))
+                })?;
+            if candidates.len() == 1 {
+                return self.call_sig_slot_splat(&candidates[0].1, Some(rv), pos_arr, kw_map, blk_v);
+            }
+            let cls_sym = self.b.call_helper(ACTOR_HELPER_OBJ_CLASS, rv, self.zero);
+            let out = self.b.new_vreg();
+            self.b.mov(out, self.nil);
+            let l_done = self.b.new_label();
+            for (cid, sig) in &candidates {
+                let l_match = self.b.new_label();
+                let l_next = self.b.new_label();
+                let c_val = self.emit_sym_id_imm(*cid);
+                self.b.branch_eq(cls_sym, c_val, l_match, l_next);
+                self.b.bind_label(l_match);
+                let r = self.call_sig_slot_splat(sig, Some(rv), pos_arr, kw_map, blk_v)?;
+                self.b.mov(out, r);
+                self.b.jump(l_done);
+                self.b.bind_label(l_next);
+            }
+            let err_msg = self.emit_sym_str(&format!("NoMethodError: undefined method '{method}'"));
+            let _ = self.b.call_helper(ACTOR_HELPER_RAISE, err_msg, self.zero);
+            self.emit_unwind_check();
+            self.b.jump(l_done);
+            self.b.bind_label(l_done);
+            return Ok(out);
         }
 
         let mut arg_regs = Vec::with_capacity(args.len());
@@ -9301,11 +11062,32 @@ impl<'a> FnLowerer<'a> {
                 let suffix = self.lower_expr(&args[0])?;
                 Ok(self.b.call_helper(ACTOR_HELPER_STR_ENDS_WITH, rv, suffix))
             }
+            "sub" if args.len() == 2 => {
+                let from = self.lower_expr(&args[0])?;
+                let to = self.lower_expr(&args[1])?;
+                let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, to, self.zero);
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_SUB, rv, from))
+            }
             "gsub" if args.len() == 2 => {
                 let from = self.lower_expr(&args[0])?;
                 let to = self.lower_expr(&args[1])?;
                 let _ = self.b.call_helper(ACTOR_HELPER_PUSH_ARG, to, self.zero);
-                Ok(self.b.call_helper(ACTOR_HELPER_STR_REPLACE, rv, from))
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_GSUB, rv, from))
+            }
+            "match" if args.len() == 1 => {
+                let pat = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_MATCH, rv, pat))
+            }
+            "match?" if args.len() == 1 => {
+                let pat = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_MATCH_BOOL, rv, pat))
+            }
+            "scan" if args.len() == 1 => {
+                let pat = self.lower_expr(&args[0])?;
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_SCAN, rv, pat))
+            }
+            "source" if args.is_empty() => {
+                Ok(self.b.call_helper(ACTOR_HELPER_REGEX_SOURCE, rv, self.zero))
             }
             "to_i" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_I, rv, self.zero)),
             "to_f" if args.is_empty() => Ok(self.b.call_helper(ACTOR_HELPER_TO_F, rv, self.zero)),
@@ -9346,6 +11128,7 @@ impl<'a> FnLowerer<'a> {
                 "FalseClass",
                 "Proc",
                 "Range",
+                "Regexp",
                 "Actor",
             ],
             "freeze" => &["String"],
@@ -9354,7 +11137,11 @@ impl<'a> FnLowerer<'a> {
             "include?" => &["String", "Array", "Hash", "Range"],
             "cover?" | "begin" | "end" | "exclude_end?" | "min" | "max" => &["Range"],
             "to_a" | "first" | "last" => &["Array", "Range"],
-            "split" | "strip" | "start_with?" | "end_with?" | "gsub" => &["String"],
+            "split" | "strip" | "start_with?" | "end_with?" | "gsub" | "sub" | "scan" => {
+                &["String"]
+            }
+            "match" | "match?" => &["String", "Regexp"],
+            "source" => &["Regexp"],
             "join" => &["Array"],
             "to_i" | "to_f" => &["Integer", "Float", "String"],
             "times" => &["Integer"],
@@ -9767,11 +11554,17 @@ fn lower_function_with_relocs(
                 collect_all_locals_in_expr(d, &mut all_set);
             }
         }
+        if let Some(rname) = &def.rest_param {
+            all_set.insert(rname.clone());
+        }
         for kp in &def.kw_params {
             all_set.insert(kp.name.clone());
             if let Some(d) = &kp.default {
                 collect_all_locals_in_expr(d, &mut all_set);
             }
+        }
+        if let Some(krname) = &def.kw_rest_param {
+            all_set.insert(krname.clone());
         }
         if let Some(bname) = &def.block_param {
             all_set.insert(bname.clone());
@@ -9806,11 +11599,13 @@ fn lower_function_with_relocs(
         .params
         .iter()
         .map(|p| (p.name.as_str(), p.default.as_ref()))
+        .chain(def.rest_param.as_deref().map(|r| (r, None)))
         .chain(
             def.kw_params
                 .iter()
                 .map(|kp| (kp.name.as_str(), kp.default.as_ref())),
         )
+        .chain(def.kw_rest_param.as_deref().map(|kr| (kr, None)))
         .collect();
 
     let mut bound_params = Vec::with_capacity(all_param_specs.len());
@@ -9936,25 +11731,101 @@ fn lower_closure_slot_with_relocs(
         param_vregs.push(arg_v);
     }
 
-    // Drain any excess positional arguments passed to this closure.
+    // Collect or drain any excess positional arguments passed to this closure.
     let n_params_v = lowerer
         .b
         .const_i64(RedValue::from_int(plan.params.len() as i64).0);
     let drain_i = lowerer.b.new_vreg();
     lowerer.b.mov(drain_i, n_params_v);
+    let extra_arr = if plan.rest_param.is_some() || plan.kw_rest_param.is_some() {
+        Some(
+            lowerer
+                .b
+                .call_helper(ACTOR_HELPER_ARR_NEW, lowerer.zero, lowerer.zero),
+        )
+    } else {
+        None
+    };
     let l_dhead = lowerer.b.new_label();
     let l_dbody = lowerer.b.new_label();
     let l_ddone = lowerer.b.new_label();
     lowerer.b.bind_label(l_dhead);
     lowerer.b.branch_lt(drain_i, argc_raw, l_dbody, l_ddone);
     lowerer.b.bind_label(l_dbody);
-    let _ = lowerer
+    let popped = lowerer
         .b
         .call_helper(ACTOR_HELPER_POP_ARG, lowerer.zero, lowerer.zero);
+    if let Some(arr) = extra_arr {
+        let _ = lowerer.b.call_helper(ACTOR_HELPER_ARR_PUSH, arr, popped);
+    }
     let next_d = lowerer.b.add(drain_i, lowerer.two_raw);
     lowerer.b.mov(drain_i, next_d);
     lowerer.b.jump(l_dhead);
     lowerer.b.bind_label(l_ddone);
+
+    if let Some(arr) = extra_arr {
+        if let Some(krname) = &plan.kw_rest_param {
+            let map_tag = lowerer
+                .b
+                .const_i64(RedValue::from_int(crate::value::RED_TYPE_MAP).0);
+            let elen = lowerer.b.call_helper(ACTOR_HELPER_LEN, arr, lowerer.zero);
+            let kw_v = lowerer.b.new_vreg();
+            let rest_v = lowerer.b.new_vreg();
+            let l_chk_last = lowerer.b.new_label();
+            let l_empty = lowerer.b.new_label();
+            let l_is_map = lowerer.b.new_label();
+            let l_not_map = lowerer.b.new_label();
+            let l_kdone = lowerer.b.new_label();
+            lowerer.b.branch_lt(lowerer.one_raw, elen, l_chk_last, l_empty);
+            lowerer.b.bind_label(l_chk_last);
+            let last_idx = lowerer.b.sub(elen, lowerer.two_raw);
+            let last_el = lowerer.b.call_helper(ACTOR_HELPER_ARR_GET, arr, last_idx);
+            let last_t = lowerer
+                .b
+                .call_helper(ACTOR_HELPER_TYPE_OF, last_el, lowerer.zero);
+            lowerer.b.branch_eq(last_t, map_tag, l_is_map, l_not_map);
+            lowerer.b.bind_label(l_is_map);
+            lowerer.b.mov(kw_v, last_el);
+            let _ = lowerer
+                .b
+                .call_helper(ACTOR_HELPER_PUSH_ARG, last_idx, lowerer.zero);
+            let sliced = lowerer
+                .b
+                .call_helper(ACTOR_HELPER_ARR_SLICE, arr, lowerer.one_raw);
+            lowerer.b.mov(rest_v, sliced);
+            lowerer.b.jump(l_kdone);
+            lowerer.b.bind_label(l_not_map);
+            let empty_m1 = lowerer
+                .b
+                .call_helper(ACTOR_HELPER_MAP_NEW, lowerer.zero, lowerer.zero);
+            lowerer.b.mov(kw_v, empty_m1);
+            lowerer.b.mov(rest_v, arr);
+            lowerer.b.jump(l_kdone);
+            lowerer.b.bind_label(l_empty);
+            let empty_m2 = lowerer
+                .b
+                .call_helper(ACTOR_HELPER_MAP_NEW, lowerer.zero, lowerer.zero);
+            lowerer.b.mov(kw_v, empty_m2);
+            lowerer.b.mov(rest_v, arr);
+            lowerer.b.jump(l_kdone);
+            lowerer.b.bind_label(l_kdone);
+            lowerer.locals.insert(krname.clone(), kw_v);
+            if plan.boxed_vars.contains(krname) {
+                lowerer.box_param(krname, kw_v);
+            }
+            if let Some(rname) = &plan.rest_param {
+                lowerer.locals.insert(rname.clone(), rest_v);
+                if plan.boxed_vars.contains(rname) {
+                    lowerer.box_param(rname, rest_v);
+                }
+            }
+        } else if let Some(rname) = &plan.rest_param {
+            lowerer.locals.insert(rname.clone(), arr);
+            if plan.boxed_vars.contains(rname) {
+                lowerer.box_param(rname, arr);
+            }
+        }
+    }
 
     for (p, pv) in plan.params.iter().zip(param_vregs.iter()) {
         let l_default = lowerer.b.new_label();

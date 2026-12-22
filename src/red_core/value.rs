@@ -21,6 +21,7 @@ pub const RED_TYPE_MAP: i64 = 9;
 pub const RED_TYPE_OBJECT: i64 = 10;
 pub const RED_TYPE_CLOSURE: i64 = 11;
 pub const RED_TYPE_RANGE: i64 = 12;
+pub const RED_TYPE_REGEX: i64 = 13;
 
 const MAX_ACTOR_OBJECTS: usize = 65_536;
 const MAX_ACTOR_WORDS: usize = 4096;
@@ -469,6 +470,10 @@ pub enum HeapObject {
         end: i64,
         exclusive: bool,
     },
+    Regex {
+        pattern: String,
+        flags: u8,
+    },
 }
 
 /// Share-nothing mailbox transfer representation:
@@ -496,6 +501,15 @@ pub enum DetachedValue {
         end: i64,
         exclusive: bool,
     },
+    Regex {
+        pattern: String,
+        flags: u8,
+    },
+}
+
+fn format_regex(pattern: &str, flags: u8) -> String {
+    let f = crate::regex_engine::flags_to_string(flags);
+    format!("/{pattern}/{f}")
 }
 
 fn format_ruby_float(f: f64) -> String {
@@ -542,6 +556,7 @@ impl DetachedValue {
                     format!("{start}..{end}")
                 }
             }
+            DetachedValue::Regex { pattern, flags } => format_regex(pattern, *flags),
         }
     }
 }
@@ -671,6 +686,161 @@ impl ActorHeap {
             end,
             exclusive,
         })
+    }
+
+    pub fn alloc_regex(&mut self, pattern: String, flags: u8) -> Result<RedValue, HeapError> {
+        crate::regex_engine::Regex::compile(&pattern, flags).map_err(|_| HeapError::TypeMismatch)?;
+        self.alloc_obj(HeapObject::Regex { pattern, flags })
+    }
+
+    pub fn regex_parts(&self, v: RedValue) -> Option<(&str, u8)> {
+        match self.get(v) {
+            Some(HeapObject::Regex { pattern, flags }) => Some((pattern.as_str(), *flags)),
+            _ => None,
+        }
+    }
+
+    pub fn regex_source(&mut self, v: RedValue) -> Result<RedValue, HeapError> {
+        let Some((pat, _)) = self.regex_parts(v) else {
+            return Err(HeapError::TypeMismatch);
+        };
+        let s = pat.to_string();
+        self.alloc_str(s)
+    }
+
+    fn resolve_str_and_regex(&self, lhs: RedValue, rhs: RedValue) -> Result<(String, String, u8), HeapError> {
+        if let Some((pat, flags)) = self.regex_parts(rhs) {
+            let s = self.str_bytes(lhs)?.to_string();
+            Ok((s, pat.to_string(), flags))
+        } else if let Some((pat, flags)) = self.regex_parts(lhs) {
+            let s = self.str_bytes(rhs)?.to_string();
+            Ok((s, pat.to_string(), flags))
+        } else {
+            Err(HeapError::TypeMismatch)
+        }
+    }
+
+    pub fn regex_match_index(&self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if lhs.is_nil() || rhs.is_nil() {
+            return Ok(RedValue::nil());
+        }
+        let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
+        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        match re.find(&s).map_err(|_| HeapError::TypeMismatch)? {
+            Some(m) => {
+                let char_idx = s[..m.full.0].chars().count() as i64;
+                Ok(RedValue::from_int(char_idx))
+            }
+            None => Ok(RedValue::nil()),
+        }
+    }
+
+    pub fn regex_match_bool(&self, lhs: RedValue, rhs: RedValue) -> Result<bool, HeapError> {
+        if lhs.is_nil() || rhs.is_nil() {
+            return Ok(false);
+        }
+        let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
+        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        Ok(re.find(&s).map_err(|_| HeapError::TypeMismatch)?.is_some())
+    }
+
+    pub fn regex_match_array(&mut self, lhs: RedValue, rhs: RedValue) -> Result<RedValue, HeapError> {
+        if lhs.is_nil() || rhs.is_nil() {
+            return Ok(RedValue::nil());
+        }
+        let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
+        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let Some(m) = re.find(&s).map_err(|_| HeapError::TypeMismatch)? else {
+            return Ok(RedValue::nil());
+        };
+        let mut items = Vec::with_capacity(1 + m.captures.len());
+        items.push(self.alloc_str(s[m.full.0..m.full.1].to_string())?);
+        for cap in m.captures {
+            match cap {
+                Some((a, b)) => items.push(self.alloc_str(s[a..b].to_string())?),
+                None => items.push(RedValue::nil()),
+            }
+        }
+        self.alloc_array(items)
+    }
+
+    pub fn regex_scan(&mut self, s_val: RedValue, re_val: RedValue) -> Result<RedValue, HeapError> {
+        let s = self.str_bytes(s_val)?.to_string();
+        let (pat, flags) = if let Some((p, f)) = self.regex_parts(re_val) {
+            (p.to_string(), f)
+        } else {
+            return Err(HeapError::TypeMismatch);
+        };
+        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let matches = re.scan(&s).map_err(|_| HeapError::TypeMismatch)?;
+        let has_caps = re.num_captures() > 0;
+        let mut out = Vec::with_capacity(matches.len());
+        for m in matches {
+            if has_caps {
+                let mut caps = Vec::with_capacity(m.captures.len());
+                for c in m.captures {
+                    match c {
+                        Some((a, b)) => caps.push(self.alloc_str(s[a..b].to_string())?),
+                        None => caps.push(RedValue::nil()),
+                    }
+                }
+                out.push(self.alloc_array(caps)?);
+            } else {
+                out.push(self.alloc_str(s[m.full.0..m.full.1].to_string())?);
+            }
+        }
+        self.alloc_array(out)
+    }
+
+    pub fn regex_or_str_sub(
+        &mut self,
+        s_val: RedValue,
+        pat_val: RedValue,
+        rep_val: RedValue,
+        global: bool,
+    ) -> Result<RedValue, HeapError> {
+        let s = self.str_bytes(s_val)?.to_string();
+        let rep = self.str_bytes(rep_val)?.to_string();
+        if let Some((pat, flags)) = self.regex_parts(pat_val) {
+            let pat = pat.to_string();
+            let re = crate::regex_engine::Regex::compile(&pat, flags)
+                .map_err(|_| HeapError::TypeMismatch)?;
+            let out = if global {
+                re.replace_all(&s, &rep)
+            } else {
+                re.replace_first(&s, &rep)
+            }
+            .map_err(|_| HeapError::TypeMismatch)?;
+            self.alloc_str(out)
+        } else {
+            let pat = self.str_bytes(pat_val)?.to_string();
+            let out = if pat.is_empty() {
+                s
+            } else if global {
+                s.replace(&pat, &rep)
+            } else {
+                s.replacen(&pat, &rep, 1)
+            };
+            self.alloc_str(out)
+        }
+    }
+
+    pub fn map_merge_into(&mut self, dst: RedValue, src: RedValue) -> Result<RedValue, HeapError> {
+        let entries: Vec<(RedValue, RedValue)> = match self.get(src) {
+            Some(HeapObject::Map(m)) => m.entries.clone(),
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        for (k, v) in entries {
+            self.map_set(dst, k, v)?;
+        }
+        Ok(dst)
+    }
+
+    pub fn array_items_cloned(&self, v: RedValue) -> Result<Vec<RedValue>, HeapError> {
+        match self.get(v) {
+            Some(HeapObject::Array(items)) => Ok(items.clone()),
+            _ => Err(HeapError::TypeMismatch),
+        }
     }
 
     pub fn range_len(&self, v: RedValue) -> Result<usize, HeapError> {
@@ -830,6 +1000,7 @@ impl ActorHeap {
             Some(HeapObject::Array(_)) => intern_symbol("Array"),
             Some(HeapObject::Map(_)) => intern_symbol("Hash"),
             Some(HeapObject::Range { .. }) => intern_symbol("Range"),
+            Some(HeapObject::Regex { .. }) => intern_symbol("Regexp"),
             Some(HeapObject::Closure { .. }) => intern_symbol("Proc"),
             Some(HeapObject::Object { class_id, .. }) => *class_id,
             None => intern_symbol("NilClass"),
@@ -1060,6 +1231,9 @@ impl ActorHeap {
                     ^ (u64::from(*exclusive) << 63)
                     ^ 0x3C6E_F372_FE94_F82A;
                 Self::mix64(h)
+            }
+            Some(HeapObject::Regex { pattern, flags }) => {
+                Self::mix64(Self::hash_bytes(pattern.as_bytes()) ^ ((*flags as u64) << 56) ^ 0xA5A5_5A5A_3333_CCCC)
             }
             Some(HeapObject::Object { .. }) | Some(HeapObject::Float(_)) | None => {
                 Self::mix64((v.0 as u64) ^ 0x2D35_8DCC_AA6C_78A5)
@@ -1339,6 +1513,16 @@ impl ActorHeap {
                     exclusive: xb,
                 },
             ) => sa == sb && ea == eb && xa == xb,
+            (
+                HeapObject::Regex {
+                    pattern: pa,
+                    flags: fa,
+                },
+                HeapObject::Regex {
+                    pattern: pb,
+                    flags: fb,
+                },
+            ) => pa == pb && fa == fb,
             _ => false,
         }
     }
@@ -1366,6 +1550,7 @@ impl ActorHeap {
                 HeapObject::Object { .. } => RED_TYPE_OBJECT,
                 HeapObject::Closure { .. } => RED_TYPE_CLOSURE,
                 HeapObject::Range { .. } => RED_TYPE_RANGE,
+                HeapObject::Regex { .. } => RED_TYPE_REGEX,
             }
         } else {
             RED_TYPE_NIL
@@ -1393,6 +1578,7 @@ impl ActorHeap {
                 HeapObject::Object { .. } => true,
                 HeapObject::Closure { .. } => true,
                 HeapObject::Range { .. } => true,
+                HeapObject::Regex { .. } => true,
             };
         }
         true
@@ -1631,6 +1817,7 @@ impl ActorHeap {
                     format!("{start}..{end}")
                 }
             }
+            HeapObject::Regex { pattern, flags } => format_regex(pattern, *flags),
         }
     }
 
@@ -1919,6 +2106,10 @@ impl ActorHeap {
                 end: *end,
                 exclusive: *exclusive,
             }),
+            HeapObject::Regex { pattern, flags } => Ok(DetachedValue::Regex {
+                pattern: pattern.clone(),
+                flags: *flags,
+            }),
         }
     }
 
@@ -1964,6 +2155,9 @@ impl ActorHeap {
                 end,
                 exclusive,
             } => self.alloc_range(start, end, exclusive),
+            DetachedValue::Regex { pattern, flags } => {
+                self.alloc_obj(HeapObject::Regex { pattern, flags })
+            }
         }
     }
 
@@ -2046,7 +2240,8 @@ impl ActorHeap {
                 HeapObject::Str(_)
                 | HeapObject::FrozenBin(_)
                 | HeapObject::Float(_)
-                | HeapObject::Range { .. } => {}
+                | HeapObject::Range { .. }
+                | HeapObject::Regex { .. } => {}
             }
             new_objs[scan] = obj;
             scan += 1;
