@@ -795,7 +795,8 @@ fn json_write_val(val: &DetachedValue, out: &mut String, depth: usize) -> Result
             }
             out.push(']');
         }
-        DetachedValue::Map(entries) => {
+        DetachedValue::Map(entries)
+        | DetachedValue::MapWithDefault { entries, .. } => {
             out.push('{');
             for (i, (k, v)) in entries.iter().enumerate() {
                 if i > 0 {

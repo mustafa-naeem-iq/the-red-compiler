@@ -148,6 +148,13 @@ pub const ACTOR_HELPER_ARR_EXTEND: u16 = 118;
 pub const ACTOR_HELPER_ARR_SLICE: u16 = 119;
 pub const ACTOR_HELPER_HTTP_PARSE_STREAM: u16 = 120;
 pub const ACTOR_HELPER_HTTP_PARSE_REQUEST: u16 = 121;
+pub const ACTOR_HELPER_MAP_NEW_DEFAULT: u16 = 122;
+pub const ACTOR_HELPER_MAP_CLEAR: u16 = 123;
+pub const ACTOR_HELPER_REGEX_QUOTE: u16 = 124;
+pub const ACTOR_HELPER_STR_LJUST: u16 = 125;
+pub const ACTOR_HELPER_OBJ_IVAR_DEFINED: u16 = 126;
+pub const ACTOR_HELPER_BIT_SHL: u16 = 127;
+pub const ACTOR_HELPER_BIT_SHR: u16 = 128;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -236,7 +243,13 @@ fn detached_values_match(a: &DetachedValue, b: &DetachedValue) -> bool {
                     .zip(vb.iter())
                     .all(|(x, y)| detached_values_match(x, y))
         }
-        (DetachedValue::Map(ma), DetachedValue::Map(mb)) => {
+        (DetachedValue::Map(ma), DetachedValue::Map(mb))
+        | (
+            DetachedValue::MapWithDefault { entries: ma, .. },
+            DetachedValue::MapWithDefault { entries: mb, .. },
+        )
+        | (DetachedValue::Map(ma), DetachedValue::MapWithDefault { entries: mb, .. })
+        | (DetachedValue::MapWithDefault { entries: ma, .. }, DetachedValue::Map(mb)) => {
             ma.len() == mb.len()
                 && ma.iter().all(|(ka, va)| {
                     mb.iter().any(|(kb, vb)| {
@@ -1422,8 +1435,20 @@ unsafe extern "C" fn helper_push(ctx: *mut VmContext, target: i64, val: i64) -> 
 
 unsafe extern "C" fn helper_index_get(ctx: *mut VmContext, target: i64, key: i64) -> i64 {
     let e = exec_ctx(ctx);
+    let tv = RedValue(target);
+    let kv = RedValue(key);
+    if matches!(
+        e.heap.get(tv),
+        Some(HeapObject::Str(_) | HeapObject::FrozenBin(_))
+    ) {
+        return e
+            .heap
+            .str_slice_by_key(tv, kv)
+            .map(|rv| rv.0)
+            .unwrap_or_else(|_| fail_actor(ctx, e, -6));
+    }
     e.heap
-        .index_get(RedValue(target), RedValue(key))
+        .index_get(tv, kv)
         .map(|rv| rv.0)
         .unwrap_or_else(|_| fail_actor(ctx, e, -6))
 }
@@ -2078,6 +2103,113 @@ unsafe extern "C" fn helper_http_parse_request(
     helper_http_parse_impl(ctx, raw_val, false)
 }
 
+unsafe extern "C" fn helper_map_new_default(
+    ctx: *mut VmContext,
+    default_val: i64,
+    _b: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .alloc_map_with_default(Vec::new(), RedValue(default_val))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_map_clear(ctx: *mut VmContext, map: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    e.heap
+        .map_clear(RedValue(map))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -8))
+}
+
+unsafe extern "C" fn helper_regex_quote(ctx: *mut VmContext, s_raw: i64, _b: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let Ok(s) = e.heap.str_bytes(RedValue(s_raw)).map(|s| s.to_string()) else {
+        return fail_actor(ctx, e, -4);
+    };
+    let quoted = ActorHeap::regex_quote(&s);
+    e.heap
+        .alloc_str(quoted)
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_str_ljust(ctx: *mut VmContext, s_raw: i64, width_raw: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let pad_raw = e.arg_stack.pop().unwrap_or(RED_NIL);
+    let Some(width) = RedValue(width_raw).as_int() else {
+        return fail_actor(ctx, e, -4);
+    };
+    e.heap
+        .str_ljust(RedValue(s_raw), width, RedValue(pad_raw))
+        .map(|rv| rv.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -4))
+}
+
+unsafe extern "C" fn helper_obj_ivar_defined(
+    ctx: *mut VmContext,
+    obj: i64,
+    slot_or_field: i64,
+) -> i64 {
+    let e = exec_ctx(ctx);
+    let defined = e
+        .heap
+        .obj_ivar_defined(RedValue(obj), RedValue(slot_or_field));
+    RedValue::from_bool(defined).0
+}
+
+unsafe extern "C" fn helper_bit_shl(ctx: *mut VmContext, lhs: i64, rhs: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let lv = RedValue(lhs);
+    let rv = RedValue(rhs);
+    if let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) {
+        let res = if b >= 0 {
+            if b >= 63 {
+                0
+            } else {
+                a.wrapping_shl(b as u32)
+            }
+        } else {
+            let s = b.saturating_neg();
+            if s >= 63 {
+                if a < 0 { -1 } else { 0 }
+            } else {
+                a >> (s as u32)
+            }
+        };
+        return RedValue::from_int(res).0;
+    }
+    e.heap
+        .push_item(lv, rv)
+        .map(|v| v.0)
+        .unwrap_or_else(|_| fail_actor(ctx, e, -6))
+}
+
+unsafe extern "C" fn helper_bit_shr(ctx: *mut VmContext, lhs: i64, rhs: i64) -> i64 {
+    let e = exec_ctx(ctx);
+    let lv = RedValue(lhs);
+    let rv = RedValue(rhs);
+    let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) else {
+        return fail_actor(ctx, e, -11);
+    };
+    let res = if b >= 0 {
+        if b >= 63 {
+            if a < 0 { -1 } else { 0 }
+        } else {
+            a >> (b as u32)
+        }
+    } else {
+        let s = b.saturating_neg();
+        if s >= 63 {
+            0
+        } else {
+            a.wrapping_shl(s as u32)
+        }
+    };
+    RedValue::from_int(res).0
+}
+
 unsafe extern "C" fn helper_recv_try(ctx: *mut VmContext, filter_raw: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let Ok(filter) = ReceiveFilter::from_heap_val(&e.heap, filter_raw) else {
@@ -2306,7 +2438,7 @@ impl ActorSystem {
         let worker_count = num_workers.clamp(1, 16);
         let reactor_shards = worker_count.clamp(1, 4);
         let reactor = Arc::new(IoReactor::new_sharded(reactor_shards)?);
-        let helpers: [SlotFn; 122] = [
+        let helpers: [SlotFn; 129] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -2429,6 +2561,13 @@ impl ActorSystem {
             helper_arr_slice,
             helper_http_parse_stream,
             helper_http_parse_request,
+            helper_map_new_default,
+            helper_map_clear,
+            helper_regex_quote,
+            helper_str_ljust,
+            helper_obj_ivar_defined,
+            helper_bit_shl,
+            helper_bit_shr,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);

@@ -6,7 +6,7 @@ use std::time::Duration;
 use red_compiler::{
     class_shape, intern_symbol, load_ruby_file, load_ruby_program, reload_ruby_file_if_changed,
     run_ruby_main, ActorHeap, ActorId, ActorSystem, CoatQuality, DetachedValue, HeapError,
-    HeapObject, RedValue, RED_NIL,
+    HeapObject, RedValue, RED_NIL, RED_UNDEF,
 };
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -138,7 +138,8 @@ end
     heap.obj_set_slot(h, 3, RedValue::from_int(77)).unwrap();
     if let Some(HeapObject::Object { fields, .. }) = heap.get(h) {
         assert_eq!(fields.len(), 4);
-        assert_eq!(fields[2].1, RedValue::nil());
+        assert_eq!(fields[2].1, RedValue(RED_UNDEF));
+        assert_eq!(heap.obj_get_slot(h, 2).unwrap(), RedValue::nil());
         assert_eq!(fields[3].1, RedValue::from_int(77));
         assert_eq!(fields[2].0, intern_symbol(&evolved_fields[2]));
         assert_eq!(fields[3].0, intern_symbol(&evolved_fields[3]));

@@ -371,11 +371,23 @@ pub fn restore_manifest_runtime_state(
 const RED_MAP_INDEX_THRESHOLD: usize = 8;
 const RED_MAP_TOMBSTONE: u32 = u32::MAX;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RedMap {
     pub entries: Vec<(RedValue, RedValue)>,
+    pub default_val: RedValue,
     index: Vec<u32>,
     tombstones: usize,
+}
+
+impl Default for RedMap {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            default_val: RedValue::nil(),
+            index: Vec::new(),
+            tombstones: 0,
+        }
+    }
 }
 
 impl RedMap {
@@ -386,6 +398,16 @@ impl RedMap {
     pub fn from_entries(entries: Vec<(RedValue, RedValue)>) -> Self {
         Self {
             entries,
+            default_val: RedValue::nil(),
+            index: Vec::new(),
+            tombstones: 0,
+        }
+    }
+
+    pub fn with_default(entries: Vec<(RedValue, RedValue)>, default_val: RedValue) -> Self {
+        Self {
+            entries,
+            default_val,
             index: Vec::new(),
             tombstones: 0,
         }
@@ -488,6 +510,10 @@ pub enum DetachedValue {
     FrozenBin(Arc<[u8]>),
     Array(Vec<DetachedValue>),
     Map(Vec<(DetachedValue, DetachedValue)>),
+    MapWithDefault {
+        entries: Vec<(DetachedValue, DetachedValue)>,
+        default_val: Box<DetachedValue>,
+    },
     Object {
         class_id: u32,
         fields: Vec<(u32, DetachedValue)>,
@@ -531,7 +557,8 @@ impl DetachedValue {
                 let parts: Vec<String> = items.iter().map(|i| i.display_string()).collect();
                 format!("[{}]", parts.join(", "))
             }
-            DetachedValue::Map(entries) => {
+            DetachedValue::Map(entries)
+            | DetachedValue::MapWithDefault { entries, .. } => {
                 let parts: Vec<String> = entries
                     .iter()
                     .map(|(k, v)| format!("{}=>{}", k.display_string(), v.display_string()))
@@ -635,7 +662,15 @@ impl ActorHeap {
     }
 
     pub fn alloc_map(&mut self, entries: Vec<(RedValue, RedValue)>) -> Result<RedValue, HeapError> {
-        let mut map = RedMap::from_entries(entries);
+        self.alloc_map_with_default(entries, RedValue::nil())
+    }
+
+    pub fn alloc_map_with_default(
+        &mut self,
+        entries: Vec<(RedValue, RedValue)>,
+        default_val: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        let mut map = RedMap::with_default(entries, default_val);
         if map.entries.len() > RED_MAP_INDEX_THRESHOLD {
             let hashes: Vec<u64> = map
                 .entries
@@ -662,7 +697,7 @@ impl ActorHeap {
         let field_syms = shape_fields(shape_id);
         let mut fields = Vec::with_capacity(field_syms.len());
         for &sym in field_syms.iter() {
-            fields.push((sym, RedValue::nil()));
+            fields.push((sym, RedValue(RED_UNDEF)));
         }
         self.alloc_obj(HeapObject::Object { class_id, fields })
     }
@@ -1279,13 +1314,13 @@ impl ActorHeap {
                     return Ok(v);
                 }
             }
-            return Ok(RedValue::nil());
+            return Ok(m.default_val);
         }
         let key_hash = self.hash_value(key);
         Ok(self
             .map_find_pos(m, key, key_hash)
             .map(|pos| m.entries[pos].1)
-            .unwrap_or_else(RedValue::nil))
+            .unwrap_or(m.default_val))
     }
 
     pub fn map_set(
@@ -1353,6 +1388,17 @@ impl ActorHeap {
         }
     }
 
+    pub fn map_clear(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
+        let m = match self.get_mut(map).ok_or(HeapError::InvalidHandle)? {
+            HeapObject::Map(m) => m,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        m.entries.clear();
+        m.index.clear();
+        m.tombstones = 0;
+        Ok(map)
+    }
+
     pub fn obj_get_slot(&self, obj: RedValue, slot_idx: usize) -> Result<RedValue, HeapError> {
         let fields = match self.get(obj).ok_or(HeapError::InvalidHandle)? {
             HeapObject::Object { fields, .. } => fields,
@@ -1360,7 +1406,7 @@ impl ActorHeap {
         };
         Ok(fields
             .get(slot_idx)
-            .map(|p| p.1)
+            .map(|p| if p.1 .0 == RED_UNDEF { RedValue::nil() } else { p.1 })
             .unwrap_or_else(RedValue::nil))
     }
 
@@ -1389,7 +1435,7 @@ impl ActorHeap {
         }
         while fields.len() <= slot_idx {
             let sym = field_syms[fields.len()];
-            fields.push((sym, RedValue::nil()));
+            fields.push((sym, RedValue(RED_UNDEF)));
         }
         fields[slot_idx].1 = val;
         Ok(val)
@@ -1402,10 +1448,34 @@ impl ActorHeap {
         };
         for &(id, val) in fields {
             if id == field_id {
-                return Ok(val);
+                return Ok(if val.0 == RED_UNDEF {
+                    RedValue::nil()
+                } else {
+                    val
+                });
             }
         }
         Ok(RedValue::nil())
+    }
+
+    pub fn obj_ivar_defined(&self, obj: RedValue, slot_or_field: RedValue) -> bool {
+        let Some(HeapObject::Object { fields, .. }) = self.get(obj) else {
+            return false;
+        };
+        if let Some(idx) = slot_or_field.as_int() {
+            if idx < 0 {
+                return false;
+            }
+            return fields
+                .get(idx as usize)
+                .is_some_and(|(_, v)| v.0 != RED_UNDEF);
+        }
+        if let Some(field_id) = slot_or_field.as_symbol() {
+            return fields
+                .iter()
+                .any(|&(id, v)| id == field_id && v.0 != RED_UNDEF);
+        }
+        false
     }
 
     pub fn obj_set_field(
@@ -2034,6 +2104,101 @@ impl ActorHeap {
         Ok(RedValue::nil())
     }
 
+    pub fn str_slice_by_key(
+        &mut self,
+        target: RedValue,
+        key: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        let s = self.str_bytes(target)?.to_string();
+        if let Some(HeapObject::Range {
+            start,
+            end,
+            exclusive,
+        }) = self.get(key)
+        {
+            let (start, end, exclusive) = (*start, *end, *exclusive);
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let s_idx = if start < 0 { len + start } else { start };
+            if s_idx < 0 || s_idx > len {
+                return Ok(RedValue::nil());
+            }
+            let e_idx = if end < 0 { len + end } else { end };
+            let end_excl = if exclusive { e_idx } else { e_idx + 1 };
+            if end_excl <= s_idx {
+                return self.alloc_str(String::new());
+            }
+            let end_clamped = end_excl.min(len);
+            let out: String = chars[s_idx as usize..end_clamped as usize].iter().collect();
+            return self.alloc_str(out);
+        }
+        if let Some(idx) = key.as_int() {
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let pos = if idx < 0 { len + idx } else { idx };
+            if pos < 0 || pos >= len {
+                return Ok(RedValue::nil());
+            }
+            return self.alloc_str(chars[pos as usize].to_string());
+        }
+        Err(HeapError::TypeMismatch)
+    }
+
+    pub fn str_ljust(
+        &mut self,
+        target: RedValue,
+        width: i64,
+        pad_opt: RedValue,
+    ) -> Result<RedValue, HeapError> {
+        let s = self.str_bytes(target)?.to_string();
+        let pad = if pad_opt.is_nil() {
+            " ".to_string()
+        } else {
+            self.str_bytes(pad_opt)?.to_string()
+        };
+        if pad.is_empty() {
+            return Err(HeapError::TypeMismatch);
+        }
+        let cur_len = s.chars().count() as i64;
+        if cur_len >= width {
+            return self.alloc_str(s);
+        }
+        let need = (width - cur_len) as usize;
+        let mut out = String::with_capacity(s.len() + need * pad.len().max(1));
+        out.push_str(&s);
+        for ch in pad.chars().cycle().take(need) {
+            out.push(ch);
+        }
+        self.alloc_str(out)
+    }
+
+    pub fn regex_quote(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            if matches!(
+                ch,
+                '\\' | '.'
+                    | '+'
+                    | '*'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '^'
+                    | '$'
+                    | '|'
+                    | '/'
+            ) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
     pub fn val_empty(&self, v: RedValue) -> Result<bool, HeapError> {
         Ok(self.val_len(v)? == 0)
     }
@@ -2075,7 +2240,15 @@ impl ActorHeap {
                         self.detach_depth(val, depth + 1)?,
                     ));
                 }
-                Ok(DetachedValue::Map(out))
+                if map.default_val.0 == RED_NIL {
+                    Ok(DetachedValue::Map(out))
+                } else {
+                    let def = self.detach_depth(map.default_val, depth + 1)?;
+                    Ok(DetachedValue::MapWithDefault {
+                        entries: out,
+                        default_val: Box::new(def),
+                    })
+                }
             }
             HeapObject::Object { class_id, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
@@ -2132,6 +2305,17 @@ impl ActorHeap {
                     out.push((self.attach(k)?, self.attach(v)?));
                 }
                 self.alloc_map(out)
+            }
+            DetachedValue::MapWithDefault {
+                entries,
+                default_val,
+            } => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((self.attach(k)?, self.attach(v)?));
+                }
+                let def = self.attach(*default_val)?;
+                self.alloc_map_with_default(out, def)
             }
             DetachedValue::Object { class_id, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
@@ -2224,6 +2408,8 @@ impl ActorHeap {
                         *k = copy_val(*k, &mut old_objs, &mut fwd, &mut new_objs);
                         *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
                     }
+                    map.default_val =
+                        copy_val(map.default_val, &mut old_objs, &mut fwd, &mut new_objs);
                     map.index.clear();
                     map.tombstones = 0;
                 }

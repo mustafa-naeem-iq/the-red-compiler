@@ -51,6 +51,7 @@ const VAL_OBJECT: u8 = 11;
 const VAL_UNDEF: u8 = 12;
 const VAL_RANGE: u8 = 13;
 const VAL_REGEX: u8 = 14;
+const VAL_MAP_DEFAULT: u8 = 15;
 
 /// Configuration for enabling BEAM-style multi-node distribution over TLS on an `ActorSystem`.
 #[derive(Clone, Debug)]
@@ -1102,6 +1103,18 @@ impl DistRuntime {
                     self.encode_detached(out, v, local_name, depth + 1)?;
                 }
             }
+            DetachedValue::MapWithDefault {
+                entries,
+                default_val,
+            } => {
+                out.push(VAL_MAP_DEFAULT);
+                self.encode_detached(out, default_val, local_name, depth + 1)?;
+                out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                for (k, v) in entries {
+                    self.encode_detached(out, k, local_name, depth + 1)?;
+                    self.encode_detached(out, v, local_name, depth + 1)?;
+                }
+            }
             DetachedValue::Object { class_id, fields } => {
                 let cname = symbol_name(*class_id).ok_or(())?;
                 out.push(VAL_OBJECT);
@@ -1196,6 +1209,23 @@ impl DistRuntime {
                     entries.push((k, v));
                 }
                 Ok(DetachedValue::Map(entries))
+            }
+            VAL_MAP_DEFAULT => {
+                let default_val = Box::new(self.decode_detached(r, local_name, depth + 1)?);
+                let count = r.read_u32()? as usize;
+                if count > 1_000_000 {
+                    return Err(());
+                }
+                let mut entries = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    let k = self.decode_detached(r, local_name, depth + 1)?;
+                    let v = self.decode_detached(r, local_name, depth + 1)?;
+                    entries.push((k, v));
+                }
+                Ok(DetachedValue::MapWithDefault {
+                    entries,
+                    default_val,
+                })
             }
             VAL_OBJECT => {
                 let cname = r.read_str()?;
@@ -1650,5 +1680,28 @@ impl<'a> WireReader<'a> {
     fn read_fixed_32(&mut self) -> Result<[u8; 32], ()> {
         let b = self.read_bytes(32)?;
         b.try_into().map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wire_roundtrip_map_with_default() {
+        let dist = DistRuntime::new();
+        let val = DetachedValue::MapWithDefault {
+            entries: vec![(
+                DetachedValue::Str("k".to_string()),
+                DetachedValue::Imm(RedValue::from_int(7).0),
+            )],
+            default_val: Box::new(DetachedValue::Str("fallback".to_string())),
+        };
+        let mut buf = Vec::new();
+        dist.encode_detached(&mut buf, &val, "node@a", 0)
+            .expect("encode");
+        let mut reader = WireReader::new(&buf);
+        let decoded = dist.decode_detached(&mut reader, "node@b", 0).expect("decode");
+        assert_eq!(decoded, val);
     }
 }
