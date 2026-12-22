@@ -146,6 +146,8 @@ pub const ACTOR_HELPER_PUSH_ARGS_ARRAY: u16 = 116;
 pub const ACTOR_HELPER_MAP_MERGE: u16 = 117;
 pub const ACTOR_HELPER_ARR_EXTEND: u16 = 118;
 pub const ACTOR_HELPER_ARR_SLICE: u16 = 119;
+pub const ACTOR_HELPER_HTTP_PARSE_STREAM: u16 = 120;
+pub const ACTOR_HELPER_HTTP_PARSE_REQUEST: u16 = 121;
 
 const DIRTY_IO_WORKERS: usize = 2;
 
@@ -341,6 +343,28 @@ pub struct ActorMetrics {
     pub gc_objects_reclaimed: u64,
 }
 
+struct ActorCold {
+    monitors: Vec<MonitorEntry>,
+    links: HashSet<ActorId>,
+    supervisor: Option<SupervisorPolicy>,
+    sup_group: Option<SupervisorGroupId>,
+    coro_wait: Option<CoroWait>,
+    pending_resume: Option<(RedValue, ActorMessage)>,
+}
+
+impl ActorCold {
+    fn new() -> Self {
+        Self {
+            monitors: Vec::new(),
+            links: HashSet::new(),
+            supervisor: None,
+            sup_group: None,
+            coro_wait: None,
+            pending_resume: None,
+        }
+    }
+}
+
 struct Actor {
     slot_id: SlotId,
     state: i64,
@@ -352,14 +376,239 @@ struct Actor {
     killed: Arc<AtomicBool>,
     max_total_reductions: Option<u64>,
     used_reductions: u64,
-    monitors: Vec<MonitorEntry>,
-    links: HashSet<ActorId>,
     trap_exit: bool,
-    supervisor: Option<SupervisorPolicy>,
-    sup_group: Option<SupervisorGroupId>,
-    coro_wait: Option<CoroWait>,
-    pending_resume: Option<(RedValue, ActorMessage)>,
     wait_seq: u64,
+    cold: Option<Box<ActorCold>>,
+}
+
+impl Actor {
+    #[inline]
+    fn cold_mut(&mut self) -> &mut ActorCold {
+        self.cold.get_or_insert_with(|| Box::new(ActorCold::new()))
+    }
+
+    #[inline]
+    fn take_monitors(&mut self) -> Vec<MonitorEntry> {
+        self.cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.monitors))
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    fn take_monitors_and_links(&mut self) -> (Vec<MonitorEntry>, HashSet<ActorId>) {
+        if let Some(c) = self.cold.as_mut() {
+            (std::mem::take(&mut c.monitors), std::mem::take(&mut c.links))
+        } else {
+            (Vec::new(), HashSet::new())
+        }
+    }
+
+    #[inline]
+    fn clear_coro_state(&mut self) -> bool {
+        if let Some(c) = self.cold.as_mut() {
+            let release = c.coro_wait.take().is_some_and(|w| w.has_timeout_token);
+            c.pending_resume = None;
+            release
+        } else {
+            false
+        }
+    }
+}
+
+const ACTOR_TABLE_SHARDS: usize = 64;
+
+struct ActorTable {
+    shards: [Mutex<HashMap<ActorId, Arc<Mutex<Actor>>>>; ACTOR_TABLE_SHARDS],
+    live_count: AtomicUsize,
+}
+
+impl ActorTable {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            live_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(pid: ActorId) -> usize {
+        (pid.0 as usize) & (ACTOR_TABLE_SHARDS - 1)
+    }
+
+    fn insert(&self, pid: ActorId, actor: Arc<Mutex<Actor>>) {
+        let prev = self.shards[Self::shard_idx(pid)]
+            .lock()
+            .unwrap()
+            .insert(pid, actor);
+        if prev.is_none() {
+            self.live_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self, pid: ActorId) -> Option<Arc<Mutex<Actor>>> {
+        self.shards[Self::shard_idx(pid)]
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    fn remove(&self, pid: ActorId) -> Option<Arc<Mutex<Actor>>> {
+        let prev = self.shards[Self::shard_idx(pid)]
+            .lock()
+            .unwrap()
+            .remove(&pid);
+        if prev.is_some() {
+            self.live_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        prev
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.live_count.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    fn all_actors(&self) -> Vec<(ActorId, Arc<Mutex<Actor>>)> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let map = shard.lock().unwrap();
+            out.extend(map.iter().map(|(&id, arc)| (id, Arc::clone(arc))));
+        }
+        out
+    }
+}
+
+thread_local! {
+    static WORKER_IDX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+struct RunQueues {
+    local: Vec<Mutex<VecDeque<ActorId>>>,
+    worker_count: usize,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+    sleeping_workers: AtomicUsize,
+}
+
+impl RunQueues {
+    fn new(worker_count: usize) -> Self {
+        let count = worker_count.max(1);
+        let local = (0..count).map(|_| Mutex::new(VecDeque::new())).collect();
+        Self {
+            local,
+            worker_count: count,
+            park_mu: Mutex::new(()),
+            park_cv: Condvar::new(),
+            sleeping_workers: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn push(&self, pid: ActorId) {
+        let target = WORKER_IDX
+            .with(|c| c.get())
+            .unwrap_or_else(|| (pid.0 as usize) % self.worker_count);
+        {
+            let mut q = self.local[target].lock().unwrap();
+            q.push_back(pid);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _g = self.park_mu.lock().unwrap();
+            self.park_cv.notify_one();
+        }
+    }
+
+    #[inline]
+    fn try_steal(&self, my_idx: usize) -> Option<ActorId> {
+        for off in 1..self.worker_count {
+            let idx = (my_idx + off) % self.worker_count;
+            if let Ok(mut q) = self.local[idx].try_lock() {
+                if let Some(pid) = q.pop_back() {
+                    return Some(pid);
+                }
+            }
+        }
+        None
+    }
+
+    fn steal_blocking(&self, my_idx: usize) -> Option<ActorId> {
+        if let Some(pid) = self.try_steal(my_idx) {
+            return Some(pid);
+        }
+        for off in 1..self.worker_count {
+            let idx = (my_idx + off) % self.worker_count;
+            let mut q = self.local[idx].lock().unwrap();
+            if let Some(pid) = q.pop_back() {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    fn scan_all_blocking(&self, my_idx: usize) -> Option<ActorId> {
+        if let Some(pid) = self.local[my_idx].lock().unwrap().pop_front() {
+            return Some(pid);
+        }
+        for off in 1..self.worker_count {
+            let idx = (my_idx + off) % self.worker_count;
+            if let Some(pid) = self.local[idx].lock().unwrap().pop_back() {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn try_pop(&self, my_idx: usize) -> Option<ActorId> {
+        if let Some(pid) = self.local[my_idx].lock().unwrap().pop_front() {
+            return Some(pid);
+        }
+        self.try_steal(my_idx)
+    }
+
+    fn pop_or_park(&self, my_idx: usize, shutdown: &AtomicBool) -> Option<ActorId> {
+        loop {
+            if let Some(pid) = self.local[my_idx].lock().unwrap().pop_front() {
+                return Some(pid);
+            }
+            if let Some(pid) = self.steal_blocking(my_idx) {
+                return Some(pid);
+            }
+            if shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut guard = self.park_mu.lock().unwrap();
+            loop {
+                if shutdown.load(Ordering::SeqCst) {
+                    return None;
+                }
+                self.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                if shutdown.load(Ordering::SeqCst) {
+                    self.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                    return None;
+                }
+                if let Some(pid) = self.scan_all_blocking(my_idx) {
+                    self.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                    return Some(pid);
+                }
+                guard = self.park_cv.wait(guard).unwrap();
+                self.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
+                if let Some(pid) = self.scan_all_blocking(my_idx) {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+
+    fn notify_all(&self) {
+        let _g = self.park_mu.lock().unwrap();
+        self.park_cv.notify_all();
+    }
 }
 
 struct AtomicActorMetrics {
@@ -1776,12 +2025,65 @@ unsafe extern "C" fn helper_block_current(ctx: *mut VmContext, _a: i64, _b: i64)
     *e.block_stack.last().unwrap_or(&RED_NIL)
 }
 
+enum HttpRawBytes {
+    Frozen(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+unsafe fn helper_http_parse_impl(ctx: *mut VmContext, raw_val: i64, stream_mode: bool) -> i64 {
+    let e = exec_ctx(ctx);
+    let raw = match e.heap.get(RedValue(raw_val)) {
+        Some(HeapObject::FrozenBin(b)) => HttpRawBytes::Frozen(Arc::clone(b)),
+        Some(HeapObject::Str(s)) => HttpRawBytes::Owned(s.as_bytes().to_vec()),
+        _ => {
+            let msg = if stream_mode {
+                "http_parse_stream expects string or FrozenBin"
+            } else {
+                "http_parse_request expects string or FrozenBin"
+            };
+            return e
+                .heap
+                .attach(nif_error_map(msg.to_string()))
+                .map(|rv| rv.0)
+                .unwrap_or_else(|_| fail_actor(ctx, e, -3));
+        }
+    };
+    let slice: &[u8] = match &raw {
+        HttpRawBytes::Frozen(b) => b.as_ref(),
+        HttpRawBytes::Owned(v) => v.as_slice(),
+    };
+    match crate::nif::parse_http_bytes_into_heap(&mut e.heap, slice, stream_mode) {
+        Ok(rv) => rv.0,
+        Err(msg) => e
+            .heap
+            .attach(nif_error_map(msg))
+            .map(|rv| rv.0)
+            .unwrap_or_else(|_| fail_actor(ctx, e, -3)),
+    }
+}
+
+unsafe extern "C" fn helper_http_parse_stream(
+    ctx: *mut VmContext,
+    raw_val: i64,
+    _b: i64,
+) -> i64 {
+    helper_http_parse_impl(ctx, raw_val, true)
+}
+
+unsafe extern "C" fn helper_http_parse_request(
+    ctx: *mut VmContext,
+    raw_val: i64,
+    _b: i64,
+) -> i64 {
+    helper_http_parse_impl(ctx, raw_val, false)
+}
+
 unsafe extern "C" fn helper_recv_try(ctx: *mut VmContext, filter_raw: i64, _b: i64) -> i64 {
     let e = exec_ctx(ctx);
     let Ok(filter) = ReceiveFilter::from_heap_val(&e.heap, filter_raw) else {
         return fail_actor(ctx, e, -3);
     };
-    let actor_arc = { e.system.actors.lock().unwrap().get(&e.pid).cloned() };
+    let actor_arc = e.system.actors.get(e.pid);
     let Some(arc) = actor_arc else {
         return RED_UNDEF;
     };
@@ -1945,10 +2247,9 @@ unsafe extern "C" fn actor_yield_trampoline(ctx: *mut VmContext, _a: i64, _b: i6
     (*ctx).reductions = budget;
 
     if e.yield_depth < MAX_PREEMPT_YIELD_DEPTH {
-        let next_pid = {
-            let mut q = sys.run_queue.lock().unwrap();
-            q.pop_front()
-        };
+        let next_pid = WORKER_IDX
+            .with(|c| c.get())
+            .and_then(|my_idx| sys.run_queues.try_pop(my_idx));
         if let Some(pid) = next_pid {
             sys.execute_one_turn(pid, e.yield_depth + 1);
         }
@@ -1965,9 +2266,8 @@ pub(crate) struct ActorSystemInner {
     max_slots: usize,
     reductions_per_slice: u64,
     next_pid: AtomicU64,
-    actors: Mutex<HashMap<ActorId, Arc<Mutex<Actor>>>>,
-    run_queue: Mutex<VecDeque<ActorId>>,
-    run_cv: Condvar,
+    actors: ActorTable,
+    run_queues: RunQueues,
     pending_turns: AtomicUsize,
     idle_lock: Mutex<()>,
     idle_cv: Condvar,
@@ -1991,7 +2291,7 @@ pub struct ActorSystem {
     inner: Arc<ActorSystemInner>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     dirty_workers: Mutex<Vec<JoinHandle<()>>>,
-    reactor_thread: Mutex<Option<JoinHandle<()>>>,
+    reactor_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ActorSystem {
@@ -2003,8 +2303,10 @@ impl ActorSystem {
         reductions_per_slice: u64,
     ) -> io::Result<Arc<Self>> {
         let mut engine = CodeKvEngine::open(path, max_slots, arena_capacity)?;
-        let reactor = Arc::new(IoReactor::new()?);
-        let helpers: [SlotFn; 120] = [
+        let worker_count = num_workers.clamp(1, 16);
+        let reactor_shards = worker_count.clamp(1, 4);
+        let reactor = Arc::new(IoReactor::new_sharded(reactor_shards)?);
+        let helpers: [SlotFn; 122] = [
             helper_self_pid,
             helper_send,
             helper_spawn,
@@ -2125,13 +2427,14 @@ impl ActorSystem {
             helper_map_merge,
             helper_arr_extend,
             helper_arr_slice,
+            helper_http_parse_stream,
+            helper_http_parse_request,
         ];
         for (idx, h) in helpers.into_iter().enumerate() {
             engine.register_helper(idx, h);
         }
         let dispatch_base = engine.dispatch_base_ptr() as usize;
         let rt_helpers = engine.rt_helpers_ptr() as usize;
-        let worker_count = num_workers.clamp(1, 16);
         let slice = reductions_per_slice.max(1).min(i64::MAX as u64 / 4);
 
         let inner = Arc::new(ActorSystemInner {
@@ -2141,9 +2444,8 @@ impl ActorSystem {
             max_slots,
             reductions_per_slice: slice,
             next_pid: AtomicU64::new(1),
-            actors: Mutex::new(HashMap::new()),
-            run_queue: Mutex::new(VecDeque::new()),
-            run_cv: Condvar::new(),
+            actors: ActorTable::new(),
+            run_queues: RunQueues::new(worker_count),
             pending_turns: AtomicUsize::new(0),
             idle_lock: Mutex::new(()),
             idle_cv: Condvar::new(),
@@ -2164,9 +2466,9 @@ impl ActorSystem {
         inner.dist.bind_system(&inner);
 
         let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        for worker_idx in 0..worker_count {
             let inner_cloned = Arc::clone(&inner);
-            handles.push(thread::spawn(move || inner_cloned.worker_loop()));
+            handles.push(thread::spawn(move || inner_cloned.worker_loop(worker_idx)));
         }
 
         let mut dirty_handles = Vec::with_capacity(DIRTY_IO_WORKERS);
@@ -2175,17 +2477,20 @@ impl ActorSystem {
             dirty_handles.push(thread::spawn(move || inner_dirty.dirty_worker_loop()));
         }
 
-        let inner_reactor = Arc::clone(&inner);
-        let reactor_thread = thread::spawn(move || {
-            let reactor_ref = Arc::clone(&inner_reactor.reactor);
-            reactor_ref.run_loop(&inner_reactor);
-        });
+        let mut reactor_handles = Vec::with_capacity(reactor_shards);
+        for shard_idx in 0..reactor_shards {
+            let inner_reactor = Arc::clone(&inner);
+            reactor_handles.push(thread::spawn(move || {
+                let reactor_ref = Arc::clone(&inner_reactor.reactor);
+                reactor_ref.run_shard_loop(shard_idx, &inner_reactor);
+            }));
+        }
 
         Ok(Arc::new(Self {
             inner,
             workers: Mutex::new(handles),
             dirty_workers: Mutex::new(dirty_handles),
-            reactor_thread: Mutex::new(Some(reactor_thread)),
+            reactor_threads: Mutex::new(reactor_handles),
         }))
     }
 
@@ -2365,6 +2670,10 @@ impl ActorSystem {
         self.inner.metrics()
     }
 
+    pub fn actor_count(&self) -> usize {
+        self.inner.actors.len()
+    }
+
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         self.inner.wait_idle(timeout)
     }
@@ -2443,6 +2752,10 @@ impl ActorSystem {
 
     pub fn io_metrics(&self) -> IoMetrics {
         self.inner.io_metrics()
+    }
+
+    pub fn io_reactor_shards(&self) -> usize {
+        self.inner.reactor.shard_count()
     }
 
     pub fn enable_output_capture(&self, enabled: bool) {
@@ -2536,10 +2849,11 @@ impl ActorSystem {
 impl Drop for ActorSystem {
     fn drop(&mut self) {
         self.inner.dist.shutdown();
-        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.shutdown.store(true, Ordering::SeqCst);
         self.inner.reactor.wake();
-        if let Some(handle) = self.reactor_thread.lock().unwrap().take() {
-            let _ = handle.join();
+        let reactor_handles = std::mem::take(&mut *self.reactor_threads.lock().unwrap());
+        for h in reactor_handles {
+            let _ = h.join();
         }
         {
             let _dq = self.inner.dirty_queue.lock().unwrap();
@@ -2549,10 +2863,7 @@ impl Drop for ActorSystem {
         for h in dirty_handles {
             let _ = h.join();
         }
-        {
-            let _q = self.inner.run_queue.lock().unwrap();
-            self.inner.run_cv.notify_all();
-        }
+        self.inner.run_queues.notify_all();
         let handles = std::mem::take(&mut *self.workers.lock().unwrap());
         for h in handles {
             let _ = h.join();
@@ -2731,8 +3042,7 @@ impl ActorSystemInner {
 
     pub(crate) fn register_name(&self, sym_id: u32, pid: ActorId) -> bool {
         let alive = {
-            let map = self.actors.lock().unwrap();
-            let Some(arc) = map.get(&pid) else {
+            let Some(arc) = self.actors.get(pid) else {
                 return false;
             };
             let st = arc.lock().unwrap().status;
@@ -2937,6 +3247,14 @@ impl ActorSystemInner {
         sup_group: Option<SupervisorGroupId>,
     ) -> ActorId {
         let pid = ActorId(self.next_pid.fetch_add(1, Ordering::Relaxed));
+        let cold = if supervisor.is_some() || sup_group.is_some() {
+            let mut c = ActorCold::new();
+            c.supervisor = supervisor;
+            c.sup_group = sup_group;
+            Some(Box::new(c))
+        } else {
+            None
+        };
         let actor = Arc::new(Mutex::new(Actor {
             slot_id,
             state: init_state,
@@ -2948,16 +3266,11 @@ impl ActorSystemInner {
             killed: Arc::new(AtomicBool::new(false)),
             max_total_reductions,
             used_reductions: 0,
-            monitors: Vec::new(),
-            links: HashSet::new(),
             trap_exit: false,
-            supervisor,
-            sup_group,
-            coro_wait: None,
-            pending_resume: None,
             wait_seq: 0,
+            cold,
         }));
-        self.actors.lock().unwrap().insert(pid, actor);
+        self.actors.insert(pid, actor);
         self.metrics.spawned.fetch_add(1, Ordering::Relaxed);
         pid
     }
@@ -2982,7 +3295,7 @@ impl ActorSystemInner {
             }
             return false;
         }
-        let target_arc = self.actors.lock().unwrap().get(&target).cloned();
+        let target_arc = self.actors.get(target);
         let Some(arc) = target_arc else {
             if structured {
                 let _ = self.send_detached(
@@ -3009,7 +3322,7 @@ impl ActorSystemInner {
             }
             return true;
         }
-        guard.monitors.push(MonitorEntry {
+        guard.cold_mut().monitors.push(MonitorEntry {
             watcher,
             structured,
         });
@@ -3085,7 +3398,7 @@ impl ActorSystemInner {
     ) {
         let watcher = ActorId::remote(peer_slot, watcher_local);
         let target = ActorId::local(target_local);
-        let target_arc = self.actors.lock().unwrap().get(&target).cloned();
+        let target_arc = self.actors.get(target);
         let Some(arc) = target_arc else {
             let _ = self.dist.send_down_notify(
                 watcher,
@@ -3106,7 +3419,7 @@ impl ActorSystemInner {
             );
             return;
         }
-        guard.monitors.push(MonitorEntry {
+        guard.cold_mut().monitors.push(MonitorEntry {
             watcher,
             structured,
         });
@@ -3139,7 +3452,7 @@ impl ActorSystemInner {
     ) {
         let remote_a = ActorId::remote(peer_slot, remote_a_local);
         let b = ActorId::local(target_b_local);
-        let target_arc = self.actors.lock().unwrap().get(&b).cloned();
+        let target_arc = self.actors.get(b);
         let Some(arc) = target_arc else {
             let _ = self.dist.send_exit_signal(
                 b,
@@ -3156,7 +3469,7 @@ impl ActorSystemInner {
                 .send_exit_signal(b, remote_a, Self::exit_reason_code(reason));
             return;
         }
-        guard.links.insert(remote_a);
+        guard.cold_mut().links.insert(remote_a);
         drop(guard);
         self.dist.add_remote_link(peer_slot, b, remote_a_local);
     }
@@ -3189,13 +3502,15 @@ impl ActorSystemInner {
                 .send_exit_signal(dead_pid, target, Self::exit_reason_code(reason));
             return;
         }
-        let target_arc = self.actors.lock().unwrap().get(&target).cloned();
+        let target_arc = self.actors.get(target);
         let Some(arc) = target_arc else {
             return;
         };
         let trap = {
             let mut actor = arc.lock().unwrap();
-            actor.links.remove(&dead_pid);
+            if let Some(c) = actor.cold.as_mut() {
+                c.links.remove(&dead_pid);
+            }
             if matches!(actor.status, ActorStatus::Dead(_)) {
                 return;
             }
@@ -3215,7 +3530,7 @@ impl ActorSystemInner {
     }
 
     pub fn set_trap_exit(&self, pid: ActorId, enabled: bool) -> bool {
-        let Some(arc) = self.actors.lock().unwrap().get(&pid).cloned() else {
+        let Some(arc) = self.actors.get(pid) else {
             return false;
         };
         let mut actor = arc.lock().unwrap();
@@ -3227,7 +3542,7 @@ impl ActorSystemInner {
     }
 
     pub fn set_max_mailbox(&self, pid: ActorId, cap: usize) -> bool {
-        let Some(arc) = self.actors.lock().unwrap().get(&pid).cloned() else {
+        let Some(arc) = self.actors.get(pid) else {
             return false;
         };
         let mut actor = arc.lock().unwrap();
@@ -3243,7 +3558,7 @@ impl ActorSystemInner {
             return true;
         }
         if !a.is_remote() && b.is_remote() {
-            let Some(arc_a) = self.actors.lock().unwrap().get(&a).cloned() else {
+            let Some(arc_a) = self.actors.get(a) else {
                 let _ = self.dist.send_exit_signal(
                     a,
                     b,
@@ -3258,12 +3573,14 @@ impl ActorSystemInner {
                     let _ = self.dist.send_exit_signal(a, b, Self::exit_reason_code(ra));
                     return false;
                 }
-                ga.links.insert(b);
+                ga.cold_mut().links.insert(b);
             }
             if !self.dist.send_link(a, b) {
                 {
                     let mut ga = arc_a.lock().unwrap();
-                    ga.links.remove(&b);
+                    if let Some(c) = ga.cold.as_mut() {
+                        c.links.remove(&b);
+                    }
                 }
                 self.deliver_exit_signal(b, ExitReason::NoConnection, a);
                 return false;
@@ -3273,10 +3590,8 @@ impl ActorSystemInner {
         if a.is_remote() && !b.is_remote() {
             return self.link(b, a);
         }
-        let (arc_a, arc_b) = {
-            let map = self.actors.lock().unwrap();
-            (map.get(&a).cloned(), map.get(&b).cloned())
-        };
+        let arc_a = self.actors.get(a);
+        let arc_b = self.actors.get(b);
         let (arc_a, arc_b) = match (arc_a, arc_b) {
             (Some(a_arc), Some(b_arc)) => (a_arc, b_arc),
             (Some(_), None) => {
@@ -3318,8 +3633,8 @@ impl ActorSystemInner {
                 (ActorStatus::Dead(ra), _) => LinkOutcome::ADead(ra),
                 (_, ActorStatus::Dead(rb)) => LinkOutcome::BDead(rb),
                 _ => {
-                    ga.links.insert(b);
-                    gb.links.insert(a);
+                    ga.cold_mut().links.insert(b);
+                    gb.cold_mut().links.insert(a);
                     LinkOutcome::Linked
                 }
             }
@@ -3344,7 +3659,7 @@ impl ActorSystemInner {
     }
 
     pub(crate) fn deliver_receive_timeout(&self, pid: ActorId, wait_seq: u64) {
-        let target_arc = self.actors.lock().unwrap().get(&pid).cloned();
+        let target_arc = self.actors.get(pid);
         let Some(arc) = target_arc else {
             return;
         };
@@ -3354,15 +3669,14 @@ impl ActorSystemInner {
             if actor.status != ActorStatus::WaitingReceive || actor.killed.load(Ordering::Acquire) {
                 return;
             }
-            if actor
-                .coro_wait
-                .as_ref()
-                .is_none_or(|w| w.wait_seq != wait_seq)
-            {
+            let Some(cold) = actor.cold.as_mut() else {
+                return;
+            };
+            if cold.coro_wait.as_ref().is_none_or(|w| w.wait_seq != wait_seq) {
                 return;
             }
-            let wait = actor.coro_wait.take().unwrap();
-            actor.pending_resume = Some((
+            let wait = cold.coro_wait.take().unwrap();
+            cold.pending_resume = Some((
                 wait.frame,
                 ActorMessage {
                     from: ActorId(0),
@@ -3395,7 +3709,7 @@ impl ActorSystemInner {
             ReuseToken,
         }
 
-        let target_arc = self.actors.lock().unwrap().get(&to).cloned();
+        let target_arc = self.actors.get(to);
         let Some(arc) = target_arc else {
             return false;
         };
@@ -3417,13 +3731,15 @@ impl ActorSystemInner {
                 EnqueueAction::NewToken
             } else if actor.status == ActorStatus::WaitingReceive {
                 let matches = actor
-                    .coro_wait
+                    .cold
                     .as_ref()
+                    .and_then(|c| c.coro_wait.as_ref())
                     .is_some_and(|w| w.filter.matches(&actor.mailbox.back().unwrap().payload));
                 if matches {
                     let msg = actor.mailbox.pop_back().unwrap();
-                    let wait = actor.coro_wait.take().unwrap();
-                    actor.pending_resume = Some((wait.frame, msg));
+                    let cold = actor.cold_mut();
+                    let wait = cold.coro_wait.take().unwrap();
+                    cold.pending_resume = Some((wait.frame, msg));
                     actor.status = ActorStatus::Runnable;
                     if wait.has_timeout_token {
                         EnqueueAction::ReuseToken
@@ -3448,7 +3764,7 @@ impl ActorSystemInner {
     }
 
     pub fn kill(&self, pid: ActorId) -> bool {
-        let target_arc = self.actors.lock().unwrap().get(&pid).cloned();
+        let target_arc = self.actors.get(pid);
         let Some(arc) = target_arc else {
             return false;
         };
@@ -3463,16 +3779,12 @@ impl ActorSystemInner {
                 actor.status,
                 ActorStatus::Waiting | ActorStatus::WaitingReceive
             ) {
-                let release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
-                actor.pending_resume = None;
+                let release_token = actor.clear_coro_state();
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
                 actor.heap.clear();
                 actor.mailbox.clear();
-                (
-                    std::mem::take(&mut actor.monitors),
-                    std::mem::take(&mut actor.links),
-                    release_token,
-                )
+                let (monitors, links) = actor.take_monitors_and_links();
+                (monitors, links, release_token)
             } else {
                 return true;
             }
@@ -3489,13 +3801,13 @@ impl ActorSystemInner {
     }
 
     pub fn actor_state(&self, pid: ActorId) -> Option<i64> {
-        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let arc = self.actors.get(pid)?;
         let val = arc.lock().unwrap().state;
         Some(val)
     }
 
     pub fn actor_detached_state(&self, pid: ActorId) -> Option<DetachedValue> {
-        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let arc = self.actors.get(pid)?;
         let actor = arc.lock().unwrap();
         let val = RedValue(actor.state);
         actor
@@ -3506,19 +3818,19 @@ impl ActorSystemInner {
     }
 
     pub fn actor_heap_object_count(&self, pid: ActorId) -> Option<usize> {
-        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let arc = self.actors.get(pid)?;
         let cnt = arc.lock().unwrap().heap.object_count();
         Some(cnt)
     }
 
     pub fn actor_status(&self, pid: ActorId) -> Option<ActorStatus> {
-        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let arc = self.actors.get(pid)?;
         let st = arc.lock().unwrap().status;
         Some(st)
     }
 
     pub fn actor_reductions(&self, pid: ActorId) -> Option<u64> {
-        let arc = self.actors.lock().unwrap().get(&pid).cloned()?;
+        let arc = self.actors.get(pid)?;
         let r = arc.lock().unwrap().used_reductions;
         Some(r)
     }
@@ -3547,15 +3859,11 @@ impl ActorSystemInner {
 
     fn enqueue_runnable(&self, pid: ActorId) {
         self.pending_turns.fetch_add(1, Ordering::AcqRel);
-        let mut q = self.run_queue.lock().unwrap();
-        q.push_back(pid);
-        self.run_cv.notify_one();
+        self.run_queues.push(pid);
     }
 
     fn push_run_queue_existing_token(&self, pid: ActorId) {
-        let mut q = self.run_queue.lock().unwrap();
-        q.push_back(pid);
-        self.run_cv.notify_one();
+        self.run_queues.push(pid);
     }
 
     fn mark_turn_finished_no_requeue(&self) {
@@ -3565,22 +3873,10 @@ impl ActorSystemInner {
         }
     }
 
-    fn worker_loop(&self) {
+    fn worker_loop(&self, worker_idx: usize) {
+        WORKER_IDX.with(|c| c.set(Some(worker_idx)));
         loop {
-            let next = {
-                let mut q = self.run_queue.lock().unwrap();
-                loop {
-                    if let Some(pid) = q.pop_front() {
-                        break Some(pid);
-                    }
-                    if self.shutdown.load(Ordering::Acquire) {
-                        break None;
-                    }
-                    q = self.run_cv.wait(q).unwrap();
-                }
-            };
-
-            let Some(pid) = next else {
+            let Some(pid) = self.run_queues.pop_or_park(worker_idx, &self.shutdown) else {
                 return;
             };
             self.execute_one_turn(pid, 0);
@@ -3638,7 +3934,7 @@ impl ActorSystemInner {
     }
 
     fn execute_one_turn(&self, pid: ActorId, yield_depth: u8) {
-        let actor_arc = { self.actors.lock().unwrap().get(&pid).cloned() };
+        let actor_arc = self.actors.get(pid);
         let Some(arc) = actor_arc else {
             self.mark_turn_finished_no_requeue();
             return;
@@ -3666,10 +3962,9 @@ impl ActorSystemInner {
                 actor.status = ActorStatus::Dead(ExitReason::Killed);
                 actor.heap.clear();
                 actor.mailbox.clear();
-                actor.coro_wait = None;
-                actor.pending_resume = None;
-                Prep::KilledInQueue(std::mem::take(&mut actor.monitors))
-            } else if let Some((frame, msg)) = actor.pending_resume.take() {
+                let _ = actor.clear_coro_state();
+                Prep::KilledInQueue(actor.take_monitors())
+            } else if let Some((frame, msg)) = actor.cold.as_mut().and_then(|c| c.pending_resume.take()) {
                 actor.status = ActorStatus::Running;
                 Prep::Run {
                     slot_id: actor.slot_id,
@@ -3855,17 +4150,20 @@ impl ActorSystemInner {
                     if let Some(reason) = fail_reason {
                         self.metrics.crashes.fetch_add(1, Ordering::Relaxed);
                         actor.heap.clear();
-                        actor.coro_wait = None;
-                        actor.pending_resume = None;
+                        let _ = actor.clear_coro_state();
                         let group_gid = if reason != ExitReason::Killed {
-                            actor.sup_group.filter(|gid| {
-                                self.sup_groups.lock().unwrap().get(gid).is_some_and(|g| {
-                                    matches!(
-                                        g.strategy,
-                                        RestartStrategy::OneForAll | RestartStrategy::RestForOne
-                                    )
+                            actor
+                                .cold
+                                .as_ref()
+                                .and_then(|c| c.sup_group)
+                                .filter(|gid| {
+                                    self.sup_groups.lock().unwrap().get(gid).is_some_and(|g| {
+                                        matches!(
+                                            g.strategy,
+                                            RestartStrategy::OneForAll | RestartStrategy::RestForOne
+                                        )
+                                    })
                                 })
-                            })
                         } else {
                             None
                         };
@@ -3874,12 +4172,13 @@ impl ActorSystemInner {
                         } else {
                             let can_restart = reason != ExitReason::Killed
                                 && actor
-                                    .supervisor
+                                    .cold
                                     .as_ref()
+                                    .and_then(|c| c.supervisor.as_ref())
                                     .is_some_and(|s| s.restarts < s.max_restarts);
                             if can_restart {
                                 let (restart_slot, init_state) = {
-                                    let sup = actor.supervisor.as_mut().unwrap();
+                                    let sup = actor.cold_mut().supervisor.as_mut().unwrap();
                                     sup.restarts += 1;
                                     (sup.restart_slot, sup.init_state)
                                 };
@@ -3898,11 +4197,8 @@ impl ActorSystemInner {
                             } else {
                                 actor.status = ActorStatus::Dead(reason);
                                 actor.mailbox.clear();
-                                NextStep::Dead(
-                                    reason,
-                                    std::mem::take(&mut actor.monitors),
-                                    std::mem::take(&mut actor.links),
-                                )
+                                let (monitors, links) = actor.take_monitors_and_links();
+                                NextStep::Dead(reason, monitors, links)
                             }
                         }
                     } else if let Some(susp) = suspended_req.take() {
@@ -3913,27 +4209,23 @@ impl ActorSystemInner {
                             actor.status = ActorStatus::Dead(ExitReason::Killed);
                             actor.heap.clear();
                             actor.mailbox.clear();
-                            actor.coro_wait = None;
-                            actor.pending_resume = None;
-                            NextStep::Dead(
-                                ExitReason::Killed,
-                                std::mem::take(&mut actor.monitors),
-                                std::mem::take(&mut actor.links),
-                            )
+                            let _ = actor.clear_coro_state();
+                            let (monitors, links) = actor.take_monitors_and_links();
+                            NextStep::Dead(ExitReason::Killed, monitors, links)
                         } else if let Some(idx) = actor
                             .mailbox
                             .iter()
                             .position(|m| susp.filter.matches(&m.payload))
                         {
                             let matched = actor.mailbox.remove(idx).unwrap();
-                            actor.pending_resume = Some((susp.frame, matched));
+                            actor.cold_mut().pending_resume = Some((susp.frame, matched));
                             actor.status = ActorStatus::Runnable;
                             NextStep::RequeueSameTurn
                         } else {
                             actor.wait_seq = actor.wait_seq.wrapping_add(1);
                             let wait_seq = actor.wait_seq;
                             let has_timeout_token = susp.timeout_ms.is_some();
-                            actor.coro_wait = Some(CoroWait {
+                            actor.cold_mut().coro_wait = Some(CoroWait {
                                 frame: susp.frame,
                                 filter: susp.filter,
                                 wait_seq,
@@ -3961,9 +4253,7 @@ impl ActorSystemInner {
 
                 match next_step {
                     NextStep::RequeueSameTurn => {
-                        let mut q = self.run_queue.lock().unwrap();
-                        q.push_back(pid);
-                        self.run_cv.notify_one();
+                        self.push_run_queue_existing_token(pid);
                     }
                     NextStep::Idle => {
                         self.mark_turn_finished_no_requeue();
@@ -4032,12 +4322,11 @@ impl ActorSystemInner {
                 .fetch_add(1, Ordering::Relaxed);
             for (child_pid, spec_slot, spec_init) in children {
                 self.reactor.close_for_owner(child_pid);
-                let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                let child_arc = self.actors.get(child_pid);
                 let mut release_token = false;
                 if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
-                    release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
-                    actor.pending_resume = None;
+                    release_token = actor.clear_coro_state();
                     actor.heap.clear();
                     actor.gc_threshold = 128;
                     actor.mailbox.clear();
@@ -4057,20 +4346,16 @@ impl ActorSystemInner {
             for (child_pid, _, _) in children {
                 self.reactor.close_for_owner(child_pid);
                 self.unregister_pid(child_pid);
-                let child_arc = { self.actors.lock().unwrap().get(&child_pid).cloned() };
+                let child_arc = self.actors.get(child_pid);
                 let mut release_token = false;
                 let (monitors, links) = if let Some(arc) = child_arc {
                     let mut actor = arc.lock().unwrap();
                     if child_pid == crashed_pid || !matches!(actor.status, ActorStatus::Dead(_)) {
-                        release_token = actor.coro_wait.take().is_some_and(|w| w.has_timeout_token);
-                        actor.pending_resume = None;
+                        release_token = actor.clear_coro_state();
                         actor.status = ActorStatus::Dead(reason);
                         actor.heap.clear();
                         actor.mailbox.clear();
-                        (
-                            std::mem::take(&mut actor.monitors),
-                            std::mem::take(&mut actor.links),
-                        )
+                        actor.take_monitors_and_links()
                     } else {
                         (Vec::new(), HashSet::new())
                     }

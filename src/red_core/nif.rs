@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::actor::ActorId;
 use crate::sys::os;
 use crate::value::{
-    intern_symbol, symbol_name, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE,
+    intern_symbol, symbol_name, ActorHeap, DetachedValue, RedValue, RED_FALSE, RED_NIL, RED_TRUE,
 };
 
 /// Determines whether a NIF executes inline (`Fast`) or on the Dirty-I/O pool (`DirtyIo`).
@@ -943,7 +943,19 @@ fn decode_chunked_body(rest: &[u8], max_body: usize) -> Result<Option<(usize, Ve
     }
 }
 
-fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, String> {
+struct ParsedHttp {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    body: String,
+    keep_alive: bool,
+    complete: bool,
+    consumed: usize,
+    incomplete_stream: bool,
+}
+
+fn parse_http_raw(raw: &[u8], stream_mode: bool) -> Result<ParsedHttp, String> {
     const MAX_HTTP_HDR: usize = 64 * 1024;
     const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 
@@ -951,26 +963,17 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
         if raw.len() > MAX_HTTP_HDR {
             return Err("HTTP headers exceed 64 KiB limit".to_string());
         }
-        if stream_mode {
-            return Ok(DetachedValue::Map(vec![
-                (
-                    DetachedValue::Str("complete".to_string()),
-                    DetachedValue::Imm(RED_FALSE),
-                ),
-                (
-                    DetachedValue::Str("consumed".to_string()),
-                    DetachedValue::Imm(RedValue::from_int(0).0),
-                ),
-                (
-                    DetachedValue::Str("remainder".to_string()),
-                    DetachedValue::Str(String::from_utf8_lossy(raw).into_owned()),
-                ),
-            ]));
-        }
-        return Ok(DetachedValue::Map(vec![(
-            DetachedValue::Str("complete".to_string()),
-            DetachedValue::Imm(RED_FALSE),
-        )]));
+        return Ok(ParsedHttp {
+            method: String::new(),
+            path: String::new(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: String::new(),
+            keep_alive: false,
+            complete: false,
+            consumed: 0,
+            incomplete_stream: stream_mode,
+        });
     };
     if hdr_end > MAX_HTTP_HDR {
         return Err("HTTP headers exceed 64 KiB limit".to_string());
@@ -988,21 +991,18 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
-    let mut query_entries = Vec::new();
+    let mut query = Vec::new();
     if let Some(qs) = raw_query {
         for pair in qs.split('&') {
             if pair.is_empty() {
                 continue;
             }
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            query_entries.push((
-                DetachedValue::Str(url_decode(k)),
-                DetachedValue::Str(url_decode(v)),
-            ));
+            query.push((url_decode(k), url_decode(v)));
         }
     }
 
-    let mut header_entries = Vec::new();
+    let mut headers = Vec::new();
     let mut content_length: usize = 0;
     let mut is_chunked = false;
     let mut conn_hdr: Option<String> = None;
@@ -1017,7 +1017,7 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
             } else if kl == "connection" {
                 conn_hdr = Some(vt.to_ascii_lowercase());
             }
-            header_entries.push((DetachedValue::Str(kl), DetachedValue::Str(vt)));
+            headers.push((kl, vt));
         }
     }
     if content_length > MAX_HTTP_BODY {
@@ -1050,6 +1050,43 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
     };
 
     if stream_mode && !complete {
+        return Ok(ParsedHttp {
+            method: String::new(),
+            path: String::new(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: String::new(),
+            keep_alive: false,
+            complete: false,
+            consumed: 0,
+            incomplete_stream: true,
+        });
+    }
+
+    let keep_alive = if version == "HTTP/1.0" {
+        conn_hdr
+            .as_deref()
+            .is_some_and(|c| c.contains("keep-alive"))
+    } else {
+        !conn_hdr.as_deref().is_some_and(|c| c.contains("close"))
+    };
+
+    Ok(ParsedHttp {
+        method,
+        path: url_decode(raw_path),
+        query,
+        headers,
+        body,
+        keep_alive,
+        complete,
+        consumed,
+        incomplete_stream: false,
+    })
+}
+
+fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, String> {
+    let parsed = parse_http_raw(raw, stream_mode)?;
+    if parsed.incomplete_stream {
         return Ok(DetachedValue::Map(vec![
             (
                 DetachedValue::Str("complete".to_string()),
@@ -1065,23 +1102,32 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
             ),
         ]));
     }
+    if !stream_mode && !parsed.complete && parsed.method.is_empty() {
+        return Ok(DetachedValue::Map(vec![(
+            DetachedValue::Str("complete".to_string()),
+            DetachedValue::Imm(RED_FALSE),
+        )]));
+    }
 
-    let keep_alive = if version == "HTTP/1.0" {
-        conn_hdr
-            .as_deref()
-            .is_some_and(|c| c.contains("keep-alive"))
-    } else {
-        !conn_hdr.as_deref().is_some_and(|c| c.contains("close"))
-    };
+    let query_entries = parsed
+        .query
+        .into_iter()
+        .map(|(k, v)| (DetachedValue::Str(k), DetachedValue::Str(v)))
+        .collect();
+    let header_entries = parsed
+        .headers
+        .into_iter()
+        .map(|(k, v)| (DetachedValue::Str(k), DetachedValue::Str(v)))
+        .collect();
 
     let mut map = vec![
         (
             DetachedValue::Str("method".into()),
-            DetachedValue::Str(method),
+            DetachedValue::Str(parsed.method),
         ),
         (
             DetachedValue::Str("path".into()),
-            DetachedValue::Str(url_decode(raw_path)),
+            DetachedValue::Str(parsed.path),
         ),
         (
             DetachedValue::Str("query".into()),
@@ -1091,29 +1137,126 @@ fn parse_http_bytes(raw: &[u8], stream_mode: bool) -> Result<DetachedValue, Stri
             DetachedValue::Str("headers".into()),
             DetachedValue::Map(header_entries),
         ),
-        (DetachedValue::Str("body".into()), DetachedValue::Str(body)),
+        (
+            DetachedValue::Str("body".into()),
+            DetachedValue::Str(parsed.body),
+        ),
         (
             DetachedValue::Str("keep_alive".into()),
-            DetachedValue::Imm(if keep_alive { RED_TRUE } else { RED_FALSE }),
+            DetachedValue::Imm(if parsed.keep_alive {
+                RED_TRUE
+            } else {
+                RED_FALSE
+            }),
         ),
         (
             DetachedValue::Str("complete".into()),
-            DetachedValue::Imm(if complete { RED_TRUE } else { RED_FALSE }),
+            DetachedValue::Imm(if parsed.complete { RED_TRUE } else { RED_FALSE }),
         ),
     ];
 
     if stream_mode {
         map.push((
             DetachedValue::Str("consumed".into()),
-            DetachedValue::Imm(RedValue::from_int(consumed as i64).0),
+            DetachedValue::Imm(RedValue::from_int(parsed.consumed as i64).0),
         ));
-        map.push((
-            DetachedValue::Str("remainder".into()),
-            DetachedValue::Str(String::from_utf8_lossy(&raw[consumed..]).into_owned()),
-        ));
+        let rem = if parsed.consumed >= raw.len() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&raw[parsed.consumed..]).into_owned()
+        };
+        map.push((DetachedValue::Str("remainder".into()), DetachedValue::Str(rem)));
     }
 
     Ok(DetachedValue::Map(map))
+}
+
+pub(crate) fn parse_http_bytes_into_heap(
+    heap: &mut ActorHeap,
+    raw: &[u8],
+    stream_mode: bool,
+) -> Result<RedValue, String> {
+    let parsed = parse_http_raw(raw, stream_mode)?;
+    let heap_err = |_| "actor heap out of memory".to_string();
+
+    if parsed.incomplete_stream {
+        let k_complete = heap.alloc_str("complete").map_err(heap_err)?;
+        let k_consumed = heap.alloc_str("consumed").map_err(heap_err)?;
+        let k_remainder = heap.alloc_str("remainder").map_err(heap_err)?;
+        let v_rem = heap
+            .alloc_str(String::from_utf8_lossy(raw).into_owned())
+            .map_err(heap_err)?;
+        return heap
+            .alloc_map(vec![
+                (k_complete, RedValue(RED_FALSE)),
+                (k_consumed, RedValue::from_int(0)),
+                (k_remainder, v_rem),
+            ])
+            .map_err(heap_err);
+    }
+    if !stream_mode && !parsed.complete && parsed.method.is_empty() {
+        let k_complete = heap.alloc_str("complete").map_err(heap_err)?;
+        return heap
+            .alloc_map(vec![(k_complete, RedValue(RED_FALSE))])
+            .map_err(heap_err);
+    }
+
+    let mut query_entries = Vec::with_capacity(parsed.query.len());
+    for (k, v) in parsed.query {
+        let hk = heap.alloc_str(k).map_err(heap_err)?;
+        let hv = heap.alloc_str(v).map_err(heap_err)?;
+        query_entries.push((hk, hv));
+    }
+    let query_map = heap.alloc_map(query_entries).map_err(heap_err)?;
+
+    let mut header_entries = Vec::with_capacity(parsed.headers.len());
+    for (k, v) in parsed.headers {
+        let hk = heap.alloc_str(k).map_err(heap_err)?;
+        let hv = heap.alloc_str(v).map_err(heap_err)?;
+        header_entries.push((hk, hv));
+    }
+    let headers_map = heap.alloc_map(header_entries).map_err(heap_err)?;
+
+    let k_method = heap.alloc_str("method").map_err(heap_err)?;
+    let v_method = heap.alloc_str(parsed.method).map_err(heap_err)?;
+    let k_path = heap.alloc_str("path").map_err(heap_err)?;
+    let v_path = heap.alloc_str(parsed.path).map_err(heap_err)?;
+    let k_query = heap.alloc_str("query").map_err(heap_err)?;
+    let k_headers = heap.alloc_str("headers").map_err(heap_err)?;
+    let k_body = heap.alloc_str("body").map_err(heap_err)?;
+    let v_body = heap.alloc_str(parsed.body).map_err(heap_err)?;
+    let k_ka = heap.alloc_str("keep_alive").map_err(heap_err)?;
+    let v_ka = RedValue(if parsed.keep_alive {
+        RED_TRUE
+    } else {
+        RED_FALSE
+    });
+    let k_complete = heap.alloc_str("complete").map_err(heap_err)?;
+    let v_complete = RedValue(if parsed.complete { RED_TRUE } else { RED_FALSE });
+
+    let mut map = Vec::with_capacity(if stream_mode { 9 } else { 7 });
+    map.push((k_method, v_method));
+    map.push((k_path, v_path));
+    map.push((k_query, query_map));
+    map.push((k_headers, headers_map));
+    map.push((k_body, v_body));
+    map.push((k_ka, v_ka));
+    map.push((k_complete, v_complete));
+
+    if stream_mode {
+        let k_consumed = heap.alloc_str("consumed").map_err(heap_err)?;
+        let k_remainder = heap.alloc_str("remainder").map_err(heap_err)?;
+        let v_rem = if parsed.consumed >= raw.len() {
+            heap.alloc_str("").map_err(heap_err)?
+        } else {
+            heap.alloc_str(String::from_utf8_lossy(&raw[parsed.consumed..]).into_owned())
+                .map_err(heap_err)?
+        };
+        map.push((k_consumed, RedValue::from_int(parsed.consumed as i64)));
+        map.push((k_remainder, v_rem));
+    }
+
+    heap.alloc_map(map).map_err(heap_err)
 }
 
 fn nif_http_parse_request(args: &[DetachedValue]) -> Result<DetachedValue, String> {

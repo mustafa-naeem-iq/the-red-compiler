@@ -22,6 +22,7 @@ use crate::actor::{
     ACTOR_HELPER_PUSH_ARG, ACTOR_HELPER_PUTS, ACTOR_HELPER_RAISE, ACTOR_HELPER_RANGE_BOUNDS,
     ACTOR_HELPER_RANGE_NEW, ACTOR_HELPER_RANGE_NEW_EXCL, ACTOR_HELPER_RANGE_TO_A,
     ACTOR_HELPER_ARR_EXTEND, ACTOR_HELPER_ARR_SLICE,
+    ACTOR_HELPER_HTTP_PARSE_REQUEST, ACTOR_HELPER_HTTP_PARSE_STREAM,
     ACTOR_HELPER_MAP_MERGE, ACTOR_HELPER_PUSH_ARGS_ARRAY,
     ACTOR_HELPER_REGEX_GSUB, ACTOR_HELPER_REGEX_MATCH, ACTOR_HELPER_REGEX_MATCH_BOOL,
     ACTOR_HELPER_REGEX_MATCH_INDEX, ACTOR_HELPER_REGEX_NEW, ACTOR_HELPER_REGEX_SCAN,
@@ -3600,10 +3601,7 @@ fn collect_symbols_in_expr(expr: &Expr, acc: &mut Vec<(String, u32)>) {
             block,
             block_arg,
         } => {
-            if matches!(
-                name.as_str(),
-                "http_parse_request" | "http_parse_stream" | "env_get"
-            ) {
+            if matches!(name.as_str(), "env_get") {
                 acc.push((name.clone(), intern_symbol(name)));
             }
             for a in args {
@@ -9876,7 +9874,25 @@ impl<'a> FnLowerer<'a> {
                 };
                 Ok(self.b.call_helper(ACTOR_HELPER_CRASH, code, self.zero))
             }
-            "http_parse_request" | "http_parse_stream" | "env_get" => {
+            "http_parse_stream" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("http_parse_stream expects (arg)"));
+                }
+                let raw = self.lower_expr(&args[0])?;
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_HTTP_PARSE_STREAM, raw, self.zero))
+            }
+            "http_parse_request" => {
+                if args.len() != 1 {
+                    return Err(RubyFrontendError::new("http_parse_request expects (arg)"));
+                }
+                let raw = self.lower_expr(&args[0])?;
+                Ok(self
+                    .b
+                    .call_helper(ACTOR_HELPER_HTTP_PARSE_REQUEST, raw, self.zero))
+            }
+            "env_get" => {
                 if args.len() != 1 {
                     return Err(RubyFrontendError::new(format!("{name} expects (arg)")));
                 }
