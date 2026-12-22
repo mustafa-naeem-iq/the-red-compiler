@@ -1178,7 +1178,9 @@ impl Parser {
             self.skip_newlines();
             match self.cur().kind {
                 TokenKind::Eof => break,
-                TokenKind::KwModule => self.parse_module_into("", &mut modules, &mut classes, &mut functions)?,
+                TokenKind::KwModule => {
+                    self.parse_module_into("", &mut modules, &mut classes, &mut functions)?
+                }
                 TokenKind::KwClass => classes.push(self.parse_class_with_prefix("")?),
                 TokenKind::KwDef => functions.push(self.parse_def()?),
                 _ => top_level.push(self.parse_stmt()?),
@@ -10206,7 +10208,9 @@ fn load_ruby_program_with_files(
         });
     }
 
-    // Phase 2: transitively invalidate removed or modified slots via persisted rev_deps.
+    // Phase 2: only reset removed slots to the interpreter; for modified live slots,
+    // gather transitive reverse-inlining dependents read-only so old native code stays
+    // active in `DispatchTable` throughout recompilation (zero-gap atomic hot-swap).
     let active_names: HashSet<&str> = layout.slot_names.iter().map(|s| s.as_str()).collect();
     let mut invalidated_set: HashSet<SlotId> = HashSet::new();
     if let Some(m) = &prev_manifest {
@@ -10222,15 +10226,13 @@ fn load_ruby_program_with_files(
     }
     for s in &lowered {
         if s.changed {
-            let list = sys.invalidate_slot(s.slot_id).map_err(|e| {
-                RubyFrontendError::new(format!("invalidate failed for {}: {e}", s.slot_name))
-            })?;
-            invalidated_set.extend(list);
+            invalidated_set.extend(sys.transitive_rev_deps(s.slot_id));
         }
     }
 
-    // Phase 3: paint changed/new slots first (so ir_templates hold fresh callee IR),
-    // then paint any transitively invalidated callers whose own keys were unchanged.
+    // Phase 3: paint changed/new slots first (updating ir_templates and atomically
+    // swapping DispatchTable old_native_ptr -> new_native_ptr), then force-repaint
+    // unchanged callers whose inlined callees changed.
     let mut cold_compiled = 0usize;
     let mut warm_hits = 0usize;
     let mut pending_callers: Vec<&LoweredSlot<'_>> = Vec::new();
@@ -10251,9 +10253,9 @@ fn load_ruby_program_with_files(
         }
     }
     for s in pending_callers {
-        sys.paint_actor_ir(s.slot_id, s.key, quality, &s.ir)
+        sys.repaint_actor_ir(s.slot_id, s.key, quality, &s.ir)
             .map_err(|e| {
-                RubyFrontendError::new(format!("paint failed for {}: {e}", s.slot_name))
+                RubyFrontendError::new(format!("repaint failed for {}: {e}", s.slot_name))
             })?;
         cold_compiled += 1;
     }
@@ -10489,11 +10491,34 @@ pub fn load_ruby_file_with_pkgs(
     let mut external_fns = BTreeMap::new();
     let mut external_class_methods = BTreeMap::new();
     let mut external_class_fields = BTreeMap::new();
+    let mut all_pkgs_warm = true;
     for pkg in pkgs {
         let info = link_and_load_pkg(sys, pkg, quality).map_err(RubyFrontendError::new)?;
+        if info.cold_compiled > 0 {
+            all_pkgs_warm = false;
+        }
         external_fns.extend(info.exported_fns);
         external_class_methods.extend(info.exported_class_methods);
         external_class_fields.extend(info.exported_class_fields);
+    }
+    if all_pkgs_warm {
+        if let Some(manifest) = sys.manifest() {
+            if manifest_matches_disk(sys, path, &manifest, quality) {
+                let active_slot_ids: BTreeMap<String, SlotId> = manifest
+                    .slot_names
+                    .iter()
+                    .filter_map(|n| manifest.slot_map.get(n).map(|&sid| (n.clone(), sid)))
+                    .collect();
+                let warm_hits = manifest.slot_names.len();
+                return Ok(LoadedRubyProgram {
+                    entry_slot: manifest.entry_slot,
+                    slot_names: manifest.slot_names,
+                    slot_ids: active_slot_ids,
+                    cold_compiled: 0,
+                    warm_hits,
+                });
+            }
+        }
     }
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
@@ -10710,7 +10735,7 @@ pub fn reload_ruby_file_if_changed(
     let mut combined = String::new();
     let mut files = Vec::new();
     preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
-    let prog = load_ruby_program_with_files(
+    load_ruby_program_with_files(
         sys,
         &combined,
         quality,
@@ -10718,6 +10743,46 @@ pub fn reload_ruby_file_if_changed(
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
-    )?;
-    Ok(Some(prog))
+    )
+    .map(Some)
+}
+
+/// Live hot-reload poll helper for `--watch` when linked against immutable `.red.pkg`
+/// libraries: returns `Ok(None)` without reading or parsing when `sys.manifest()` matches
+/// disk, otherwise re-resolves external package bindings and reloads only changed slots.
+pub fn reload_ruby_file_if_changed_with_pkgs(
+    sys: &ActorSystem,
+    path: &Path,
+    pkgs: &[RedPkg],
+    quality: CoatQuality,
+) -> Result<Option<LoadedRubyProgram>, RubyFrontendError> {
+    if let Some(manifest) = sys.manifest() {
+        if manifest_matches_disk(sys, path, &manifest, quality) {
+            return Ok(None);
+        }
+    }
+    let mut external_fns = BTreeMap::new();
+    let mut external_class_methods = BTreeMap::new();
+    let mut external_class_fields = BTreeMap::new();
+    for pkg in pkgs {
+        let info = link_and_load_pkg(sys, pkg, quality).map_err(RubyFrontendError::new)?;
+        external_fns.extend(info.exported_fns);
+        external_class_methods.extend(info.exported_class_methods);
+        external_class_fields.extend(info.exported_class_fields);
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut combined = String::new();
+    let mut files = Vec::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    load_ruby_program_with_files(
+        sys,
+        &combined,
+        quality,
+        files,
+        &external_fns,
+        &external_class_methods,
+        &external_class_fields,
+    )
+    .map(Some)
 }

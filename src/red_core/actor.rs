@@ -2028,6 +2028,10 @@ impl ActorSystem {
         self.inner.invalidate_slot(slot_id)
     }
 
+    pub fn transitive_rev_deps(&self, slot_id: SlotId) -> Vec<SlotId> {
+        self.inner.transitive_rev_deps(slot_id)
+    }
+
     pub fn paint_actor_ir(
         &self,
         slot_id: SlotId,
@@ -2036,6 +2040,16 @@ impl ActorSystem {
         ir: &IrFunction,
     ) -> io::Result<PaintOutcome> {
         self.inner.paint_actor_ir(slot_id, key, quality, ir)
+    }
+
+    pub fn repaint_actor_ir(
+        &self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        ir: &IrFunction,
+    ) -> io::Result<PaintOutcome> {
+        self.inner.repaint_actor_ir(slot_id, key, quality, ir)
     }
 
     pub fn paint_yarv_actor(
@@ -2637,6 +2651,10 @@ impl ActorSystemInner {
         self.engine.lock().unwrap().invalidate(slot_id)
     }
 
+    fn transitive_rev_deps(&self, slot_id: SlotId) -> Vec<SlotId> {
+        self.engine.lock().unwrap().transitive_rev_deps(slot_id)
+    }
+
     fn paint_actor_ir(
         &self,
         slot_id: SlotId,
@@ -2649,6 +2667,20 @@ impl ActorSystemInner {
             .lock()
             .unwrap()
             .paint_tiered(slot_id, key, quality, &reduced)
+    }
+
+    fn repaint_actor_ir(
+        &self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        ir: &IrFunction,
+    ) -> io::Result<PaintOutcome> {
+        let reduced = inject_reductions(ir, 1);
+        self.engine
+            .lock()
+            .unwrap()
+            .paint_tiered_force(slot_id, key, quality, &reduced)
     }
 
     fn paint_yarv_actor(

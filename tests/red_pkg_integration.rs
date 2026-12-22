@@ -165,8 +165,9 @@ end
     )
     .expect("write app");
 
-    let prog = load_ruby_file_with_pkgs(&sys, &app_path, &[loaded_a, loaded_b], CoatQuality::Sealed)
-        .expect("load app with pkgs");
+    let prog =
+        load_ruby_file_with_pkgs(&sys, &app_path, &[loaded_a, loaded_b], CoatQuality::Sealed)
+            .expect("load app with pkgs");
 
     // Only app.rb should be tracked in manifest.files (immutable .red.pkg excluded from --watch).
     let manifest = sys.manifest().expect("manifest");
@@ -200,8 +201,8 @@ fn updating_red_pkg_hot_swaps_and_invalidates_ruby_caller() {
     let pkg_v2 = pack_ruby_program("def pkg_bonus(x)\n  x + 100\nend\n", "bonus").expect("pack v2");
 
     let sys = ActorSystem::open(&slab, 64, 512 * 1024, 2, 1000).expect("open");
-    let p1 = load_ruby_file_with_pkgs(&sys, &app_path, &[pkg_v1], CoatQuality::Sealed)
-        .expect("load v1");
+    let p1 =
+        load_ruby_file_with_pkgs(&sys, &app_path, &[pkg_v1], CoatQuality::Sealed).expect("load v1");
     let r1 = run_ruby_main(
         &sys,
         &p1,
@@ -211,8 +212,8 @@ fn updating_red_pkg_hot_swaps_and_invalidates_ruby_caller() {
     .expect("run v1");
     assert_eq!(r1, DetachedValue::Imm(RedValue::from_int(28).0));
 
-    let p2 = load_ruby_file_with_pkgs(&sys, &app_path, &[pkg_v2], CoatQuality::Sealed)
-        .expect("load v2");
+    let p2 =
+        load_ruby_file_with_pkgs(&sys, &app_path, &[pkg_v2], CoatQuality::Sealed).expect("load v2");
     assert_eq!(p2.entry_slot, p1.entry_slot);
     let r2 = run_ruby_main(
         &sys,
@@ -271,4 +272,125 @@ fn cli_red_pack_and_red_run_with_pkg() {
         String::from_utf8_lossy(&run_out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "42");
+}
+
+#[test]
+fn hot_reload_with_linked_pkg_keeps_bindings_and_skips_unchanged_boot() {
+    let tmp = TempDir::new("pkg_watch_reload");
+    let lib_rb = tmp.path("util.rb");
+    let app_rb = tmp.path("app.rb");
+    let slab = tmp.path("app.red.dust");
+
+    fs::write(
+        &lib_rb,
+        r#"
+module Demo
+  class Adder
+    def initialize(base)
+      @base = base
+    end
+
+    def add(x)
+      @base + x
+    end
+  end
+end
+
+def double_val(x)
+  x * 2
+end
+"#,
+    )
+    .expect("write lib");
+
+    let pkg = pack_ruby_file(&lib_rb, "demo_util").expect("pack lib");
+    fs::write(
+        &app_rb,
+        r#"
+def main(state, msg)
+  a = Demo::Adder.new(10)
+  a.add(double_val(msg))
+end
+"#,
+    )
+    .expect("write app v1");
+
+    {
+        let sys = ActorSystem::open(&slab, 64, 256 * 1024, 2, 1000).expect("open cold");
+        let p1 = red_compiler::load_ruby_file_with_pkgs(
+            &sys,
+            &app_rb,
+            &[pkg.clone()],
+            CoatQuality::Sealed,
+        )
+        .expect("load v1");
+        assert!(p1.cold_compiled > 0);
+        let r1 = run_ruby_main(
+            &sys,
+            &p1,
+            DetachedValue::Imm(RedValue::from_int(5).0),
+            Duration::from_secs(2),
+        )
+        .expect("run v1");
+        assert_eq!(r1, DetachedValue::Imm(RedValue::from_int(20).0));
+
+        // Unchanged poll must return Ok(None) without recompiling.
+        assert!(red_compiler::reload_ruby_file_if_changed_with_pkgs(
+            &sys,
+            &app_rb,
+            &[pkg.clone()],
+            CoatQuality::Sealed
+        )
+        .expect("poll unchanged")
+        .is_none());
+
+        // Edit app to change multiplier/base while keeping pkg class & fn calls.
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(
+            &app_rb,
+            r#"
+def main(state, msg)
+  a = Demo::Adder.new(100)
+  a.add(double_val(msg))
+end
+"#,
+        )
+        .expect("write app v2");
+
+        let p2 = red_compiler::reload_ruby_file_if_changed_with_pkgs(
+            &sys,
+            &app_rb,
+            &[pkg.clone()],
+            CoatQuality::Sealed,
+        )
+        .expect("reload v2")
+        .expect("should reload changed app");
+        assert_eq!(p2.entry_slot, p1.entry_slot);
+        let r2 = run_ruby_main(
+            &sys,
+            &p2,
+            DetachedValue::Imm(RedValue::from_int(5).0),
+            Duration::from_secs(2),
+        )
+        .expect("run v2");
+        assert_eq!(r2, DetachedValue::Imm(RedValue::from_int(110).0));
+    }
+
+    // Reopen fresh ActorSystem on the same slab: warm load skips re-parsing completely.
+    {
+        let sys = ActorSystem::open(&slab, 64, 256 * 1024, 2, 1000).expect("open warm");
+        let p_warm =
+            red_compiler::load_ruby_file_with_pkgs(&sys, &app_rb, &[pkg], CoatQuality::Sealed)
+                .expect("warm load");
+        assert_eq!(p_warm.cold_compiled, 0);
+        assert!(p_warm.warm_hits > 0);
+        let r_warm = run_ruby_main(
+            &sys,
+            &p_warm,
+            DetachedValue::Imm(RedValue::from_int(5).0),
+            Duration::from_secs(2),
+        )
+        .expect("run warm");
+        assert_eq!(r_warm, DetachedValue::Imm(RedValue::from_int(110).0));
+    }
 }

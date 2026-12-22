@@ -7,9 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use red_compiler::{
-    install_shutdown_signal_flag, link_and_load_pkg, load_ruby_file, load_ruby_file_with_pkgs,
-    pack_ruby_file, reload_ruby_file_if_changed, run_ruby_main, ActorId, ActorSystem, CoatQuality,
-    DetachedValue, NodeConfig, PortPoolConfig, RedPkg, RED_NIL,
+    install_shutdown_signal_flag, load_ruby_file, load_ruby_file_with_pkgs, pack_ruby_file,
+    reload_ruby_file_if_changed, reload_ruby_file_if_changed_with_pkgs, run_ruby_main, ActorId,
+    ActorSystem, CoatQuality, DetachedValue, NodeConfig, PortPoolConfig, RedPkg, RED_NIL,
 };
 
 static SERVE_STOP: AtomicBool = AtomicBool::new(false);
@@ -419,27 +419,21 @@ fn main() {
                 }
             }
             let t0 = Instant::now();
+            let mut loaded_pkgs: Vec<RedPkg> = Vec::new();
             let prog = if pkgs.is_empty() {
                 load_ruby_file(&sys, &file, CoatQuality::Sealed)
             } else {
-                let loaded_pkgs: Vec<RedPkg> = pkgs
+                loaded_pkgs = pkgs
                     .iter()
                     .map(|p| {
                         let pkg = RedPkg::load(p).unwrap_or_else(|e| {
                             eprintln!("error loading pkg {}: {e}", p.display());
                             process::exit(1);
                         });
-                        let info =
-                            link_and_load_pkg(&sys, &pkg, CoatQuality::Sealed).unwrap_or_else(|e| {
-                                eprintln!("error linking pkg {}: {e}", p.display());
-                                process::exit(1);
-                            });
                         eprintln!(
-                            "[red pkg] name={} fns={} cold={} warm={}",
-                            info.name,
-                            info.slot_ids.len(),
-                            info.cold_compiled,
-                            info.warm_hits
+                            "[red pkg] loaded name={} fns={}",
+                            pkg.name,
+                            pkg.functions.len()
                         );
                         pkg
                     })
@@ -476,7 +470,17 @@ fn main() {
                     if watch && last_poll.elapsed() >= Duration::from_millis(100) {
                         last_poll = Instant::now();
                         let rt0 = Instant::now();
-                        match reload_ruby_file_if_changed(&sys, &file, CoatQuality::Sealed) {
+                        let reload_res = if loaded_pkgs.is_empty() {
+                            reload_ruby_file_if_changed(&sys, &file, CoatQuality::Sealed)
+                        } else {
+                            reload_ruby_file_if_changed_with_pkgs(
+                                &sys,
+                                &file,
+                                &loaded_pkgs,
+                                CoatQuality::Sealed,
+                            )
+                        };
+                        match reload_res {
                             Ok(Some(updated)) => {
                                 eprintln!(
                                     "[red watch] reloaded cold={} warm={} time={:.2?}",

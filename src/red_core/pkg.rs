@@ -436,18 +436,24 @@ pub fn link_and_load_pkg(
         });
     }
 
-    // Phase 2: transitively invalidate changed package functions via persisted rev_deps.
+    // Phase 2: gather transitive reverse-inlining dependents read-only so active
+    // package functions stay live in `DispatchTable` during recompilation.
+    // External callers outside this package are invalidated so their host reload repaints them.
+    let prepared_ids: HashSet<SlotId> = prepared.iter().map(|p| p.slot_id).collect();
     let mut invalidated_set = HashSet::new();
     for f in &prepared {
         if f.changed {
-            let list = sys
-                .invalidate_slot(f.slot_id)
-                .map_err(|e| format!("invalidate failed for {}: {e}", f.name))?;
-            invalidated_set.extend(list);
+            invalidated_set.extend(sys.transitive_rev_deps(f.slot_id));
+        }
+    }
+    for &id in &invalidated_set {
+        if !prepared_ids.contains(&id) {
+            sys.invalidate_slot(id)
+                .map_err(|e| format!("invalidate failed for external slot {id}: {e}"))?;
         }
     }
 
-    // Phase 3: paint changed/new slots first, then invalidated callers.
+    // Phase 3: paint changed/new slots first, then force-repaint unchanged package callers.
     let mut cold_compiled = 0usize;
     let mut warm_hits = 0usize;
     let mut pending = Vec::new();
@@ -465,8 +471,8 @@ pub fn link_and_load_pkg(
         }
     }
     for f in pending {
-        sys.paint_actor_ir(f.slot_id, f.key, quality, &f.ir)
-            .map_err(|e| format!("paint failed for {}: {e}", f.name))?;
+        sys.repaint_actor_ir(f.slot_id, f.key, quality, &f.ir)
+            .map_err(|e| format!("repaint failed for {}: {e}", f.name))?;
         cold_compiled += 1;
     }
 

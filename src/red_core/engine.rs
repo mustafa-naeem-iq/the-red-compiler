@@ -133,6 +133,18 @@ impl CodeKvEngine {
         inlined_deps: &[SlotId],
         raw_pic_code: &[u8],
     ) -> io::Result<PaintOutcome> {
+        self.paint_inner(slot_id, key, quality, inlined_deps, raw_pic_code, false)
+    }
+
+    fn paint_inner(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        inlined_deps: &[SlotId],
+        raw_pic_code: &[u8],
+        force: bool,
+    ) -> io::Result<PaintOutcome> {
         if (slot_id as usize) >= self.dispatch.len() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -146,13 +158,15 @@ impl CodeKvEngine {
             ));
         }
 
-        if let Some(existing) = self.slab.active_records().get(&slot_id) {
-            if existing.key == key {
-                if existing.quality == CoatQuality::Sealed {
-                    return Ok(PaintOutcome::SkippedAlreadySealed);
-                }
-                if quality <= existing.quality {
-                    return Ok(PaintOutcome::SkippedNotHigherQuality);
+        if !force {
+            if let Some(existing) = self.slab.active_records().get(&slot_id) {
+                if existing.key == key {
+                    if existing.quality == CoatQuality::Sealed {
+                        return Ok(PaintOutcome::SkippedAlreadySealed);
+                    }
+                    if quality <= existing.quality {
+                        return Ok(PaintOutcome::SkippedNotHigherQuality);
+                    }
                 }
             }
         }
@@ -198,6 +212,29 @@ impl CodeKvEngine {
         quality: CoatQuality,
         func: &IrFunction,
     ) -> io::Result<PaintOutcome> {
+        self.paint_tiered_inner(slot_id, key, quality, func, false)
+    }
+
+    /// Re-optimizes and atomically swaps `slot_id` in place even if `existing.key == key`,
+    /// keeping the previous native code live in `DispatchTable` throughout compilation.
+    pub fn paint_tiered_force(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        func: &IrFunction,
+    ) -> io::Result<PaintOutcome> {
+        self.paint_tiered_inner(slot_id, key, quality, func, true)
+    }
+
+    fn paint_tiered_inner(
+        &mut self,
+        slot_id: SlotId,
+        key: SlotKey,
+        quality: CoatQuality,
+        func: &IrFunction,
+        force: bool,
+    ) -> io::Result<PaintOutcome> {
         if (slot_id as usize) >= self.dispatch.len() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -211,13 +248,15 @@ impl CodeKvEngine {
             ));
         }
 
-        if let Some(existing) = self.slab.active_records().get(&slot_id) {
-            if existing.key == key {
-                if existing.quality == CoatQuality::Sealed {
-                    return Ok(PaintOutcome::SkippedAlreadySealed);
-                }
-                if quality <= existing.quality {
-                    return Ok(PaintOutcome::SkippedNotHigherQuality);
+        if !force {
+            if let Some(existing) = self.slab.active_records().get(&slot_id) {
+                if existing.key == key {
+                    if existing.quality == CoatQuality::Sealed {
+                        return Ok(PaintOutcome::SkippedAlreadySealed);
+                    }
+                    if quality <= existing.quality {
+                        return Ok(PaintOutcome::SkippedNotHigherQuality);
+                    }
                 }
             }
         }
@@ -226,20 +265,14 @@ impl CodeKvEngine {
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
         let code = codegen::compile_host(&opt_res.func)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{e:?}")))?;
-        let out = self.paint(slot_id, key, quality, &opt_res.inlined_deps, &code)?;
+        let out = self.paint_inner(slot_id, key, quality, &opt_res.inlined_deps, &code, force)?;
         self.ir_templates.insert(slot_id, func.clone());
         Ok(out)
     }
 
-    /// Invalidates `slot_id` and transitively invalidates all caller slots that inlined it.
-    pub fn invalidate(&mut self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
-        if (slot_id as usize) >= self.dispatch.len() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("slot_id {slot_id} out of range"),
-            ));
-        }
-
+    /// Returns `slot_id` and all callers that transitively inlined it, without modifying
+    /// `DispatchTable`, `slab`, `rev_deps`, or `ir_templates`.
+    pub fn transitive_rev_deps(&self, slot_id: SlotId) -> Vec<SlotId> {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         visited.insert(slot_id);
@@ -255,7 +288,19 @@ impl CodeKvEngine {
             }
         }
 
-        let invalidated: Vec<SlotId> = visited.into_iter().collect();
+        visited.into_iter().collect()
+    }
+
+    /// Invalidates `slot_id` and transitively invalidates all caller slots that inlined it.
+    pub fn invalidate(&mut self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
+        if (slot_id as usize) >= self.dispatch.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("slot_id {slot_id} out of range"),
+            ));
+        }
+
+        let invalidated = self.transitive_rev_deps(slot_id);
         for &id in &invalidated {
             self.dispatch.reset_to_interpreter(id);
             self.detach_deps(id);

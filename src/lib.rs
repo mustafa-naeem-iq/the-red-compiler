@@ -63,8 +63,8 @@ pub use pkg::{
 pub use port::{PortMetrics, PortPoolConfig};
 pub use ruby_frontend::{
     load_ruby_file, load_ruby_file_with_pkgs, load_ruby_program, pack_ruby_file, pack_ruby_program,
-    preprocess_ruby_file, reload_ruby_file_if_changed, run_ruby_main, LoadedRubyProgram,
-    RubyFrontendError,
+    preprocess_ruby_file, reload_ruby_file_if_changed, reload_ruby_file_if_changed_with_pkgs,
+    run_ruby_main, LoadedRubyProgram, RubyFrontendError,
 };
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::{CoatQuality, ManifestFileEntry, SlabManifest};

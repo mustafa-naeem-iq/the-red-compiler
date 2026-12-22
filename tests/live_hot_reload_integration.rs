@@ -85,8 +85,13 @@ end
     );
 
     // Create a live v1 object carrying only 2 slots: [@a, @b].
-    let old_obj = run_ruby_main(&sys, &p1, DetachedValue::Imm(RED_NIL), Duration::from_secs(2))
-        .expect("create v1 object");
+    let old_obj = run_ruby_main(
+        &sys,
+        &p1,
+        DetachedValue::Imm(RED_NIL),
+        Duration::from_secs(2),
+    )
+    .expect("create v1 object");
     match &old_obj {
         DetachedValue::Object { fields, .. } => assert_eq!(fields.len(), 2),
         other => panic!("expected Object, got {other:?}"),
@@ -175,9 +180,11 @@ fn live_reload_handles_unchanged_syntax_error_and_atomic_hot_swap() {
     );
 
     // Unchanged file: poll returns Ok(None) with zero recompile.
-    assert!(reload_ruby_file_if_changed(&sys, &app_path, CoatQuality::Sealed)
-        .expect("poll unchanged")
-        .is_none());
+    assert!(
+        reload_ruby_file_if_changed(&sys, &app_path, CoatQuality::Sealed)
+            .expect("poll unchanged")
+            .is_none()
+    );
 
     // Write broken syntax: reload fails safely without corrupting the live dispatch slot.
     fs::write(&app_path, "def compute(x\n  BROKEN !!!\n").expect("write broken");
@@ -216,5 +223,124 @@ fn live_reload_handles_unchanged_syntax_error_and_atomic_hot_swap() {
     assert_eq!(
         sys.actor_detached_state(pid1),
         Some(DetachedValue::Imm(RedValue::from_int(500).0))
+    );
+}
+
+#[test]
+fn concurrent_hot_reload_never_drops_to_interpreter_fallback() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+
+    let tmp = TempDir::new("concurrent_zero_gap");
+    let app_path = tmp.path("svc.rb");
+    let slab_path = tmp.path("svc.red.dust");
+
+    let make_src = |ver: i64| {
+        format!(
+            r#"
+class Counter
+  attr_accessor :hits
+
+  def initialize
+    @hits = 0
+  end
+
+  def ver
+    {ver}
+  end
+
+  def step
+    @hits += 1
+    @hits
+  end
+end
+
+def worker(state, msg)
+  if state.nil?
+    state = Counter.new
+  end
+  if type_of(msg) == 8
+    reply_to = msg[0]
+    seq = msg[1]
+    send(reply_to, [state.ver, state.step, seq])
+  end
+  state
+end
+
+def client(state, msg)
+  target = msg[0]
+  seq = msg[1]
+  send(target, [self_pid, seq])
+  receive
+end
+
+def main(state, msg)
+  worker(state, msg)
+end
+"#
+        )
+    };
+
+    fs::write(&app_path, make_src(1)).expect("write v1");
+    let sys = Arc::new(ActorSystem::open(&slab_path, 64, 512 * 1024, 4, 5000).expect("open"));
+    let p1 = load_ruby_file(&sys, &app_path, CoatQuality::Sealed).expect("load v1");
+    let worker_slot = p1.slot_ids["worker"];
+    let client_slot = p1.slot_ids["client"];
+    let worker_pid = sys.spawn(worker_slot, RED_NIL);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sys_t = Arc::clone(&sys);
+    let stop_t = Arc::clone(&stop);
+    let hammer = thread::spawn(move || {
+        let mut seq = 0i64;
+        let mut seen = Vec::new();
+        while !stop_t.load(Ordering::Acquire) {
+            let cpid = sys_t.spawn(client_slot, RED_NIL);
+            let req = DetachedValue::Array(vec![
+                DetachedValue::Imm(RedValue::from_pid(worker_pid.0).0),
+                DetachedValue::Imm(RedValue::from_int(seq).0),
+            ]);
+            assert!(sys_t.send_detached(ActorId(0), cpid, req));
+            assert!(sys_t.wait_idle(Duration::from_secs(2)));
+            let out = sys_t
+                .actor_detached_state(cpid)
+                .expect("client must have state");
+            match out {
+                DetachedValue::Array(items) if items.len() == 3 => {
+                    let DetachedValue::Imm(raw_ver) = items[0] else {
+                        panic!("non-int version: {items:?}");
+                    };
+                    let ver = RedValue(raw_ver).as_int().expect("ver int");
+                    assert!(
+                        (1..=4).contains(&ver),
+                        "unexpected version {ver} (possible fallback!)"
+                    );
+                    seen.push(ver);
+                }
+                other => panic!("unexpected reply during live reload: {other:?}"),
+            }
+            seq += 1;
+        }
+        seen
+    });
+
+    for ver in 2..=4 {
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&app_path, make_src(ver)).expect("write next version");
+        let res = reload_ruby_file_if_changed(&sys, &app_path, CoatQuality::Sealed)
+            .expect("reload ok")
+            .expect("reload changed");
+        assert!(res.cold_compiled >= 1);
+    }
+    thread::sleep(Duration::from_millis(30));
+    stop.store(true, Ordering::Release);
+    let seen = hammer.join().expect("hammer thread");
+    assert!(
+        seen.contains(&1) && seen.contains(&4),
+        "expected traffic to observe v1 and v4, saw {:?}",
+        seen.iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
     );
 }
