@@ -11,7 +11,7 @@ use crate::dispatch::{
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::IrFunction;
 use crate::opt;
-use crate::slab::{CoatQuality, RawSlabFile, SlabRecord};
+use crate::slab::{CoatQuality, RawSlabFile, SlabManifest, SlabRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaintOutcome {
@@ -105,6 +105,14 @@ impl CodeKvEngine {
 
     pub fn active_key(&self, slot_id: SlotId) -> Option<SlotKey> {
         self.slab.active_records().get(&slot_id).map(|r| r.key)
+    }
+
+    pub fn manifest(&self) -> Option<&SlabManifest> {
+        self.slab.manifest()
+    }
+
+    pub fn set_manifest(&mut self, manifest: &SlabManifest) -> io::Result<()> {
+        self.slab.append_manifest(manifest)
     }
 
     fn detach_deps(&mut self, caller: SlotId) {

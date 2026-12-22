@@ -18,7 +18,7 @@ use crate::nif::{DirtyJob, DirtyJobKind, NifFn, NifKind, NifRegistry};
 use crate::opt::inject_reductions;
 use crate::port::{PortMetrics, PortPoolConfig, PortRegistry};
 use crate::runtime_lifter::RuntimeCatalog;
-use crate::slab::CoatQuality;
+use crate::slab::{CoatQuality, SlabManifest};
 use crate::value::{
     intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
     RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
@@ -2016,6 +2016,18 @@ impl ActorSystem {
         self.inner.matches_active_key(slot_id, expected)
     }
 
+    pub fn manifest(&self) -> Option<SlabManifest> {
+        self.inner.manifest()
+    }
+
+    pub fn set_manifest(&self, manifest: &SlabManifest) -> io::Result<()> {
+        self.inner.set_manifest(manifest)
+    }
+
+    pub fn invalidate_slot(&self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
+        self.inner.invalidate_slot(slot_id)
+    }
+
     pub fn paint_actor_ir(
         &self,
         slot_id: SlotId,
@@ -2611,6 +2623,18 @@ impl ActorSystemInner {
             .unwrap()
             .active_key(slot_id)
             .is_some_and(|k| k == expected)
+    }
+
+    fn manifest(&self) -> Option<SlabManifest> {
+        self.engine.lock().unwrap().manifest().cloned()
+    }
+
+    fn set_manifest(&self, manifest: &SlabManifest) -> io::Result<()> {
+        self.engine.lock().unwrap().set_manifest(manifest)
+    }
+
+    fn invalidate_slot(&self, slot_id: SlotId) -> io::Result<Vec<SlotId>> {
+        self.engine.lock().unwrap().invalidate(slot_id)
     }
 
     fn paint_actor_ir(

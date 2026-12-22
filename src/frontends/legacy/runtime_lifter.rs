@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use crate::ir::{Inst, IrBuilder, IrError, IrFunction, LabelId, SelectCond, VReg};
 use crate::opt;
 
-const BUILTIN_MRI_C: &str = include_str!("../runtimes/mri_runtime.c");
-const BUILTIN_ZEND_C: &str = include_str!("../runtimes/zend_runtime.c");
+const BUILTIN_MRI_C: &str = include_str!("../../../runtimes/mri_runtime.c");
+const BUILTIN_ZEND_C: &str = include_str!("../../../runtimes/zend_runtime.c");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LifterError {

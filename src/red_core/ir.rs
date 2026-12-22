@@ -154,6 +154,189 @@ impl IrFunction {
         ((3 + self.num_vregs as usize) * 8 + 15) & !15
     }
 
+    /// Produces a deterministic binary fingerprint of this function's lowered Red IR
+    /// for per-function `SlotKey` hashing.
+    pub fn fingerprint(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.insts.len() * 16);
+        out.extend_from_slice(&self.num_vregs.to_le_bytes());
+        out.extend_from_slice(&self.num_labels.to_le_bytes());
+        out.extend_from_slice(&(self.insts.len() as u32).to_le_bytes());
+        for inst in &self.insts {
+            match *inst {
+                Inst::Param { dst, index } => {
+                    out.push(1);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.push(index);
+                }
+                Inst::ConstI64 { dst, imm } => {
+                    out.push(2);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&imm.to_le_bytes());
+                }
+                Inst::Mov { dst, src } => {
+                    out.push(3);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&src.0.to_le_bytes());
+                }
+                Inst::Add { dst, lhs, rhs } => {
+                    out.push(4);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::Sub { dst, lhs, rhs } => {
+                    out.push(5);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::Mul { dst, lhs, rhs } => {
+                    out.push(6);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::Div { dst, lhs, rhs } => {
+                    out.push(7);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::Mod { dst, lhs, rhs } => {
+                    out.push(8);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::BitAnd { dst, lhs, rhs } => {
+                    out.push(9);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::BitOr { dst, lhs, rhs } => {
+                    out.push(10);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::ShlImm { dst, src, shift } => {
+                    out.push(11);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&src.0.to_le_bytes());
+                    out.push(shift);
+                }
+                Inst::SarImm { dst, src, shift } => {
+                    out.push(12);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&src.0.to_le_bytes());
+                    out.push(shift);
+                }
+                Inst::GuardTagEq {
+                    src,
+                    mask,
+                    expected,
+                } => {
+                    out.push(13);
+                    out.extend_from_slice(&src.0.to_le_bytes());
+                    out.extend_from_slice(&mask.to_le_bytes());
+                    out.extend_from_slice(&expected.to_le_bytes());
+                }
+                Inst::GuardEq { lhs, rhs } => {
+                    out.push(14);
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::GuardNotEq { lhs, rhs } => {
+                    out.push(15);
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                }
+                Inst::Label(l) => {
+                    out.push(16);
+                    out.extend_from_slice(&l.0.to_le_bytes());
+                }
+                Inst::Jump { target } => {
+                    out.push(17);
+                    out.extend_from_slice(&target.0.to_le_bytes());
+                }
+                Inst::BranchLt {
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    out.push(18);
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                    out.extend_from_slice(&if_true.0.to_le_bytes());
+                    out.extend_from_slice(&if_false.0.to_le_bytes());
+                }
+                Inst::BranchEq {
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    out.push(19);
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                    out.extend_from_slice(&if_true.0.to_le_bytes());
+                    out.extend_from_slice(&if_false.0.to_le_bytes());
+                }
+                Inst::Select {
+                    dst,
+                    cond,
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    out.push(20);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.push(cond as u8);
+                    out.extend_from_slice(&lhs.0.to_le_bytes());
+                    out.extend_from_slice(&rhs.0.to_le_bytes());
+                    out.extend_from_slice(&if_true.0.to_le_bytes());
+                    out.extend_from_slice(&if_false.0.to_le_bytes());
+                }
+                Inst::CallHelper {
+                    dst,
+                    helper_idx,
+                    arg0,
+                    arg1,
+                } => {
+                    out.push(21);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&helper_idx.to_le_bytes());
+                    out.extend_from_slice(&arg0.0.to_le_bytes());
+                    out.extend_from_slice(&arg1.0.to_le_bytes());
+                }
+                Inst::CallSlot {
+                    dst,
+                    slot_id,
+                    arg0,
+                    arg1,
+                } => {
+                    out.push(22);
+                    out.extend_from_slice(&dst.0.to_le_bytes());
+                    out.extend_from_slice(&slot_id.to_le_bytes());
+                    out.extend_from_slice(&arg0.0.to_le_bytes());
+                    out.extend_from_slice(&arg1.0.to_le_bytes());
+                }
+                Inst::Reduce { cost } => {
+                    out.push(23);
+                    out.extend_from_slice(&cost.to_le_bytes());
+                }
+                Inst::Ret { src } => {
+                    out.push(24);
+                    out.extend_from_slice(&src.0.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<(), IrError> {
         if self.insts.is_empty() {
             return Err(IrError::EmptyFunction);

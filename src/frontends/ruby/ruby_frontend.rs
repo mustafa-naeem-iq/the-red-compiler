@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::actor::{
     ActorId, ActorStatus, ActorSystem, ACTOR_HELPER_ARR_GET, ACTOR_HELPER_ARR_JOIN,
@@ -35,10 +35,11 @@ use crate::actor::{
 };
 use crate::hash::{SlotId, SlotKey};
 use crate::ir::{Inst, IrBuilder, IrFunction, LabelId, SelectCond, VReg};
-use crate::slab::CoatQuality;
+use crate::slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 use crate::value::{
-    intern_shape, intern_symbol, register_class_ancestors, DetachedValue, RedValue, RED_FALSE,
-    RED_NIL, RED_TRUE, RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
+    intern_shape, intern_symbol, register_class_ancestors, restore_manifest_runtime_state,
+    snapshot_class_ancestors_named, snapshot_shapes, snapshot_symbols, DetachedValue, RedValue,
+    RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_OBJECT, RED_TYPE_RANGE, RED_UNDEF,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5855,6 +5856,9 @@ fn assign_and_analyze_closures(prog: &mut Program) -> ClosureAnalysis {
 
 struct SlotLayout {
     slot_names: Vec<String>,
+    slot_ids: Vec<SlotId>,
+    slot_map: BTreeMap<String, SlotId>,
+    next_slot_id: SlotId,
     fn_sigs: HashMap<String, FnSig>,
     class_sigs: HashMap<(String, String), FnSig>,
     class_shapes: HashMap<String, ClassShapeLayout>,
@@ -5868,12 +5872,39 @@ struct SlotLayout {
     top_boxed: HashSet<String>,
 }
 
+fn alloc_persistent_slot(
+    name: &str,
+    slot_map: &mut BTreeMap<String, SlotId>,
+    next_slot_id: &mut SlotId,
+) -> SlotId {
+    if let Some(&sid) = slot_map.get(name) {
+        if sid >= *next_slot_id {
+            *next_slot_id = sid.saturating_add(1);
+        }
+        return sid;
+    }
+    let sid = *next_slot_id;
+    *next_slot_id = next_slot_id.saturating_add(1);
+    slot_map.insert(name.to_string(), sid);
+    sid
+}
+
 fn build_slot_layout(
     prog: &Program,
     analysis: ClosureAnalysis,
     class_ancestors: HashMap<String, Vec<String>>,
+    persistent_map: &BTreeMap<String, SlotId>,
+    prev_next_slot_id: SlotId,
 ) -> Result<SlotLayout, RubyFrontendError> {
     let mut slot_names = Vec::new();
+    let mut slot_ids = Vec::new();
+    let mut slot_map = persistent_map.clone();
+    let mut next_slot_id = prev_next_slot_id;
+    for &sid in slot_map.values() {
+        if sid >= next_slot_id {
+            next_slot_id = sid.saturating_add(1);
+        }
+    }
     let mut fn_sigs = HashMap::new();
     let mut class_sigs = HashMap::new();
     let mut method_dispatch: HashMap<String, Vec<(u32, FnSig)>> = HashMap::new();
@@ -5881,9 +5912,10 @@ fn build_slot_layout(
     for c in &prog.classes {
         let cls_sym = intern_symbol(&c.name);
         for m in &c.methods {
-            let sid = slot_names.len() as SlotId;
             let full = format!("{}#{}", c.name, m.name);
+            let sid = alloc_persistent_slot(&full, &mut slot_map, &mut next_slot_id);
             slot_names.push(full);
+            slot_ids.push(sid);
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
@@ -5905,9 +5937,10 @@ fn build_slot_layout(
             if !m.name.starts_with("self.") {
                 continue;
             }
-            let sid = slot_names.len() as SlotId;
             let full = format!("{}#{}", md.name, m.name);
+            let sid = alloc_persistent_slot(&full, &mut slot_map, &mut next_slot_id);
             slot_names.push(full);
+            slot_ids.push(sid);
             let sig = FnSig {
                 slot: sid,
                 params: m.params.clone(),
@@ -5925,8 +5958,9 @@ fn build_slot_layout(
                 f.name
             )));
         }
-        let sid = slot_names.len() as SlotId;
+        let sid = alloc_persistent_slot(&f.name, &mut slot_map, &mut next_slot_id);
         slot_names.push(f.name.clone());
+        slot_ids.push(sid);
         fn_sigs.insert(
             f.name.clone(),
             FnSig {
@@ -5939,23 +5973,27 @@ fn build_slot_layout(
     }
 
     let entry_slot = if !prog.top_level.is_empty() {
-        let sid = slot_names.len() as SlotId;
-        slot_names.push("__main__".to_string());
+        let name = "__main__".to_string();
+        let sid = alloc_persistent_slot(&name, &mut slot_map, &mut next_slot_id);
+        slot_names.push(name);
+        slot_ids.push(sid);
         sid
     } else if let Some(sig) = fn_sigs.get("main") {
         sig.slot
     } else if let Some(sig) = fn_sigs.values().next() {
         sig.slot
-    } else if !slot_names.is_empty() {
-        0
+    } else if !slot_ids.is_empty() {
+        slot_ids[0]
     } else {
         return Err(RubyFrontendError::new("empty Ruby program"));
     };
 
     let mut closure_slots = Vec::with_capacity(analysis.closures.len());
     for c in &analysis.closures {
-        let sid = slot_names.len() as SlotId;
-        slot_names.push(format!("__closure_{}", c.id));
+        let name = format!("__closure_{}", c.id);
+        let sid = alloc_persistent_slot(&name, &mut slot_map, &mut next_slot_id);
+        slot_names.push(name);
+        slot_ids.push(sid);
         closure_slots.push(sid);
     }
 
@@ -5963,6 +6001,9 @@ fn build_slot_layout(
 
     Ok(SlotLayout {
         slot_names,
+        slot_ids,
+        slot_map,
+        next_slot_id,
         fn_sigs,
         class_sigs,
         class_shapes,
@@ -9680,6 +9721,7 @@ fn lower_closure_slot(
 pub struct LoadedRubyProgram {
     pub entry_slot: SlotId,
     pub slot_names: Vec<String>,
+    pub slot_ids: BTreeMap<String, SlotId>,
     pub cold_compiled: usize,
     pub warm_hits: usize,
 }
@@ -9690,13 +9732,74 @@ enum SlotSource<'a> {
     Closure(&'a ClosurePlan),
 }
 
-/// Parses `.rb` source, checks `red.dust` cache via `SlotKey` (including deterministic
-/// symbol-ID salt), and compiles/paints only missing or stale slots into `sys`.
-pub fn load_ruby_program(
+fn file_mtime_ns_and_size(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+fn manifest_matches_disk(
+    sys: &ActorSystem,
+    entry_path: &Path,
+    manifest: &SlabManifest,
+    quality: CoatQuality,
+) -> bool {
+    if manifest.files.is_empty() || manifest.slot_names.is_empty() {
+        return false;
+    }
+    let Ok(canon_entry) = fs::canonicalize(entry_path) else {
+        return false;
+    };
+    let entry_str = canon_entry.to_string_lossy();
+    if !manifest.files.iter().any(|f| f.path == entry_str.as_ref()) {
+        return false;
+    }
+    for f in &manifest.files {
+        let Some((mtime_ns, size)) = file_mtime_ns_and_size(Path::new(&f.path)) else {
+            return false;
+        };
+        if mtime_ns != f.mtime_ns || size != f.size {
+            return false;
+        }
+    }
+    for name in &manifest.slot_names {
+        let Some(&sid) = manifest.slot_map.get(name) else {
+            return false;
+        };
+        if sys.quality(sid) < quality {
+            return false;
+        }
+    }
+    restore_manifest_runtime_state(
+        &manifest.symbols,
+        &manifest.shapes,
+        &manifest.class_ancestors,
+    )
+}
+
+fn load_ruby_program_with_files(
     sys: &ActorSystem,
     source: &str,
     quality: CoatQuality,
+    files: Vec<ManifestFileEntry>,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
+    let prev_manifest = sys.manifest();
+    // Best-effort pin of previously interned symbols/shapes so unrelated edits
+    // append new symbols at the end instead of shifting existing IDs.
+    if let Some(m) = &prev_manifest {
+        let _ = restore_manifest_runtime_state(&m.symbols, &m.shapes, &m.class_ancestors);
+    }
+    let prev_slot_map = prev_manifest
+        .as_ref()
+        .map(|m| m.slot_map.clone())
+        .unwrap_or_default();
+    let prev_next_slot = prev_manifest.as_ref().map(|m| m.next_slot_id).unwrap_or(0);
+
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(tokens);
     let mut prog = parser.parse_program()?;
@@ -9708,20 +9811,26 @@ pub fn load_ruby_program(
     }
     hoist_program_receives(&mut prog);
     let analysis = assign_and_analyze_closures(&mut prog);
-    let layout = build_slot_layout(&prog, analysis, class_ancestors)?;
-    let salt = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
+    let layout = build_slot_layout(
+        &prog,
+        analysis,
+        class_ancestors,
+        &prev_slot_map,
+        prev_next_slot,
+    )?;
+    let _ = compute_program_salt(&prog, &layout.class_shapes, &layout.class_ancestors);
 
     let mut slot_defs: Vec<(SlotId, &str, SlotSource<'_>)> =
         Vec::with_capacity(layout.slot_names.len());
-    let mut sid = 0u32;
+    let mut idx = 0usize;
     for c in &prog.classes {
         for m in &c.methods {
             slot_defs.push((
-                sid,
-                &layout.slot_names[sid as usize],
+                layout.slot_ids[idx],
+                &layout.slot_names[idx],
                 SlotSource::Fn(m, Some(&c.name)),
             ));
-            sid += 1;
+            idx += 1;
         }
     }
     for md in &prog.modules {
@@ -9730,49 +9839,49 @@ pub fn load_ruby_program(
                 continue;
             }
             slot_defs.push((
-                sid,
-                &layout.slot_names[sid as usize],
+                layout.slot_ids[idx],
+                &layout.slot_names[idx],
                 SlotSource::Fn(m, Some(&md.name)),
             ));
-            sid += 1;
+            idx += 1;
         }
     }
     for f in &prog.functions {
         slot_defs.push((
-            sid,
-            &layout.slot_names[sid as usize],
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
             SlotSource::Fn(f, None),
         ));
-        sid += 1;
+        idx += 1;
     }
     if !prog.top_level.is_empty() {
-        slot_defs.push((sid, &layout.slot_names[sid as usize], SlotSource::TopLevel));
-        sid += 1;
+        slot_defs.push((
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
+            SlotSource::TopLevel,
+        ));
+        idx += 1;
     }
     for c in &layout.closures {
         slot_defs.push((
-            sid,
-            &layout.slot_names[sid as usize],
+            layout.slot_ids[idx],
+            &layout.slot_names[idx],
             SlotSource::Closure(c),
         ));
-        sid += 1;
+        idx += 1;
     }
 
-    let mut cold_compiled = 0usize;
-    let mut warm_hits = 0usize;
-
+    // Phase 1: lower each slot to Red IR and compute per-function SlotKey.
+    struct LoweredSlot<'a> {
+        slot_id: SlotId,
+        slot_name: &'a str,
+        key: SlotKey,
+        ir: IrFunction,
+        changed: bool,
+        needs_paint: bool,
+    }
+    let mut lowered = Vec::with_capacity(slot_defs.len());
     for (slot_id, slot_name, src) in slot_defs {
-        let mut key_bytes = Vec::with_capacity(source.len() + salt.len() + 16);
-        key_bytes.extend_from_slice(source.as_bytes());
-        key_bytes.extend_from_slice(&salt);
-        let ns = format!("ruby_standalone::{slot_name}");
-        let key = SlotKey::from_parts(&ns, &key_bytes, 1);
-
-        if sys.matches_active_key(slot_id, key) && sys.quality(slot_id) >= quality {
-            warm_hits += 1;
-            continue;
-        }
-
         let ir = match src {
             SlotSource::Fn(def, maybe_class) => lower_function(&layout, def, maybe_class)?,
             SlotSource::TopLevel => {
@@ -9798,18 +9907,120 @@ pub fn load_ruby_program(
             }
             SlotSource::Closure(plan) => lower_closure_slot(&layout, plan)?,
         };
+        let fp = ir.fingerprint();
+        let ns = format!("ruby_standalone::{slot_name}");
+        let key = SlotKey::from_parts(&ns, &fp, 1);
+        let key_match = sys.matches_active_key(slot_id, key);
+        let changed = sys.quality(slot_id) != CoatQuality::Dry && !key_match;
+        let needs_paint = !key_match || sys.quality(slot_id) < quality;
+        lowered.push(LoweredSlot {
+            slot_id,
+            slot_name,
+            key,
+            ir,
+            changed,
+            needs_paint,
+        });
+    }
 
-        sys.paint_actor_ir(slot_id, key, quality, &ir)
-            .map_err(|e| RubyFrontendError::new(format!("paint failed for {slot_name}: {e}")))?;
+    // Phase 2: transitively invalidate removed or modified slots via persisted rev_deps.
+    let active_names: HashSet<&str> = layout.slot_names.iter().map(|s| s.as_str()).collect();
+    let mut invalidated_set: HashSet<SlotId> = HashSet::new();
+    if let Some(m) = &prev_manifest {
+        for old_name in &m.slot_names {
+            if !active_names.contains(old_name.as_str()) {
+                if let Some(&old_sid) = m.slot_map.get(old_name) {
+                    if let Ok(list) = sys.invalidate_slot(old_sid) {
+                        invalidated_set.extend(list);
+                    }
+                }
+            }
+        }
+    }
+    for s in &lowered {
+        if s.changed {
+            let list = sys.invalidate_slot(s.slot_id).map_err(|e| {
+                RubyFrontendError::new(format!("invalidate failed for {}: {e}", s.slot_name))
+            })?;
+            invalidated_set.extend(list);
+        }
+    }
+
+    // Phase 3: paint changed/new slots first (so ir_templates hold fresh callee IR),
+    // then paint any transitively invalidated callers whose own keys were unchanged.
+    let mut cold_compiled = 0usize;
+    let mut warm_hits = 0usize;
+    let mut pending_callers: Vec<&LoweredSlot<'_>> = Vec::new();
+    for s in &lowered {
+        let is_dirty = s.needs_paint || invalidated_set.contains(&s.slot_id);
+        if !is_dirty {
+            warm_hits += 1;
+            continue;
+        }
+        if s.needs_paint {
+            sys.paint_actor_ir(s.slot_id, s.key, quality, &s.ir)
+                .map_err(|e| {
+                    RubyFrontendError::new(format!("paint failed for {}: {e}", s.slot_name))
+                })?;
+            cold_compiled += 1;
+        } else {
+            pending_callers.push(s);
+        }
+    }
+    for s in pending_callers {
+        sys.paint_actor_ir(s.slot_id, s.key, quality, &s.ir)
+            .map_err(|e| {
+                RubyFrontendError::new(format!("paint failed for {}: {e}", s.slot_name))
+            })?;
         cold_compiled += 1;
+    }
+
+    // Phase 4: persist SlabManifest when changed or absent (zero write on pure warm boot).
+    let active_slot_ids: BTreeMap<String, SlotId> = layout
+        .slot_names
+        .iter()
+        .zip(layout.slot_ids.iter())
+        .map(|(n, &sid)| (n.clone(), sid))
+        .collect();
+    let new_manifest = SlabManifest {
+        files,
+        symbols: snapshot_symbols(),
+        shapes: snapshot_shapes(),
+        class_ancestors: snapshot_class_ancestors_named(),
+        slot_map: layout.slot_map,
+        next_slot_id: layout.next_slot_id,
+        entry_slot: layout.entry_slot,
+        slot_names: layout.slot_names.clone(),
+    };
+    let manifest_changed = prev_manifest.as_ref().is_none_or(|prev| {
+        cold_compiled > 0
+            || prev.files != new_manifest.files
+            || prev.slot_names != new_manifest.slot_names
+            || prev.entry_slot != new_manifest.entry_slot
+            || prev.slot_map != new_manifest.slot_map
+    });
+    if manifest_changed {
+        sys.set_manifest(&new_manifest)
+            .map_err(|e| RubyFrontendError::new(format!("failed to persist manifest: {e}")))?;
     }
 
     Ok(LoadedRubyProgram {
         entry_slot: layout.entry_slot,
         slot_names: layout.slot_names,
+        slot_ids: active_slot_ids,
         cold_compiled,
         warm_hits,
     })
+}
+
+/// Parses `.rb` source, checks `red.dust` cache via per-function `Red IR` `SlotKey`
+/// with persistent `SlotId` allocation and transitive `rev_deps` invalidation.
+pub fn load_ruby_program(
+    sys: &ActorSystem,
+    source: &str,
+    quality: CoatQuality,
+) -> Result<LoadedRubyProgram, RubyFrontendError> {
+    load_ruby_program_with_files(sys, source, quality, Vec::new())
 }
 
 /// Spawns an isolated entrypoint actor on `prog.entry_slot`, delivers `init_arg`,
@@ -9875,6 +10086,7 @@ fn preprocess_recursive(
     visiting: &mut HashSet<PathBuf>,
     visited: &mut HashSet<PathBuf>,
     out: &mut String,
+    files: &mut Vec<ManifestFileEntry>,
 ) -> Result<(), RubyFrontendError> {
     let canon = fs::canonicalize(path).map_err(|e| {
         RubyFrontendError::new(format!("failed to resolve '{}': {e}", path.display()))
@@ -9892,6 +10104,14 @@ fn preprocess_recursive(
     let content = fs::read_to_string(&canon).map_err(|e| {
         RubyFrontendError::new(format!("failed to read '{}': {e}", canon.display()))
     })?;
+    let (mtime_ns, size) = file_mtime_ns_and_size(&canon).unwrap_or((0, content.len() as u64));
+    let content_hash = SlotKey::from_parts("file", content.as_bytes(), 1).lo;
+    files.push(ManifestFileEntry {
+        path: canon.to_string_lossy().into_owned(),
+        mtime_ns,
+        size,
+        content_hash,
+    });
     let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
 
     for raw_line in content.lines() {
@@ -9900,7 +10120,7 @@ fn preprocess_recursive(
             if dep.extension().is_none() && !dep.exists() {
                 dep.set_extension("rb");
             }
-            preprocess_recursive(&dep, visiting, visited, out)?;
+            preprocess_recursive(&dep, visiting, visited, out, files)?;
         } else {
             out.push_str(raw_line);
             out.push('\n');
@@ -9917,17 +10137,39 @@ pub fn preprocess_ruby_file(path: &Path) -> Result<String, RubyFrontendError> {
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     let mut out = String::new();
-    preprocess_recursive(path, &mut visiting, &mut visited, &mut out)?;
+    let mut files = Vec::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut out, &mut files)?;
     Ok(out)
 }
 
-/// Loads a multi-file `.rb` entrypoint (resolving `require_relative`), compiles missing slots,
-/// and caches native code inside `red.dust`.
+/// Loads a multi-file `.rb` entrypoint (resolving `require_relative`), skipping file reads
+/// and parsing entirely when the `red.dust` manifest matches disk metadata and runtime IDs.
 pub fn load_ruby_file(
     sys: &ActorSystem,
     path: &Path,
     quality: CoatQuality,
 ) -> Result<LoadedRubyProgram, RubyFrontendError> {
-    let combined = preprocess_ruby_file(path)?;
-    load_ruby_program(sys, &combined, quality)
+    if let Some(manifest) = sys.manifest() {
+        if manifest_matches_disk(sys, path, &manifest, quality) {
+            let active_slot_ids: BTreeMap<String, SlotId> = manifest
+                .slot_names
+                .iter()
+                .filter_map(|n| manifest.slot_map.get(n).map(|&sid| (n.clone(), sid)))
+                .collect();
+            let warm_hits = manifest.slot_names.len();
+            return Ok(LoadedRubyProgram {
+                entry_slot: manifest.entry_slot,
+                slot_names: manifest.slot_names,
+                slot_ids: active_slot_ids,
+                cold_compiled: 0,
+                warm_hits,
+            });
+        }
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut combined = String::new();
+    let mut files = Vec::new();
+    preprocess_recursive(path, &mut visiting, &mut visited, &mut combined, &mut files)?;
+    load_ruby_program_with_files(sys, &combined, quality, files)
 }

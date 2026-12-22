@@ -292,6 +292,64 @@ pub fn class_has_ancestor(class_sym: u32, target_sym: u32) -> bool {
         .is_some_and(|anc| anc.contains(&target_sym))
 }
 
+pub fn snapshot_symbols() -> Vec<String> {
+    symbols().read().unwrap().names.clone()
+}
+
+pub fn snapshot_shapes() -> Vec<Vec<u32>> {
+    shapes()
+        .read()
+        .unwrap()
+        .shapes
+        .iter()
+        .map(|s| s.to_vec())
+        .collect()
+}
+
+pub fn snapshot_class_ancestors_named() -> Vec<(String, Vec<String>)> {
+    let syms = symbols().read().unwrap();
+    let map = class_ancestors_map().read().unwrap();
+    let mut out: Vec<(String, Vec<String>)> = map
+        .iter()
+        .filter_map(|(&cls_id, anc_ids)| {
+            let cls_name = syms.names.get(cls_id as usize)?.clone();
+            let ancs = anc_ids
+                .iter()
+                .filter_map(|&aid| syms.names.get(aid as usize).cloned())
+                .collect();
+            Some((cls_name, ancs))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Restores manifest symbols, shapes, and class ancestors in exact ID order.
+/// Returns `false` (without panicking) if any symbol or shape ID conflicts with
+/// already-interned global state in the current process.
+pub fn restore_manifest_runtime_state(
+    manifest_symbols: &[String],
+    manifest_shapes: &[Vec<u32>],
+    manifest_ancestors: &[(String, Vec<String>)],
+) -> bool {
+    for (expected_id, name) in manifest_symbols.iter().enumerate() {
+        if intern_symbol(name) != expected_id as u32 {
+            return false;
+        }
+    }
+    for (expected_id, field_syms) in manifest_shapes.iter().enumerate() {
+        if intern_shape(field_syms) != expected_id as u32 {
+            return false;
+        }
+    }
+    for (cls_name, anc_names) in manifest_ancestors {
+        let cls_sym = intern_symbol(cls_name);
+        let anc_syms: Vec<u32> = anc_names.iter().map(|a| intern_symbol(a)).collect();
+        register_class_ancestors(cls_sym, anc_syms);
+    }
+    true
+}
+
 const RED_MAP_INDEX_THRESHOLD: usize = 8;
 const RED_MAP_TOMBSTONE: u32 = u32::MAX;
 

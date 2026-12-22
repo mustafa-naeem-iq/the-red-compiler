@@ -13,7 +13,10 @@ const REC_MAGIC: &[u8; 4] = b"RSLT";
 const REC_HEADER_LEN: usize = 36;
 const OP_PUT: u8 = 1;
 const OP_INVALIDATE: u8 = 2;
+const OP_MANIFEST: u8 = 3;
 const COMMITTED_OFFSET_IN_REC: u64 = 6;
+const MANIFEST_MAGIC: &[u8; 4] = b"RMNF";
+const MANIFEST_VERSION: u32 = 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +48,190 @@ pub struct SlabRecord {
     pub code: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestFileEntry {
+    pub path: String,
+    pub mtime_ns: u64,
+    pub size: u64,
+    pub content_hash: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlabManifest {
+    pub files: Vec<ManifestFileEntry>,
+    pub symbols: Vec<String>,
+    pub shapes: Vec<Vec<u32>>,
+    pub class_ancestors: Vec<(String, Vec<String>)>,
+    pub slot_map: BTreeMap<String, SlotId>,
+    pub next_slot_id: SlotId,
+    pub entry_slot: SlotId,
+    pub slot_names: Vec<String>,
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let v = u32::from_le_bytes(buf.get(*pos..end)?.try_into().ok()?);
+    *pos = end;
+    Some(v)
+}
+
+fn read_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let v = u64::from_le_bytes(buf.get(*pos..end)?.try_into().ok()?);
+    *pos = end;
+    Some(v)
+}
+
+fn read_str(buf: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_u32(buf, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?.to_string();
+    *pos = end;
+    Some(s)
+}
+
+impl SlabManifest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MANIFEST_MAGIC);
+        out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+
+        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
+        for f in &self.files {
+            push_str(&mut out, &f.path);
+            out.extend_from_slice(&f.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&f.size.to_le_bytes());
+            out.extend_from_slice(&f.content_hash.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.symbols.len() as u32).to_le_bytes());
+        for sym in &self.symbols {
+            push_str(&mut out, sym);
+        }
+
+        out.extend_from_slice(&(self.shapes.len() as u32).to_le_bytes());
+        for fields in &self.shapes {
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for &sym_id in fields {
+                out.extend_from_slice(&sym_id.to_le_bytes());
+            }
+        }
+
+        out.extend_from_slice(&(self.class_ancestors.len() as u32).to_le_bytes());
+        for (cls, ancs) in &self.class_ancestors {
+            push_str(&mut out, cls);
+            out.extend_from_slice(&(ancs.len() as u32).to_le_bytes());
+            for anc in ancs {
+                push_str(&mut out, anc);
+            }
+        }
+
+        out.extend_from_slice(&(self.slot_map.len() as u32).to_le_bytes());
+        for (name, &sid) in &self.slot_map {
+            push_str(&mut out, name);
+            out.extend_from_slice(&sid.to_le_bytes());
+        }
+
+        out.extend_from_slice(&self.next_slot_id.to_le_bytes());
+        out.extend_from_slice(&self.entry_slot.to_le_bytes());
+
+        out.extend_from_slice(&(self.slot_names.len() as u32).to_le_bytes());
+        for name in &self.slot_names {
+            push_str(&mut out, name);
+        }
+
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 8 || &buf[0..4] != MANIFEST_MAGIC {
+            return None;
+        }
+        let mut pos = 4;
+        if read_u32(buf, &mut pos)? != MANIFEST_VERSION {
+            return None;
+        }
+
+        let file_count = read_u32(buf, &mut pos)? as usize;
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            files.push(ManifestFileEntry {
+                path: read_str(buf, &mut pos)?,
+                mtime_ns: read_u64(buf, &mut pos)?,
+                size: read_u64(buf, &mut pos)?,
+                content_hash: read_u64(buf, &mut pos)?,
+            });
+        }
+
+        let sym_count = read_u32(buf, &mut pos)? as usize;
+        let mut symbols = Vec::with_capacity(sym_count);
+        for _ in 0..sym_count {
+            symbols.push(read_str(buf, &mut pos)?);
+        }
+
+        let shape_count = read_u32(buf, &mut pos)? as usize;
+        let mut shapes = Vec::with_capacity(shape_count);
+        for _ in 0..shape_count {
+            let fcount = read_u32(buf, &mut pos)? as usize;
+            let mut fields = Vec::with_capacity(fcount);
+            for _ in 0..fcount {
+                fields.push(read_u32(buf, &mut pos)?);
+            }
+            shapes.push(fields);
+        }
+
+        let anc_count = read_u32(buf, &mut pos)? as usize;
+        let mut class_ancestors = Vec::with_capacity(anc_count);
+        for _ in 0..anc_count {
+            let cls = read_str(buf, &mut pos)?;
+            let acount = read_u32(buf, &mut pos)? as usize;
+            let mut ancs = Vec::with_capacity(acount);
+            for _ in 0..acount {
+                ancs.push(read_str(buf, &mut pos)?);
+            }
+            class_ancestors.push((cls, ancs));
+        }
+
+        let map_count = read_u32(buf, &mut pos)? as usize;
+        let mut slot_map = BTreeMap::new();
+        for _ in 0..map_count {
+            let name = read_str(buf, &mut pos)?;
+            let sid = read_u32(buf, &mut pos)?;
+            slot_map.insert(name, sid);
+        }
+
+        let next_slot_id = read_u32(buf, &mut pos)?;
+        let entry_slot = read_u32(buf, &mut pos)?;
+
+        let sname_count = read_u32(buf, &mut pos)? as usize;
+        let mut slot_names = Vec::with_capacity(sname_count);
+        for _ in 0..sname_count {
+            slot_names.push(read_str(buf, &mut pos)?);
+        }
+
+        if pos != buf.len() {
+            return None;
+        }
+
+        Some(Self {
+            files,
+            symbols,
+            shapes,
+            class_ancestors,
+            slot_map,
+            next_slot_id,
+            entry_slot,
+            slot_names,
+        })
+    }
+}
+
 /// Append-only, crash-safe binary machine-code store (`REDDUST1` / `red.dust`).
 pub struct RawSlabFile {
     path: PathBuf,
@@ -52,6 +239,7 @@ pub struct RawSlabFile {
     valid_len: u64,
     committed_records: usize,
     records: BTreeMap<SlotId, SlabRecord>,
+    manifest: Option<SlabManifest>,
 }
 
 fn encode_record(
@@ -106,6 +294,7 @@ impl RawSlabFile {
                 valid_len: FILE_HEADER_LEN as u64,
                 committed_records: 0,
                 records: BTreeMap::new(),
+                manifest: None,
             });
         }
 
@@ -130,6 +319,7 @@ impl RawSlabFile {
         let mut pos = FILE_HEADER_LEN;
         let mut committed_records = 0usize;
         let mut records = BTreeMap::new();
+        let mut manifest = None;
 
         while pos + REC_HEADER_LEN + 4 <= buf.len() {
             if &buf[pos..pos + 4] != REC_MAGIC {
@@ -202,6 +392,14 @@ impl RawSlabFile {
                     committed_records += 1;
                     records.remove(&slot_id);
                 }
+                OP_MANIFEST => {
+                    let code_start = pos + REC_HEADER_LEN + deps_bytes;
+                    let Some(decoded) = SlabManifest::decode(&buf[code_start..payload_end]) else {
+                        break;
+                    };
+                    committed_records += 1;
+                    manifest = Some(decoded);
+                }
                 _ => break,
             }
 
@@ -220,6 +418,7 @@ impl RawSlabFile {
             valid_len,
             committed_records,
             records,
+            manifest,
         })
     }
 
@@ -277,6 +476,24 @@ impl RawSlabFile {
         Ok(())
     }
 
+    pub fn append_manifest(&mut self, manifest: &SlabManifest) -> io::Result<()> {
+        let encoded = manifest.encode();
+        self.append_raw(
+            OP_MANIFEST,
+            0,
+            SlotKey { lo: 0, hi: 0 },
+            CoatQuality::Dry,
+            &[],
+            &encoded,
+        )?;
+        self.manifest = Some(manifest.clone());
+        Ok(())
+    }
+
+    pub fn manifest(&self) -> Option<&SlabManifest> {
+        self.manifest.as_ref()
+    }
+
     pub fn active_records(&self) -> &BTreeMap<SlotId, SlabRecord> {
         &self.records
     }
@@ -293,8 +510,9 @@ impl RawSlabFile {
     }
 
     pub fn dead_records(&self) -> usize {
+        let live_manifest = usize::from(self.manifest.is_some());
         self.committed_records
-            .saturating_sub(self.live_record_count())
+            .saturating_sub(self.live_record_count() + live_manifest)
     }
 
     pub fn compact(&mut self) -> io::Result<u64> {
@@ -321,6 +539,18 @@ impl RawSlabFile {
                     encode_record(OP_PUT, slot_id, rec.key, rec.quality, &rec.deps, &rec.code);
                 tmp.write_all(&encoded)?;
             }
+            if let Some(m) = &self.manifest {
+                let m_bytes = m.encode();
+                let encoded = encode_record(
+                    OP_MANIFEST,
+                    0,
+                    SlotKey { lo: 0, hi: 0 },
+                    CoatQuality::Dry,
+                    &[],
+                    &m_bytes,
+                );
+                tmp.write_all(&encoded)?;
+            }
             tmp.sync_all()?;
         }
 
@@ -329,7 +559,7 @@ impl RawSlabFile {
         let new_len = file.metadata()?.len();
         self.file = file;
         self.valid_len = new_len;
-        self.committed_records = self.live_record_count();
+        self.committed_records = self.live_record_count() + usize::from(self.manifest.is_some());
         Ok(new_len)
     }
 }

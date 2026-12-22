@@ -1,26 +1,17 @@
-pub mod actor;
-pub mod arena;
-pub mod codegen;
+pub mod frontends;
+pub mod red_core;
+
+// Flat compatibility re-exports preserving the crate-root module layout across
+// Red Core (`src/red_core/`) and pluggable language frontends (`src/frontends/`).
 #[cfg(feature = "cruby-ext")]
-pub mod cruby;
-pub mod dispatch;
-pub mod dist;
-pub mod engine;
-pub mod hash;
-pub mod io_reactor;
-pub mod ir;
-pub mod nif;
-pub mod opt;
-mod pg;
-pub mod port;
-pub mod ruby_frontend;
-pub mod runtime_lifter;
-pub mod slab;
-mod sys;
-mod tls;
-pub mod value;
-pub mod yarv;
-pub mod zend;
+pub use frontends::legacy::cruby;
+pub use frontends::legacy::{runtime_lifter, yarv, zend};
+pub use frontends::ruby::ruby_frontend;
+pub use red_core::{
+    actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, port, slab,
+    value,
+};
+pub(crate) use red_core::{pg, sys, tls};
 
 pub use actor::{
     ActorId, ActorMessage, ActorMetrics, ActorStatus, ActorSystem, ExitReason, RestartStrategy,
@@ -71,14 +62,15 @@ pub use ruby_frontend::{
     RubyFrontendError,
 };
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
-pub use slab::CoatQuality;
+pub use slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 pub use sys::install_shutdown_signal_flag;
 pub use value::{
-    intern_symbol, register_class_ancestors, symbol_name, ActorHeap, DetachedValue, HeapError,
-    HeapObject, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY, RED_TYPE_BOOL,
-    RED_TYPE_CLOSURE, RED_TYPE_FLOAT, RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP,
-    RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID, RED_TYPE_RANGE, RED_TYPE_STR, RED_TYPE_SYM,
-    RED_UNDEF,
+    intern_symbol, register_class_ancestors, restore_manifest_runtime_state,
+    snapshot_class_ancestors_named, snapshot_shapes, snapshot_symbols, symbol_name, ActorHeap,
+    DetachedValue, HeapError, HeapObject, RedValue, RED_FALSE, RED_NIL, RED_TRUE, RED_TYPE_ARRAY,
+    RED_TYPE_BOOL, RED_TYPE_CLOSURE, RED_TYPE_FLOAT, RED_TYPE_FROZEN_BIN, RED_TYPE_INT,
+    RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID, RED_TYPE_RANGE, RED_TYPE_STR,
+    RED_TYPE_SYM, RED_UNDEF,
 };
 pub use yarv::{
     compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,
