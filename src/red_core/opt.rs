@@ -717,6 +717,10 @@ pub fn fold_constants_and_identities(func: &IrFunction) -> IrFunction {
                 }
                 out.push(*inst);
             }
+            Inst::Label(_) | Inst::Jump { .. } => {
+                select_arms.fill(None);
+                out.push(*inst);
+            }
             Inst::BranchLt {
                 lhs,
                 rhs,
@@ -730,6 +734,7 @@ pub fn fold_constants_and_identities(func: &IrFunction) -> IrFunction {
                 } else {
                     out.push(*inst);
                 }
+                select_arms.fill(None);
             }
             Inst::BranchEq {
                 lhs,
@@ -737,78 +742,85 @@ pub fn fold_constants_and_identities(func: &IrFunction) -> IrFunction {
                 if_true,
                 if_false,
             } => {
+                let mut folded = false;
                 if let (Some(a), Some(b)) = (get_const(&consts, lhs), get_const(&consts, rhs)) {
                     out.push(Inst::Jump {
                         target: if a == b { if_true } else { if_false },
                     });
-                    continue;
+                    folded = true;
                 }
-                let matched = if is_ssa_or_fresh(lhs) {
-                    if let (Some(arms), Some(c)) =
-                        (select_arms[lhs.0 as usize], get_const(&consts, rhs))
-                    {
-                        Some((arms, c))
+                if !folded {
+                    let matched = if is_ssa_or_fresh(lhs) {
+                        if let (Some(arms), Some(c)) =
+                            (select_arms[lhs.0 as usize], get_const(&consts, rhs))
+                        {
+                            Some((arms, c))
+                        } else if is_ssa_or_fresh(rhs) {
+                            select_arms[rhs.0 as usize]
+                                .and_then(|arms| get_const(&consts, lhs).map(|c| (arms, c)))
+                        } else {
+                            None
+                        }
                     } else if is_ssa_or_fresh(rhs) {
                         select_arms[rhs.0 as usize]
                             .and_then(|arms| get_const(&consts, lhs).map(|c| (arms, c)))
                     } else {
                         None
-                    }
-                } else if is_ssa_or_fresh(rhs) {
-                    select_arms[rhs.0 as usize]
-                        .and_then(|arms| get_const(&consts, lhs).map(|c| (arms, c)))
-                } else {
-                    None
-                };
+                    };
 
-                if let Some(((pcond, a, b, va, vb, kt, kf), c)) = matched {
-                    if versions[a.0 as usize] == va && versions[b.0 as usize] == vb {
-                        let t_eq = kt == c;
-                        let f_eq = kf == c;
-                        if t_eq == f_eq {
-                            out.push(Inst::Jump {
-                                target: if t_eq { if_true } else { if_false },
-                            });
-                            continue;
-                        }
-                        let (on_t, on_f) = if t_eq {
-                            (if_true, if_false)
-                        } else {
-                            (if_false, if_true)
-                        };
-                        match pcond {
-                            SelectCond::Eq => {
-                                out.push(Inst::BranchEq {
-                                    lhs: a,
-                                    rhs: b,
-                                    if_true: on_t,
-                                    if_false: on_f,
+                    if let Some(((pcond, a, b, va, vb, kt, kf), c)) = matched {
+                        if versions[a.0 as usize] == va && versions[b.0 as usize] == vb {
+                            let t_eq = kt == c;
+                            let f_eq = kf == c;
+                            if t_eq == f_eq {
+                                out.push(Inst::Jump {
+                                    target: if t_eq { if_true } else { if_false },
                                 });
-                                continue;
+                                folded = true;
+                            } else {
+                                let (on_t, on_f) = if t_eq {
+                                    (if_true, if_false)
+                                } else {
+                                    (if_false, if_true)
+                                };
+                                match pcond {
+                                    SelectCond::Eq => {
+                                        out.push(Inst::BranchEq {
+                                            lhs: a,
+                                            rhs: b,
+                                            if_true: on_t,
+                                            if_false: on_f,
+                                        });
+                                        folded = true;
+                                    }
+                                    SelectCond::Ne => {
+                                        out.push(Inst::BranchEq {
+                                            lhs: a,
+                                            rhs: b,
+                                            if_true: on_f,
+                                            if_false: on_t,
+                                        });
+                                        folded = true;
+                                    }
+                                    SelectCond::Lt => {
+                                        out.push(Inst::BranchLt {
+                                            lhs: a,
+                                            rhs: b,
+                                            if_true: on_t,
+                                            if_false: on_f,
+                                        });
+                                        folded = true;
+                                    }
+                                    SelectCond::Ult => {}
+                                }
                             }
-                            SelectCond::Ne => {
-                                out.push(Inst::BranchEq {
-                                    lhs: a,
-                                    rhs: b,
-                                    if_true: on_f,
-                                    if_false: on_t,
-                                });
-                                continue;
-                            }
-                            SelectCond::Lt => {
-                                out.push(Inst::BranchLt {
-                                    lhs: a,
-                                    rhs: b,
-                                    if_true: on_t,
-                                    if_false: on_f,
-                                });
-                                continue;
-                            }
-                            SelectCond::Ult => {}
                         }
                     }
                 }
-                out.push(*inst);
+                if !folded {
+                    out.push(*inst);
+                }
+                select_arms.fill(None);
             }
             _ => out.push(*inst),
         }
@@ -1095,8 +1107,74 @@ fn jump_targets(inst: &Inst) -> [Option<LabelId>; 2] {
         | Inst::BranchEq {
             if_true, if_false, ..
         } => [Some(if_true), Some(if_false)],
-        _ => [None, None],
+        Inst::Param { .. }
+        | Inst::ConstI64 { .. }
+        | Inst::Mov { .. }
+        | Inst::Add { .. }
+        | Inst::Sub { .. }
+        | Inst::Mul { .. }
+        | Inst::Div { .. }
+        | Inst::Mod { .. }
+        | Inst::BitAnd { .. }
+        | Inst::BitOr { .. }
+        | Inst::ShlImm { .. }
+        | Inst::SarImm { .. }
+        | Inst::GuardTagEq { .. }
+        | Inst::GuardEq { .. }
+        | Inst::GuardNotEq { .. }
+        | Inst::Label(_)
+        | Inst::Select { .. }
+        | Inst::CallHelper { .. }
+        | Inst::CallSlot { .. }
+        | Inst::Reduce { .. }
+        | Inst::Ret { .. } => [None, None],
     }
+}
+
+fn is_loop_reducible_and_dominated(
+    func: &IrFunction,
+    label_positions: &[Option<usize>],
+    lpos: usize,
+    bpos: usize,
+    emit_before: usize,
+) -> bool {
+    for (i, inst) in func.insts.iter().enumerate() {
+        for tgt in jump_targets(inst).into_iter().flatten() {
+            if let Some(t) = label_positions.get(tgt.0 as usize).copied().flatten() {
+                // Irreducible loop (side entry bypassing header `lpos`, e.g. coroutine
+                // `l_dispatch -> l_resume`).
+                if (i < lpos || i > bpos) && lpos < t && t <= bpos {
+                    return false;
+                }
+                // External jump landing directly on `lpos` bypasses instructions hoisted
+                // before `emit_before` (which always precedes `Label(lpos)`).
+                if (i < emit_before || i > bpos) && t == lpos {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn has_preheader_jump(
+    func: &IrFunction,
+    label_positions: &[Option<usize>],
+    lpos: usize,
+    bpos: usize,
+    min_pos: usize,
+) -> bool {
+    lpos > min_pos
+        && lpos > 0
+        && matches!(
+            func.insts[lpos - 1],
+            Inst::Jump { target }
+                if label_positions
+                    .get(target.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|tpos| tpos >= lpos && tpos <= bpos)
+        )
 }
 
 pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
@@ -1125,15 +1203,25 @@ pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
     }
 
     // Merge overlapping loops with the same header by keeping the furthest backedge,
-    // and process non-overlapping loops sequentially.
+    // skip irreducible or non-dominated loops without swallowing reducible inner loops,
+    // and process non-overlapping reducible loops sequentially.
     loops.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
     let mut selected: Vec<(usize, usize)> = Vec::new();
     let mut covered_until = 0usize;
     for (s, e) in loops {
-        if s >= covered_until {
-            selected.push((s, e));
-            covered_until = e + 1;
+        if s < covered_until {
+            continue;
         }
+        let preheader_jump = has_preheader_jump(func, &label_positions, s, e, covered_until);
+        let emit_before = if preheader_jump { s - 1 } else { s };
+        if !is_loop_reducible_and_dominated(func, &label_positions, s, e, emit_before) {
+            continue;
+        }
+        selected.push((s, e));
+        covered_until = e + 1;
+    }
+    if selected.is_empty() {
+        return func.clone();
     }
 
     let mut out = Vec::with_capacity(func.insts.len());
@@ -1141,17 +1229,7 @@ pub fn hoist_loop_invariants(func: &IrFunction) -> IrFunction {
     let mut available: BTreeSet<u16> = BTreeSet::new();
 
     for (lpos, bpos) in selected {
-        let preheader_jump = lpos > cursor
-            && lpos > 0
-            && matches!(
-                func.insts[lpos - 1],
-                Inst::Jump { target }
-                    if label_positions
-                        .get(target.0 as usize)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|tpos| tpos >= lpos && tpos <= bpos)
-            );
+        let preheader_jump = has_preheader_jump(func, &label_positions, lpos, bpos, cursor);
         let emit_before = if preheader_jump { lpos - 1 } else { lpos };
 
         while cursor < emit_before {
@@ -2180,5 +2258,243 @@ pub fn optimize_for_coat(
                 inlined_deps,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrBuilder;
+
+    #[test]
+    fn licm_skips_irreducible_loop_with_side_entry() {
+        let mut b = IrBuilder::new();
+        let flag = b.param(0);
+        let acc = b.param(1);
+        let zero = b.const_i64(0);
+        let l_dispatch = b.new_label();
+        let l_fresh = b.new_label();
+        let l_head = b.new_label();
+        let l_body = b.new_label();
+        let l_resume = b.new_label();
+        let l_exit = b.new_label();
+
+        b.branch_eq(flag, zero, l_fresh, l_dispatch);
+        b.bind_label(l_dispatch);
+        b.jump(l_resume);
+
+        b.bind_label(l_fresh);
+        b.bind_label(l_head);
+        b.branch_lt(acc, zero, l_exit, l_body);
+        b.bind_label(l_body);
+        let k = b.const_i64(99);
+        let inv = b.add(flag, zero);
+        b.bind_label(l_resume);
+        let s1 = b.add(acc, k);
+        let s2 = b.add(s1, inv);
+        b.mov(acc, s2);
+        b.jump(l_head);
+        b.bind_label(l_exit);
+        b.ret(acc);
+
+        let raw = b.build().expect("raw");
+        let out = hoist_loop_invariants(&raw);
+        let head_pos = out
+            .insts
+            .iter()
+            .position(|i| *i == Inst::Label(l_head))
+            .expect("head label");
+        let const_pos = out
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::ConstI64 { imm: 99, .. }))
+            .expect("const 99");
+        assert!(
+            const_pos > head_pos,
+            "LICM must not hoist ConstI64 out of an irreducible loop with side entry l_resume"
+        );
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn licm_skips_loop_with_external_jump_bypassing_preheader() {
+        // Case 1: preheader_jump (`emit_before == lpos - 1`) bypassed by jump to `l_head`.
+        let mut b = IrBuilder::new();
+        let n = b.param(0);
+        let bypass = b.param(1);
+        let zero = b.const_i64(0);
+        let i = b.const_i64(0);
+        let l_entry_jump = b.new_label();
+        let l_head = b.new_label();
+        let l_body = b.new_label();
+        let l_exit = b.new_label();
+
+        b.branch_eq(bypass, zero, l_entry_jump, l_head);
+        b.bind_label(l_entry_jump);
+        b.jump(l_head);
+        b.bind_label(l_head);
+        b.branch_lt(i, n, l_body, l_exit);
+        b.bind_label(l_body);
+        let k = b.const_i64(7);
+        let next_i = b.add(i, k);
+        b.mov(i, next_i);
+        b.jump(l_head);
+        b.bind_label(l_exit);
+        b.ret(i);
+
+        let raw = b.build().expect("raw");
+        let out = hoist_loop_invariants(&raw);
+        assert_eq!(out, raw, "must not hoist when external edge jumps directly to l_head");
+
+        // Case 2: no preheader_jump (`emit_before == lpos`) bypassed by jump to `l_head`.
+        let mut b2 = IrBuilder::new();
+        let n2 = b2.param(0);
+        let bypass2 = b2.param(1);
+        let zero2 = b2.const_i64(0);
+        let i2 = b2.const_i64(0);
+        let l_fall = b2.new_label();
+        let l_head2 = b2.new_label();
+        let l_body2 = b2.new_label();
+        let l_exit2 = b2.new_label();
+
+        b2.branch_eq(bypass2, zero2, l_fall, l_head2);
+        b2.bind_label(l_fall);
+        b2.bind_label(l_head2);
+        b2.branch_lt(i2, n2, l_body2, l_exit2);
+        b2.bind_label(l_body2);
+        let k2 = b2.const_i64(13);
+        let next_i2 = b2.add(i2, k2);
+        b2.mov(i2, next_i2);
+        b2.jump(l_head2);
+        b2.bind_label(l_exit2);
+        b2.ret(i2);
+
+        let raw2 = b2.build().expect("raw2");
+        let out2 = hoist_loop_invariants(&raw2);
+        assert_eq!(
+            out2, raw2,
+            "must not hoist before Label(l_head) when external edge jumps directly to l_head"
+        );
+    }
+
+    #[test]
+    fn licm_hoists_reducible_loop_and_inner_loop_inside_irreducible_outer() {
+        let mut b = IrBuilder::new();
+        let flag = b.param(0);
+        let n = b.param(1);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        let i = b.const_i64(0);
+        let l_dispatch = b.new_label();
+        let l_fresh = b.new_label();
+        let l_outer = b.new_label();
+        let l_resume = b.new_label();
+        let l_inner = b.new_label();
+        let l_inner_body = b.new_label();
+        let l_inner_exit = b.new_label();
+        let l_outer_exit = b.new_label();
+
+        b.branch_eq(flag, zero, l_fresh, l_dispatch);
+        b.bind_label(l_dispatch);
+        b.jump(l_resume);
+
+        b.bind_label(l_fresh);
+        b.bind_label(l_outer);
+        let outer_k = b.const_i64(111);
+        b.bind_label(l_resume);
+        let _ = b.add(flag, outer_k);
+        b.bind_label(l_inner);
+        b.branch_lt(i, n, l_inner_body, l_inner_exit);
+        b.bind_label(l_inner_body);
+        let inner_k = b.const_i64(222);
+        let inner_alu = b.add(inner_k, one);
+        let ni = b.add(i, inner_alu);
+        b.mov(i, ni);
+        b.jump(l_inner);
+        b.bind_label(l_inner_exit);
+        b.branch_lt(i, n, l_outer, l_outer_exit);
+        b.bind_label(l_outer_exit);
+        b.ret(i);
+
+        let raw = b.build().expect("raw");
+        let out = hoist_loop_invariants(&raw);
+        let outer_pos = out
+            .insts
+            .iter()
+            .position(|inst| *inst == Inst::Label(l_outer))
+            .expect("outer label");
+        let outer_k_pos = out
+            .insts
+            .iter()
+            .position(|inst| matches!(inst, Inst::ConstI64 { imm: 111, .. }))
+            .expect("outer const 111");
+        let inner_pos = out
+            .insts
+            .iter()
+            .position(|inst| *inst == Inst::Label(l_inner))
+            .expect("inner label");
+        let inner_k_pos = out
+            .insts
+            .iter()
+            .position(|inst| matches!(inst, Inst::ConstI64 { imm: 222, .. }))
+            .expect("inner const 222");
+        let inner_alu_pos = out
+            .insts
+            .iter()
+            .position(|inst| matches!(inst, Inst::Add { dst, .. } if *dst == inner_alu))
+            .expect("inner alu");
+
+        assert!(
+            outer_k_pos > outer_pos,
+            "outer irreducible loop invariant must NOT be hoisted"
+        );
+        assert!(
+            inner_k_pos > outer_pos && inner_k_pos < inner_pos,
+            "inner reducible loop ConstI64 should be hoisted before l_inner"
+        );
+        assert!(
+            inner_alu_pos > outer_pos && inner_alu_pos < inner_pos,
+            "inner reducible loop ALU should be hoisted before l_inner"
+        );
+    }
+
+    #[test]
+    fn fold_constants_clears_select_arms_across_labels() {
+        let mut b = IrBuilder::new();
+        let a = b.param(0);
+        let limit = b.param(1);
+        let one = b.const_i64(1);
+        let zero = b.const_i64(0);
+        let l_loop = b.new_label();
+        let l_exit = b.new_label();
+
+        // `s` captures `a < limit` before the loop.
+        let s = b.select(SelectCond::Lt, a, limit, one, zero);
+        b.bind_label(l_loop);
+        // Inside the loop, `a` is mutated after `t = s + 1`. Linear `versions[a]`
+        // has not changed at `t`, so folding `t` into a new `Select` over `a`
+        // would read the updated `a` on iteration 2.
+        let t = b.add(s, one);
+        let na = b.add(a, one);
+        b.mov(a, na);
+        b.branch_lt(a, limit, l_loop, l_exit);
+        b.bind_label(l_exit);
+        b.ret(t);
+
+        let raw = b.build().expect("raw");
+        let folded = fold_constants_and_identities(&raw);
+        let select_count = folded
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Select { .. }))
+            .count();
+        assert_eq!(
+            select_count, 1,
+            "must not duplicate Select across a Label into a loop"
+        );
+        assert!(
+            folded.insts.iter().any(|i| matches!(i, Inst::Add { lhs, rhs, .. } if *lhs == s && *rhs == one)),
+            "t = s + 1 must remain an Add across Label"
+        );
     }
 }
