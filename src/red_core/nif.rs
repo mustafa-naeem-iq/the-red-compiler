@@ -1385,16 +1385,19 @@ pub(crate) struct NifRegistry {
     entries: Mutex<HashMap<String, (NifKind, NifFn)>>,
     _sqlite_store: Arc<SqliteStore>,
     _pg_store: Arc<crate::pg::PgStore>,
+    _ffi_store: Arc<crate::ffi::FfiStore>,
 }
 
 impl NifRegistry {
     pub fn new_with_builtins() -> Self {
         let store = Arc::new(SqliteStore::new());
         let pg_store = Arc::new(crate::pg::PgStore::new());
+        let ffi_store = Arc::new(crate::ffi::FfiStore::new());
         let reg = Self {
             entries: Mutex::new(HashMap::new()),
             _sqlite_store: Arc::clone(&store),
             _pg_store: Arc::clone(&pg_store),
+            _ffi_store: Arc::clone(&ffi_store),
         };
 
         reg.register(
@@ -1468,6 +1471,7 @@ impl NifRegistry {
             Arc::new(|args| nif_crypto_random_hex(args)),
         );
         crate::pg::register_pg_nifs(&reg, &pg_store);
+        crate::ffi::register_ffi_nifs(&reg, &ffi_store);
 
         reg
     }

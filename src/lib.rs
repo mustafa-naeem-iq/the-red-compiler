@@ -11,7 +11,7 @@ pub use red_core::{
     actor, arena, codegen, dispatch, dist, engine, hash, io_reactor, ir, nif, opt, pkg, port, slab,
     value,
 };
-pub(crate) use red_core::{pg, sys, tls};
+pub(crate) use red_core::{ffi, pg, sys, tls};
 
 pub use actor::{
     ActorId, ActorMessage, ActorMetrics, ActorStatus, ActorSystem, ExitReason, RestartStrategy,

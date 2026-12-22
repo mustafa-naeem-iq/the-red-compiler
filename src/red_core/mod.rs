@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod dispatch;
 pub mod dist;
 pub mod engine;
+pub(crate) mod ffi;
 pub mod hash;
 pub mod io_reactor;
 pub mod ir;

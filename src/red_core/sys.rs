@@ -48,6 +48,7 @@ pub mod os {
     pub const RTLD_LAZY: i32 = 1;
     #[allow(dead_code)]
     pub const RTLD_LOCAL: i32 = 4;
+    pub const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -110,7 +111,7 @@ pub mod os {
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         pub fn dlopen(filename: *const core::ffi::c_char, flags: i32) -> *mut c_void;
         pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
-        #[allow(dead_code)]
+        pub fn dlerror() -> *const core::ffi::c_char;
         pub fn dlclose(handle: *mut c_void) -> i32;
         pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_uint, timeout: i32) -> i32;
         pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
@@ -163,6 +164,7 @@ pub mod os {
     pub const RTLD_LAZY: i32 = 1;
     #[allow(dead_code)]
     pub const RTLD_LOCAL: i32 = 0;
+    pub const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
     #[repr(C)]
     #[cfg_attr(target_arch = "x86_64", repr(packed))]
@@ -195,7 +197,7 @@ pub mod os {
         pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         pub fn dlopen(filename: *const core::ffi::c_char, flags: i32) -> *mut c_void;
         pub fn dlsym(handle: *mut c_void, symbol: *const core::ffi::c_char) -> *mut c_void;
-        #[allow(dead_code)]
+        pub fn dlerror() -> *const core::ffi::c_char;
         pub fn dlclose(handle: *mut c_void) -> i32;
         pub fn poll(fds: *mut PollFd, nfds: core::ffi::c_ulong, timeout: i32) -> i32;
         pub fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
