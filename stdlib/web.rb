@@ -97,6 +97,46 @@ module Red
       def path_of(req)
         red_http_request_path(req)
       end
+
+      def query_string(req)
+        return "" if req.nil?
+        lines = req.split("\r\n")
+        return "" if lines.length == 0
+        parts = lines[0].split(" ")
+        return "" if parts.length < 2
+        target = parts[1]
+        q_parts = target.split("?")
+        return "" if q_parts.length < 2
+        rest = []
+        i = 1
+        while i < q_parts.length
+          rest.push(q_parts[i])
+          i = i + 1
+        end
+        rest.join("?")
+      end
+
+      def header_value(req, name)
+        return nil if req.nil? || name.nil?
+        lines = req.split("\r\n")
+        i = 1
+        while i < lines.length
+          line = lines[i]
+          return nil if line.length == 0
+          parts = line.split(":")
+          if parts.length >= 2 && parts[0].strip == name
+            rest = []
+            j = 1
+            while j < parts.length
+              rest.push(parts[j])
+              j = j + 1
+            end
+            return rest.join(":").strip
+          end
+          i = i + 1
+        end
+        nil
+      end
     end
   end
 end

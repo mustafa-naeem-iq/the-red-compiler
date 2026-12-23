@@ -35,8 +35,22 @@ module Red
       send(reply_to, [tag, payload])
     end
 
-    def self.cast(target, payload)
-      send(target, [:cast, payload])
+    # Sends `[tag, self_pid, payload]` to `pid`.
+    # NOTE: `CORO_SUSPEND` currently resumes only the actor's entrypoint slot,
+    # not nested `.red.pkg` callee slots, so callers must follow with
+    # `receive(tag, timeout_ms)` directly in their actor handler body.
+    def self.call(pid, tag, payload, timeout_ms = 5000)
+      send(pid, [tag, self_pid, payload])
+    end
+
+    # Supports both 2-arg legacy `cast(pid, payload)` -> `[:cast, payload]`
+    # and 3-arg tagged `cast(pid, tag, payload)` -> `[tag, payload]`.
+    def self.cast(pid, tag_or_payload, payload = :__red_no_payload__)
+      if payload == :__red_no_payload__
+        send(pid, [:cast, tag_or_payload])
+      else
+        send(pid, [tag_or_payload, payload])
+      end
     end
 
     def self.send_named(name, payload)

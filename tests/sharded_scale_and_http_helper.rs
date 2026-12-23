@@ -130,12 +130,48 @@ fn test_sharded_actor_table_and_work_stealing_concurrent() {
             .sum::<i64>();
     assert_eq!(expected_total_state, expected_sum);
 
-    // Kill half of the actors and confirm Dead status while actor_count remains O(1) accurate.
+    // Kill half of the actors and confirm Dead status while actor_count tracks live actors only.
     for pid in all_pids.iter().take(total / 2) {
         assert!(sys.kill(*pid));
         assert_eq!(sys.actor_status(*pid), Some(ActorStatus::Dead(ExitReason::Killed)));
     }
-    assert_eq!(sys.actor_count(), total);
+    assert_eq!(sys.actor_count(), total - total / 2);
+}
+
+#[test]
+fn test_dead_actors_evicted_and_tombstone_ring_bounded() {
+    let dir = TempDir::new("dead_ring");
+    let slab = dir.0.join("dead_ring.red.dust");
+    let sys = ActorSystem::open(&slab, 16, 128 * 1024, 4, 500).expect("open");
+
+    let mut b = IrBuilder::new();
+    let state = b.param(0);
+    let _msg = b.param(1);
+    b.ret(state);
+    let ir = b.build().expect("ir");
+    sys.paint_actor_ir(
+        0,
+        SlotKey::from_parts("sharded::noop", b"v1", 1),
+        CoatQuality::Sealed,
+        &ir,
+    )
+    .expect("paint");
+
+    let total = 6_000usize;
+    let mut pids = Vec::with_capacity(total);
+    for _ in 0..total {
+        let pid = sys.spawn(0, RedValue::from_int(0).0);
+        assert!(sys.kill(pid));
+        pids.push(pid);
+    }
+
+    assert!(sys.wait_idle(Duration::from_secs(10)));
+    assert_eq!(sys.actor_count(), 0);
+    assert_eq!(
+        sys.actor_status(*pids.last().unwrap()),
+        Some(ActorStatus::Dead(ExitReason::Killed))
+    );
+    assert_eq!(sys.actor_status(pids[0]), None);
 }
 
 #[test]

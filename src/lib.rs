@@ -5,6 +5,7 @@ pub mod red_core;
 // Red Core (`src/red_core/`) and pluggable language frontends (`src/frontends/`).
 #[cfg(feature = "cruby-ext")]
 pub use frontends::legacy::cruby;
+#[cfg(feature = "legacy-frontends")]
 pub use frontends::legacy::{runtime_lifter, yarv, zend};
 pub use frontends::ruby::ruby_frontend;
 pub use red_core::{
@@ -76,6 +77,7 @@ pub use ruby_frontend::{
     preprocess_ruby_file, reload_ruby_file_if_changed, reload_ruby_file_if_changed_with_pkgs,
     run_ruby_main, LoadedRubyProgram, RubyFrontendError,
 };
+#[cfg(feature = "legacy-frontends")]
 pub use runtime_lifter::{compile_c_to_llvm_ir, LifterError, RuntimeCatalog};
 pub use slab::{CoatQuality, ManifestFileEntry, SlabManifest};
 pub use sys::install_shutdown_signal_flag;
@@ -88,10 +90,12 @@ pub use value::{
     RED_TYPE_FROZEN_BIN, RED_TYPE_INT, RED_TYPE_MAP, RED_TYPE_NIL, RED_TYPE_OBJECT, RED_TYPE_PID,
     RED_TYPE_RANGE, RED_TYPE_REGEX, RED_TYPE_STR, RED_TYPE_SYM, RED_UNDEF,
 };
+#[cfg(feature = "legacy-frontends")]
 pub use yarv::{
     compile_yarv_for_slot, compile_yarv_to_ir, compile_yarv_with_runtime, parse_yarv_text,
     YarvError, YarvIseq, YarvOp,
 };
+#[cfg(feature = "legacy-frontends")]
 pub use zend::{
     compile_zend_with_runtime, parse_zend_text, zend_as_long, zend_bool, zend_long,
     zend_non_numeric_str, zend_null, zend_numeric_str, ZendError, ZendOp, ZendOpArray,

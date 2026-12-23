@@ -82,6 +82,137 @@ def red_str_blank?(s)
   s.strip.length == 0
 end
 
+def red_str_repeat(s, n)
+  return "" if s.nil? || n <= 0
+  out = ""
+  i = 0
+  while i < n
+    out = out + s
+    i = i + 1
+  end
+  out
+end
+
+def red_str_rjust(s, width, pad = " ")
+  str = s.nil? ? "" : s.to_s
+  return str if str.length >= width
+  return str if pad.nil? || pad.length == 0
+  needed = width - str.length
+  prefix = ""
+  while prefix.length < needed
+    prefix = prefix + pad
+  end
+  if prefix.length > needed
+    prefix = prefix[0...needed]
+  end
+  prefix + str
+end
+
+def red_arr_uniq(arr)
+  return [] if arr.nil?
+  out = []
+  seen = {}
+  arr.each do |x|
+    if !seen.has_key?(x)
+      seen[x] = true
+      out.push(x)
+    end
+  end
+  out
+end
+
+def red_arr_chunk(arr, size)
+  return [] if arr.nil? || size <= 0
+  out = []
+  cur = []
+  arr.each do |x|
+    cur.push(x)
+    if cur.length == size
+      out.push(cur)
+      cur = []
+    end
+  end
+  if cur.length > 0
+    out.push(cur)
+  end
+  out
+end
+
+def red_arr_flatten_one(arr)
+  return [] if arr.nil?
+  out = []
+  arr.each do |x|
+    if x.is_a?(Array)
+      x.each do |y|
+        out.push(y)
+      end
+    else
+      out.push(x)
+    end
+  end
+  out
+end
+
+def red_map_pick(map, keys)
+  return {} if map.nil? || keys.nil?
+  out = {}
+  keys.each do |k|
+    if map.has_key?(k)
+      out[k] = map[k]
+    end
+  end
+  out
+end
+
+def red_map_omit(map, keys)
+  return {} if map.nil?
+  skip = {}
+  if !keys.nil?
+    keys.each do |k|
+      skip[k] = true
+    end
+  end
+  out = {}
+  map.each do |k, v|
+    if !skip.has_key?(k)
+      out[k] = v
+    end
+  end
+  out
+end
+
+module Red
+  module Core
+    def self.str_repeat(s, n)
+      red_str_repeat(s, n)
+    end
+
+    def self.str_rjust(s, width, pad = " ")
+      red_str_rjust(s, width, pad)
+    end
+
+    def self.arr_uniq(arr)
+      red_arr_uniq(arr)
+    end
+
+    def self.arr_chunk(arr, size)
+      red_arr_chunk(arr, size)
+    end
+
+    def self.arr_flatten_one(arr)
+      red_arr_flatten_one(arr)
+    end
+
+    def self.map_pick(map, keys)
+      red_map_pick(map, keys)
+    end
+
+    def self.map_omit(map, keys)
+      red_map_omit(map, keys)
+    end
+  end
+end
+
 # --- Universal FFI (Tier 2 C-ABI plug over Dirty-I/O lanes, zero ruby.h) ---
 
 def red_ffi_open(path)

@@ -143,3 +143,201 @@ end
     // Direct library packer sanity check.
     assert!(pack_ruby_file(&stdlib_entry, "stdlib").is_ok());
 }
+
+#[test]
+fn stdlib_wave3_pure_ruby_helpers_and_warm_reload() {
+    let tmp = TempDir::new("wave3_helpers");
+    let stdlib_entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib/stdlib.rb");
+    let stdlib_pkg_path = tmp.path("stdlib.red.pkg");
+    let app_path = tmp.path("app.rb");
+    let slab_path = tmp.path("app.rb.red.dust");
+
+    let bin = env!("CARGO_BIN_EXE_red");
+    let pack_out = Command::new(bin)
+        .args([
+            "pack",
+            "--name",
+            "stdlib",
+            "-o",
+            stdlib_pkg_path.to_str().unwrap(),
+            stdlib_entry.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run red pack stdlib");
+    assert!(
+        pack_out.status.success(),
+        "red pack stdlib failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let pkg = RedPkg::load(&stdlib_pkg_path).expect("load stdlib.red.pkg");
+
+    let app_src = r#"
+def cast_echo_worker(state, msg)
+  tag = msg[0]
+  if tag == :ping
+    reply_to = msg[1]
+    payload = msg[2]
+    Red::Actor.reply(reply_to, :pong, payload + 10)
+    return state
+  end
+  if tag == :remember
+    return msg[1]
+  end
+  if tag == :cast
+    return msg[1]
+  end
+  if tag == :get
+    reply_to = msg[1]
+    Red::Actor.reply(reply_to, :got, state)
+    return state
+  end
+  state
+end
+
+def main(state, msg)
+  # Core flat helpers
+  rep = red_str_repeat("ab", 3)
+  rep_zero = red_str_repeat("ab", 0)
+  rj1 = red_str_rjust("7", 4, "0")
+  rj2 = red_str_rjust("hi", 5)
+  rj3 = red_str_rjust("x", 6, "ab")
+  rj_long = red_str_rjust("hello", 3, "0")
+  uniq = red_arr_uniq([3, 1, 3, 2, 1, "a", "a"])
+  chunks = red_arr_chunk([1, 2, 3, 4, 5], 2)
+  flat = red_arr_flatten_one([1, [2, [3]], 4, []])
+  picked = red_map_pick({"a" => 1, "b" => 2, "c" => 3}, ["a", "c", "z"])
+  omitted = red_map_omit({"a" => 1, "b" => 2, "c" => 3}, ["b"])
+
+  # Red::Core module wrappers
+  c_rep = Red::Core.str_repeat("-", 4)
+  c_rj = Red::Core.str_rjust("9", 3, "0")
+  c_uniq = Red::Core.arr_uniq([2, 2, 5])
+  c_chunk = Red::Core.arr_chunk([10, 20, 30], 2)
+  c_flat = Red::Core.arr_flatten_one([[1, 2], 3])
+  c_pick = Red::Core.map_pick({"x" => 10, "y" => 20}, ["y"])
+  c_omit = Red::Core.map_omit({"x" => 10, "y" => 20}, ["x"])
+
+  # Red::Actor.call & Red::Actor.cast (both 3-arg tagged and 2-arg legacy)
+  w = spawn(:cast_echo_worker, 0)
+  Red::Actor.call(w, :ping, 32, 2000)
+  pong = receive(:pong, 2000)
+
+  Red::Actor.cast(w, :remember, 77)
+  Red::Actor.call(w, :get, 0, 2000)
+  got1 = receive(:got, 2000)
+
+  Red::Actor.cast(w, 99)
+  Red::Actor.call(w, :get, 0, 2000)
+  got2 = receive(:got, 2000)
+
+  # Red::Web::Router#query_string & #header_value
+  router = Red::Web::Router.new("/api")
+  req = "GET /api/items?page=2&next=?home HTTP/1.1\r\nHost: localhost:8080\r\nX-Custom :  hello  \r\n\r\nHost: spoofed\r\n"
+  req_no_q = "GET /api/health HTTP/1.1\r\nAccept: text/plain\r\n\r\n"
+  qs1 = router.query_string(req)
+  qs2 = router.query_string(req_no_q)
+  h_host = router.header_value(req, "Host")
+  h_custom = router.header_value(req, "X-Custom")
+  h_miss = router.header_value(req, "X-Missing")
+
+  [
+    rep, rep_zero, rj1, rj2, rj3, rj_long,
+    uniq, chunks, flat,
+    picked["a"], picked["c"], picked.has_key?("b"), picked.has_key?("z"),
+    omitted["a"], omitted["c"], omitted.has_key?("b"),
+    c_rep, c_rj, c_uniq, c_chunk, c_flat, c_pick["y"], c_omit["y"], c_omit.has_key?("x"),
+    pong[1], got1[1], got2[1],
+    qs1, qs2, h_host, h_custom, h_miss.nil?
+  ]
+end
+"#;
+    fs::write(&app_path, app_src).expect("write app");
+
+    let expected = DetachedValue::Array(vec![
+        DetachedValue::Str("ababab".to_string()),
+        DetachedValue::Str("".to_string()),
+        DetachedValue::Str("0007".to_string()),
+        DetachedValue::Str("   hi".to_string()),
+        DetachedValue::Str("ababax".to_string()),
+        DetachedValue::Str("hello".to_string()),
+        DetachedValue::Array(vec![
+            DetachedValue::Imm(RedValue::from_int(3).0),
+            DetachedValue::Imm(RedValue::from_int(1).0),
+            DetachedValue::Imm(RedValue::from_int(2).0),
+            DetachedValue::Str("a".to_string()),
+        ]),
+        DetachedValue::Array(vec![
+            DetachedValue::Array(vec![
+                DetachedValue::Imm(RedValue::from_int(1).0),
+                DetachedValue::Imm(RedValue::from_int(2).0),
+            ]),
+            DetachedValue::Array(vec![
+                DetachedValue::Imm(RedValue::from_int(3).0),
+                DetachedValue::Imm(RedValue::from_int(4).0),
+            ]),
+            DetachedValue::Array(vec![DetachedValue::Imm(RedValue::from_int(5).0)]),
+        ]),
+        DetachedValue::Array(vec![
+            DetachedValue::Imm(RedValue::from_int(1).0),
+            DetachedValue::Imm(RedValue::from_int(2).0),
+            DetachedValue::Array(vec![DetachedValue::Imm(RedValue::from_int(3).0)]),
+            DetachedValue::Imm(RedValue::from_int(4).0),
+        ]),
+        DetachedValue::Imm(RedValue::from_int(1).0),
+        DetachedValue::Imm(RedValue::from_int(3).0),
+        DetachedValue::Imm(RedValue::from_bool(false).0),
+        DetachedValue::Imm(RedValue::from_bool(false).0),
+        DetachedValue::Imm(RedValue::from_int(1).0),
+        DetachedValue::Imm(RedValue::from_int(3).0),
+        DetachedValue::Imm(RedValue::from_bool(false).0),
+        DetachedValue::Str("----".to_string()),
+        DetachedValue::Str("009".to_string()),
+        DetachedValue::Array(vec![
+            DetachedValue::Imm(RedValue::from_int(2).0),
+            DetachedValue::Imm(RedValue::from_int(5).0),
+        ]),
+        DetachedValue::Array(vec![
+            DetachedValue::Array(vec![
+                DetachedValue::Imm(RedValue::from_int(10).0),
+                DetachedValue::Imm(RedValue::from_int(20).0),
+            ]),
+            DetachedValue::Array(vec![DetachedValue::Imm(RedValue::from_int(30).0)]),
+        ]),
+        DetachedValue::Array(vec![
+            DetachedValue::Imm(RedValue::from_int(1).0),
+            DetachedValue::Imm(RedValue::from_int(2).0),
+            DetachedValue::Imm(RedValue::from_int(3).0),
+        ]),
+        DetachedValue::Imm(RedValue::from_int(20).0),
+        DetachedValue::Imm(RedValue::from_int(20).0),
+        DetachedValue::Imm(RedValue::from_bool(false).0),
+        DetachedValue::Imm(RedValue::from_int(42).0),
+        DetachedValue::Imm(RedValue::from_int(77).0),
+        DetachedValue::Imm(RedValue::from_int(99).0),
+        DetachedValue::Str("page=2&next=?home".to_string()),
+        DetachedValue::Str("".to_string()),
+        DetachedValue::Str("localhost:8080".to_string()),
+        DetachedValue::Str("hello".to_string()),
+        DetachedValue::Imm(RedValue::from_bool(true).0),
+    ]);
+
+    // Cold run
+    {
+        let sys = ActorSystem::open(&slab_path, 128, 1024 * 1024, 2, 2000).expect("open cold");
+        let prog = load_ruby_file_with_pkgs(&sys, &app_path, &[pkg.clone()], CoatQuality::Sealed)
+            .expect("load cold");
+        let out = run_ruby_main(&sys, &prog, DetachedValue::Imm(RED_NIL), Duration::from_secs(3))
+            .expect("run cold");
+        assert_eq!(out, expected);
+    }
+
+    // Warm reload from red.dust
+    {
+        let sys = ActorSystem::open(&slab_path, 128, 1024 * 1024, 2, 2000).expect("open warm");
+        let prog = load_ruby_file_with_pkgs(&sys, &app_path, &[pkg], CoatQuality::Sealed)
+            .expect("load warm");
+        let out = run_ruby_main(&sys, &prog, DetachedValue::Imm(RED_NIL), Duration::from_secs(3))
+            .expect("run warm");
+        assert_eq!(out, expected);
+    }
+}

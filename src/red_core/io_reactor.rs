@@ -1179,6 +1179,11 @@ impl IoReactor {
         system: &ActorSystemInner,
     ) {
         for (stream, mode, tls_ctx) in accepted {
+            if let AcceptMode::NotifyOwner { owner_pid } = mode {
+                if !system.is_actor_alive(owner_pid) {
+                    continue;
+                }
+            }
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
@@ -1204,7 +1209,11 @@ impl IoReactor {
             let target_shard = &self.shards[target_idx];
             let registered = {
                 let mut st = target_shard.state.lock().unwrap();
-                if poller::register_read(target_shard.poller_fd, fd).is_ok() {
+                if matches!(mode, AcceptMode::NotifyOwner { .. })
+                    && !system.is_actor_alive(owner_pid)
+                {
+                    false
+                } else if poller::register_read(target_shard.poller_fd, fd).is_ok() {
                     st.fd_map.insert(fd, FdKind::Conn(sock_id));
                     st.conns.insert(
                         sock_id,

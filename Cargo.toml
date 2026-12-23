@@ -11,7 +11,8 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = []
-cruby-ext = []
+default = ["legacy-frontends"]
+legacy-frontends = []
+cruby-ext = ["legacy-frontends"]
 
 [dependencies]
