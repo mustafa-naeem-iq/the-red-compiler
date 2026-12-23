@@ -9,8 +9,8 @@ use crate::dispatch::{SlotFn, VmContext};
 use crate::hash::SlotId;
 use crate::io_reactor::SocketId;
 use crate::value::{
-    intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, HeapObject, RedValue,
-    RED_FALSE, RED_NIL, RED_TRUE, RED_UNDEF,
+    intern_symbol, symbol_name, ActorHeap, DetachedValue, HeapError, RedValue, RED_FALSE, RED_NIL,
+    RED_TRUE, RED_UNDEF,
 };
 
 use super::runtime::ActorSystemInner;
@@ -297,7 +297,7 @@ fn detach_value_for_send(e: &ActorExecCtx, val: i64) -> Result<DetachedValue, ()
     let rv = RedValue(val);
     if let Some(f) = rv.as_flonum() {
         Ok(DetachedValue::Float(f))
-    } else if rv.is_heap_handle() && e.heap.get(rv).is_some() {
+    } else if rv.is_heap_handle() && e.heap.contains(rv) {
         e.heap.detach(rv).map_err(|_| ())
     } else {
         Ok(DetachedValue::Imm(val))
@@ -994,10 +994,7 @@ unsafe extern "C" fn helper_index_get(ctx: *mut VmContext, target: i64, key: i64
     let e = exec_ctx(ctx);
     let tv = RedValue(target);
     let kv = RedValue(key);
-    if matches!(
-        e.heap.get(tv),
-        Some(HeapObject::Str(_) | HeapObject::FrozenBin(_))
-    ) {
+    if e.heap.is_str_or_bin(tv) {
         return e
             .heap
             .str_slice_by_key(tv, kv)
@@ -1056,7 +1053,7 @@ fn detach_nif_args(e: &ActorExecCtx, args_val: i64) -> Result<Vec<DetachedValue>
     if rv.is_nil() {
         return Ok(Vec::new());
     }
-    if let Some(HeapObject::Array(items)) = e.heap.get(rv) {
+    if let Some(items) = e.heap.array_slice(rv) {
         let mut out = Vec::with_capacity(items.len());
         for &item in items {
             out.push(e.heap.detach(item).map_err(|_| ())?);
@@ -1528,8 +1525,8 @@ unsafe extern "C" fn helper_closure_new(
     }
     let env = if RedValue(env_arr_raw).is_nil() {
         Vec::new()
-    } else if let Some(HeapObject::Array(items)) = e.heap.get(RedValue(env_arr_raw)) {
-        items.clone()
+    } else if let Some(items) = e.heap.array_slice(RedValue(env_arr_raw)) {
+        items.to_vec()
     } else {
         return fail_actor(ctx, e, -12);
     };
@@ -1615,21 +1612,21 @@ enum HttpRawBytes {
 
 unsafe fn helper_http_parse_impl(ctx: *mut VmContext, raw_val: i64, stream_mode: bool) -> i64 {
     let e = exec_ctx(ctx);
-    let raw = match e.heap.get(RedValue(raw_val)) {
-        Some(HeapObject::FrozenBin(b)) => HttpRawBytes::Frozen(Arc::clone(b)),
-        Some(HeapObject::Str(s)) => HttpRawBytes::Owned(s.as_bytes().to_vec()),
-        _ => {
-            let msg = if stream_mode {
-                "http_parse_stream expects string or FrozenBin"
-            } else {
-                "http_parse_request expects string or FrozenBin"
-            };
-            return e
-                .heap
-                .attach(nif_error_map(msg.to_string()))
-                .map(|rv| rv.0)
-                .unwrap_or_else(|_| fail_actor(ctx, e, -3));
-        }
+    let raw = if let Some(b) = e.heap.frozen_bin_arc(RedValue(raw_val)) {
+        HttpRawBytes::Frozen(b)
+    } else if let Ok(s) = e.heap.str_bytes(RedValue(raw_val)) {
+        HttpRawBytes::Owned(s.as_bytes().to_vec())
+    } else {
+        let msg = if stream_mode {
+            "http_parse_stream expects string or FrozenBin"
+        } else {
+            "http_parse_request expects string or FrozenBin"
+        };
+        return e
+            .heap
+            .attach(nif_error_map(msg.to_string()))
+            .map(|rv| rv.0)
+            .unwrap_or_else(|_| fail_actor(ctx, e, -3));
     };
     let slice: &[u8] = match &raw {
         HttpRawBytes::Frozen(b) => b.as_ref(),
@@ -1868,7 +1865,7 @@ unsafe extern "C" fn helper_dynamic_send(
     let method_sym = resolve_method_sym(&e.heap, mname_raw);
 
     let pos_rv = RedValue(pos_arr);
-    let is_arr = matches!(e.heap.get(pos_rv), Some(HeapObject::Array(_)));
+    let is_arr = e.heap.is_array(pos_rv);
     let pos_len = if is_arr {
         e.heap.arr_len(pos_rv).unwrap_or(0)
     } else if pos_rv.is_nil() {
@@ -1889,7 +1886,7 @@ unsafe extern "C" fn helper_dynamic_send(
     };
 
     // Proc#__send__(:call, *args)
-    if matches!(e.heap.get(RedValue(recv)), Some(HeapObject::Closure { .. }))
+    if e.heap.is_closure(RedValue(recv))
         && method_sym.and_then(symbol_name).as_deref() == Some("call")
     {
         for i in (0..pos_len).rev() {
@@ -1996,7 +1993,7 @@ unsafe extern "C" fn helper_dynamic_send(
             all_params.push(rest_rv.0);
         }
         if !target.kw_param_syms.is_empty() || target.has_kw_rest {
-            let km = if matches!(e.heap.get(RedValue(kw_map)), Some(HeapObject::Map(_))) {
+            let km = if e.heap.is_map(RedValue(kw_map)) {
                 RedValue(kw_map)
             } else {
                 match e.heap.alloc_map(Vec::new()) {

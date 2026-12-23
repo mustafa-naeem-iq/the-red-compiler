@@ -6,7 +6,7 @@ use std::time::Duration;
 use red_compiler::{
     class_shape, intern_symbol, load_ruby_file, load_ruby_program, reload_ruby_file_if_changed,
     run_ruby_main, ActorHeap, ActorId, ActorSystem, CoatQuality, DetachedValue, HeapError,
-    HeapObject, RedValue, RED_NIL, RED_UNDEF,
+    RedValue, RED_NIL, RED_UNDEF,
 };
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -130,20 +130,17 @@ end
     let sym_a = intern_symbol("@a");
     let sym_b = intern_symbol("@b");
     let h = heap.alloc_object(cls_sym).expect("alloc");
-    if let Some(HeapObject::Object { fields, .. }) = heap.get_mut(h) {
-        fields.push((sym_a, RedValue::from_int(1)));
-        fields.push((sym_b, RedValue::from_int(2)));
-    }
+    heap.obj_set_field(h, sym_a, RedValue::from_int(1)).unwrap();
+    heap.obj_set_field(h, sym_b, RedValue::from_int(2)).unwrap();
     assert_eq!(heap.obj_get_slot(h, 3).unwrap(), RedValue::nil());
     heap.obj_set_slot(h, 3, RedValue::from_int(77)).unwrap();
-    if let Some(HeapObject::Object { fields, .. }) = heap.get(h) {
-        assert_eq!(fields.len(), 4);
-        assert_eq!(fields[2].1, RedValue(RED_UNDEF));
-        assert_eq!(heap.obj_get_slot(h, 2).unwrap(), RedValue::nil());
-        assert_eq!(fields[3].1, RedValue::from_int(77));
-        assert_eq!(fields[2].0, intern_symbol(&evolved_fields[2]));
-        assert_eq!(fields[3].0, intern_symbol(&evolved_fields[3]));
-    }
+    let fields = heap.obj_fields(h).expect("expected object fields");
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[2].1, RedValue(RED_UNDEF));
+    assert_eq!(heap.obj_get_slot(h, 2).unwrap(), RedValue::nil());
+    assert_eq!(fields[3].1, RedValue::from_int(77));
+    assert_eq!(fields[2].0, intern_symbol(&evolved_fields[2]));
+    assert_eq!(fields[3].0, intern_symbol(&evolved_fields[3]));
     assert!(shape_id > 0);
     assert_eq!(
         heap.obj_set_slot(h, 9, RedValue::from_int(1)),

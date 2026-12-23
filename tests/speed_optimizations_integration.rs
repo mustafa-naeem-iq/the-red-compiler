@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use red_compiler::codegen::{compile_aarch64, compile_x86_64};
-use red_compiler::value::{intern_shape, shape_fields, ActorHeap, HeapObject, RED_TYPE_FLOAT};
+use red_compiler::value::{intern_shape, shape_fields, ActorHeap, RED_TYPE_FLOAT};
 use red_compiler::{
     load_ruby_program, run_ruby_main, ActorId, ActorStatus, ActorSystem, CoatQuality, CodeKvEngine,
     DetachedValue, ExitReason, HeapError, IrBuilder, PaintOutcome, RedValue, SlotKey, RED_FALSE,
@@ -350,11 +350,8 @@ end
     // Direct heap test: verify OutOfBounds on invalid slot index
     let mut heap = ActorHeap::new();
     let obj = heap.alloc_object_with_shape(1, s1).unwrap();
-    if let Some(HeapObject::Object { fields, .. }) = heap.get(obj) {
-        assert_eq!(fields.len(), 2);
-    } else {
-        panic!("expected object");
-    }
+    let fields = heap.obj_fields(obj).expect("expected object");
+    assert_eq!(fields.len(), 2);
     assert_eq!(
         heap.obj_set_slot(obj, 1, RedValue::from_int(99)).unwrap(),
         RedValue::from_int(99)

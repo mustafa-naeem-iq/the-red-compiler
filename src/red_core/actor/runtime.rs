@@ -1334,7 +1334,7 @@ impl ActorSystemInner {
                 if fail_reason.is_none() {
                     if let Some(susp) = suspended_req.as_mut() {
                         let obj_cnt = ectx.heap.object_count();
-                        if obj_cnt >= gc_threshold {
+                        if obj_cnt >= gc_threshold || ectx.heap.needs_compaction() {
                             let mut roots = [RedValue(state), susp.frame];
                             let reclaimed = ectx.heap.collect_garbage_roots(&mut roots);
                             state = roots[0].0;
@@ -1361,7 +1361,7 @@ impl ActorSystemInner {
                                     .fetch_add(reclaimed as u64, Ordering::Relaxed);
                             }
                             next_gc_threshold = 128;
-                        } else if obj_cnt >= gc_threshold {
+                        } else if obj_cnt >= gc_threshold || ectx.heap.needs_compaction() {
                             let (nr, reclaimed) = ectx.heap.collect_garbage(RedValue(res));
                             res = nr.0;
                             next_gc_threshold = ectx

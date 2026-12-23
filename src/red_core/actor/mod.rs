@@ -272,7 +272,7 @@ impl ReceiveFilter {
         }
         let detached = if let Some(f) = rv.as_flonum() {
             DetachedValue::Float(f)
-        } else if rv.is_heap_handle() && heap.get(rv).is_some() {
+        } else if rv.is_heap_handle() && heap.contains(rv) {
             heap.detach(rv).map_err(|_| ())?
         } else {
             DetachedValue::Imm(raw)

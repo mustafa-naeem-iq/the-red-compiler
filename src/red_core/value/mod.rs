@@ -1,5 +1,13 @@
+mod arena;
+
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::sync::{Arc, OnceLock, RwLock};
+
+use arena::{
+    abandon_slice, alloc_slice_from, alloc_slice_reserved, cheney_compact_owned, ensure_slice_cap,
+    ArenaMap, ArenaSlice, HeapArena, HeapSlot,
+};
 
 pub const RED_FALSE: i64 = 0x00;
 pub const RED_NIL: i64 = 0x04;
@@ -375,8 +383,6 @@ const RED_MAP_TOMBSTONE: u32 = u32::MAX;
 pub struct RedMap {
     pub entries: Vec<(RedValue, RedValue)>,
     pub default_val: RedValue,
-    index: Vec<u32>,
-    tombstones: usize,
 }
 
 impl Default for RedMap {
@@ -384,8 +390,6 @@ impl Default for RedMap {
         Self {
             entries: Vec::new(),
             default_val: RedValue::nil(),
-            index: Vec::new(),
-            tombstones: 0,
         }
     }
 }
@@ -399,8 +403,6 @@ impl RedMap {
         Self {
             entries,
             default_val: RedValue::nil(),
-            index: Vec::new(),
-            tombstones: 0,
         }
     }
 
@@ -408,8 +410,6 @@ impl RedMap {
         Self {
             entries,
             default_val,
-            index: Vec::new(),
-            tombstones: 0,
         }
     }
 
@@ -421,37 +421,6 @@ impl RedMap {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    fn rebuild_index_with_hashes(&mut self, hashes: &[u64]) {
-        let cap = (self.entries.len() * 2).max(16).next_power_of_two();
-        self.index.clear();
-        self.index.resize(cap, 0);
-        self.tombstones = 0;
-        let mask = cap - 1;
-        for (pos, &h) in hashes.iter().enumerate() {
-            let mut slot = (h as usize) & mask;
-            while self.index[slot] != 0 {
-                slot = (slot + 1) & mask;
-            }
-            self.index[slot] = (pos as u32) + 1;
-        }
-    }
-
-    fn insert_into_index(&mut self, pos: usize, hash: u64) {
-        let mask = self.index.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        loop {
-            let cur = self.index[slot];
-            if cur == 0 || cur == RED_MAP_TOMBSTONE {
-                if cur == RED_MAP_TOMBSTONE {
-                    self.tombstones = self.tombstones.saturating_sub(1);
-                }
-                self.index[slot] = (pos as u32) + 1;
-                return;
-            }
-            slot = (slot + 1) & mask;
-        }
     }
 }
 
@@ -472,6 +441,8 @@ pub enum HeapError {
     DivideByZero,
 }
 
+/// Owned snapshot / compatibility representation of a heap object.
+/// Internal storage inside `ActorHeap` uses `HeapArena` + `Copy` `HeapSlot` slabs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeapObject {
     Str(String),
@@ -557,8 +528,7 @@ impl DetachedValue {
                 let parts: Vec<String> = items.iter().map(|i| i.display_string()).collect();
                 format!("[{}]", parts.join(", "))
             }
-            DetachedValue::Map(entries)
-            | DetachedValue::MapWithDefault { entries, .. } => {
+            DetachedValue::Map(entries) | DetachedValue::MapWithDefault { entries, .. } => {
                 let parts: Vec<String> = entries
                     .iter()
                     .map(|(k, v)| format!("{}=>{}", k.display_string(), v.display_string()))
@@ -589,18 +559,20 @@ impl DetachedValue {
 }
 
 /// Private share-nothing heap owned exclusively by one actor.
+/// Lazily allocates its boxed `HeapArena` on first allocation so idle actors
+/// occupy 16 bytes with 0 bytes of heap memory.
 #[derive(Clone, Debug)]
 pub struct ActorHeap {
-    words: Vec<i64>,
-    objects: Vec<HeapObject>,
+    pub(crate) arena: Option<Box<HeapArena>>,
     max_objects: usize,
 }
+
+const _: () = assert!(size_of::<ActorHeap>() == 16);
 
 impl Default for ActorHeap {
     fn default() -> Self {
         Self {
-            words: Vec::new(),
-            objects: Vec::new(),
+            arena: None,
             max_objects: DEFAULT_MAX_ACTOR_OBJECTS,
         }
     }
@@ -613,10 +585,20 @@ impl ActorHeap {
 
     pub fn with_max_objects(max_objects: usize) -> Self {
         Self {
-            words: Vec::new(),
-            objects: Vec::new(),
+            arena: None,
             max_objects: max_objects.max(1),
         }
+    }
+
+    #[inline]
+    fn arena_mut(&mut self) -> &mut HeapArena {
+        self.arena
+            .get_or_insert_with(|| Box::new(HeapArena::default()))
+    }
+
+    #[inline]
+    fn slot(&self, v: RedValue) -> Option<HeapSlot> {
+        self.arena.as_deref()?.slot(v)
     }
 
     pub fn max_objects(&self) -> usize {
@@ -627,65 +609,159 @@ impl ActorHeap {
         self.max_objects = max_objects.max(1);
     }
 
+    /// O(1) bulk drop of the entire arena.
     pub fn clear(&mut self) {
-        self.words.clear();
-        self.objects.clear();
+        self.arena = None;
     }
 
+    #[inline]
     pub fn object_count(&self) -> usize {
-        self.objects.len()
+        self.arena.as_deref().map_or(0, |a| a.slots.len())
     }
 
+    #[inline]
     pub fn word_count(&self) -> usize {
-        self.words.len()
+        self.arena.as_deref().map_or(0, |a| a.words.len())
+    }
+
+    #[inline]
+    pub fn arena_bytes(&self) -> usize {
+        self.arena.as_deref().map_or(0, |a| a.bumped_bytes())
+    }
+
+    #[inline]
+    pub fn arena_dead_bytes(&self) -> usize {
+        self.arena.as_deref().map_or(0, |a| a.dead_bytes)
+    }
+
+    #[inline]
+    pub fn needs_compaction(&self) -> bool {
+        self.arena.as_deref().is_some_and(|a| a.needs_compaction())
+    }
+
+    #[inline]
+    pub fn contains(&self, v: RedValue) -> bool {
+        self.slot(v).is_some()
+    }
+
+    #[inline]
+    pub fn is_str_or_bin(&self, v: RedValue) -> bool {
+        matches!(
+            self.slot(v),
+            Some(HeapSlot::Str(_) | HeapSlot::FrozenBin(_))
+        )
+    }
+
+    #[inline]
+    pub fn is_array(&self, v: RedValue) -> bool {
+        matches!(self.slot(v), Some(HeapSlot::Array(_)))
+    }
+
+    #[inline]
+    pub fn is_closure(&self, v: RedValue) -> bool {
+        matches!(self.slot(v), Some(HeapSlot::Closure { .. }))
+    }
+
+    #[inline]
+    pub fn is_map(&self, v: RedValue) -> bool {
+        matches!(self.slot(v), Some(HeapSlot::Map(_)))
+    }
+
+    #[inline]
+    pub fn array_slice(&self, v: RedValue) -> Option<&[RedValue]> {
+        let arena = self.arena.as_deref()?;
+        match arena.slot(v)? {
+            HeapSlot::Array(sl) => Some(arena.val_slice(sl)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn frozen_bin_arc(&self, v: RedValue) -> Option<Arc<[u8]>> {
+        let arena = self.arena.as_deref()?;
+        match arena.slot(v)? {
+            HeapSlot::FrozenBin(bid) => arena.frozen_bins.get(bid as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn obj_fields(&self, v: RedValue) -> Option<&[(u32, RedValue)]> {
+        let arena = self.arena.as_deref()?;
+        match arena.slot(v)? {
+            HeapSlot::Object { fields, .. } => Some(arena.field_slice(fields)),
+            _ => None,
+        }
     }
 
     pub fn alloc_words(&mut self, count: usize) -> Option<usize> {
-        let cur = self.words.len();
+        let arena = self.arena_mut();
+        let cur = arena.words.len();
         let new_len = cur.checked_add(count)?;
         if new_len > DEFAULT_MAX_ACTOR_WORDS {
             return None;
         }
-        self.words.resize(new_len, 0);
+        arena.words.resize(new_len, 0);
         Some(cur)
     }
 
     pub fn load_word(&self, offset: usize) -> Option<i64> {
-        self.words.get(offset).copied()
+        self.arena.as_deref()?.words.get(offset).copied()
     }
 
     pub fn store_word(&mut self, offset: usize, val: i64) -> Option<i64> {
-        let slot = self.words.get_mut(offset)?;
+        let slot = self.arena.as_deref_mut()?.words.get_mut(offset)?;
         *slot = val;
         Some(val)
     }
 
-    fn alloc_obj(&mut self, obj: HeapObject) -> Result<RedValue, HeapError> {
-        if self.objects.len() >= self.max_objects {
-            return Err(HeapError::OutOfMemory);
+    #[inline]
+    fn check_slot_cap(&self) -> Result<(), HeapError> {
+        if self.object_count() >= self.max_objects {
+            Err(HeapError::OutOfMemory)
+        } else {
+            Ok(())
         }
-        let idx = self.objects.len() as u32;
-        self.objects.push(obj);
+    }
+
+    #[inline]
+    fn push_slot(arena: &mut HeapArena, slot: HeapSlot) -> Result<RedValue, HeapError> {
+        let idx = u32::try_from(arena.slots.len()).map_err(|_| HeapError::OutOfMemory)?;
+        arena.slots.push(slot);
         Ok(RedValue::from_heap_handle(idx))
     }
 
-    pub fn alloc_str(&mut self, s: impl Into<String>) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Str(s.into()))
+    pub fn alloc_str(&mut self, s: impl AsRef<str>) -> Result<RedValue, HeapError> {
+        self.check_slot_cap()?;
+        let bytes = s.as_ref().as_bytes();
+        let arena = self.arena_mut();
+        let sl = alloc_slice_from(&mut arena.str_slab, bytes)?;
+        Self::push_slot(arena, HeapSlot::Str(sl))
     }
 
     pub fn alloc_frozen_bin(&mut self, bytes: Arc<[u8]>) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::FrozenBin(bytes))
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        let bid = u32::try_from(arena.frozen_bins.len()).map_err(|_| HeapError::OutOfMemory)?;
+        arena.frozen_bins.push(bytes);
+        Self::push_slot(arena, HeapSlot::FrozenBin(bid))
     }
 
     pub fn alloc_float(&mut self, f: f64) -> Result<RedValue, HeapError> {
         if let Some(rv) = RedValue::from_flonum(f) {
             return Ok(rv);
         }
-        self.alloc_obj(HeapObject::Float(f))
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        Self::push_slot(arena, HeapSlot::Float(f))
     }
 
-    pub fn alloc_array(&mut self, items: Vec<RedValue>) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Array(items))
+    pub fn alloc_array(&mut self, items: impl AsRef<[RedValue]>) -> Result<RedValue, HeapError> {
+        self.check_slot_cap()?;
+        let slice = items.as_ref();
+        let arena = self.arena_mut();
+        let sl = alloc_slice_from(&mut arena.val_slab, slice)?;
+        Self::push_slot(arena, HeapSlot::Array(sl))
     }
 
     pub fn alloc_map(&mut self, entries: Vec<(RedValue, RedValue)>) -> Result<RedValue, HeapError> {
@@ -697,23 +773,52 @@ impl ActorHeap {
         entries: Vec<(RedValue, RedValue)>,
         default_val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        let mut map = RedMap::with_default(entries, default_val);
-        if map.entries.len() > RED_MAP_INDEX_THRESHOLD {
-            let hashes: Vec<u64> = map
-                .entries
-                .iter()
-                .map(|&(k, _)| self.hash_value(k))
-                .collect();
-            map.rebuild_index_with_hashes(&hashes);
-        }
-        self.alloc_obj(HeapObject::Map(map))
+        self.check_slot_cap()?;
+        let need_index = entries.len() > RED_MAP_INDEX_THRESHOLD;
+        let hashes: Vec<u64> = if need_index {
+            entries.iter().map(|&(k, _)| self.hash_value(k)).collect()
+        } else {
+            Vec::new()
+        };
+        let arena = self.arena_mut();
+        let entries_sl = alloc_slice_from(&mut arena.map_entries_slab, &entries)?;
+        let index_sl = if need_index {
+            let cap = (entries.len() * 2).max(16).next_power_of_two();
+            let mut sl = alloc_slice_reserved(&mut arena.map_index_slab, cap, 0)?;
+            sl.len = sl.cap;
+            let base = sl.start();
+            let mask = cap - 1;
+            for (pos, &h) in hashes.iter().enumerate() {
+                let mut probe = (h as usize) & mask;
+                while arena.map_index_slab[base + probe] != 0 {
+                    probe = (probe + 1) & mask;
+                }
+                arena.map_index_slab[base + probe] = (pos as u32) + 1;
+            }
+            sl
+        } else {
+            ArenaSlice::EMPTY
+        };
+        let mid = u32::try_from(arena.maps.len()).map_err(|_| HeapError::OutOfMemory)?;
+        arena.maps.push(ArenaMap {
+            entries: entries_sl,
+            index: index_sl,
+            default_val,
+            tombstones: 0,
+        });
+        Self::push_slot(arena, HeapSlot::Map(mid))
     }
 
     pub fn alloc_object(&mut self, class_id: u32) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Object {
-            class_id,
-            fields: Vec::new(),
-        })
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        Self::push_slot(
+            arena,
+            HeapSlot::Object {
+                class_id,
+                fields: ArenaSlice::EMPTY,
+            },
+        )
     }
 
     pub fn alloc_object_with_shape(
@@ -721,20 +826,38 @@ impl ActorHeap {
         class_id: u32,
         shape_id: u32,
     ) -> Result<RedValue, HeapError> {
+        self.check_slot_cap()?;
         let field_syms = shape_fields(shape_id);
-        let mut fields = Vec::with_capacity(field_syms.len());
-        for &sym in field_syms.iter() {
-            fields.push((sym, RedValue(RED_UNDEF)));
-        }
-        self.alloc_obj(HeapObject::Object { class_id, fields })
+        let count = field_syms.len();
+        let arena = self.arena_mut();
+        let mut fields = if count > 0 {
+            let sl = alloc_slice_reserved(
+                &mut arena.field_slab,
+                count,
+                (0, RedValue(RED_UNDEF)),
+            )?;
+            let base = sl.start();
+            for (i, &sym) in field_syms.iter().enumerate() {
+                arena.field_slab[base + i] = (sym, RedValue(RED_UNDEF));
+            }
+            sl
+        } else {
+            ArenaSlice::EMPTY
+        };
+        fields.len = u32::try_from(count).map_err(|_| HeapError::OutOfMemory)?;
+        Self::push_slot(arena, HeapSlot::Object { class_id, fields })
     }
 
     pub fn alloc_closure(
         &mut self,
         slot_id: u32,
-        env: Vec<RedValue>,
+        env: impl AsRef<[RedValue]>,
     ) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Closure { slot_id, env })
+        self.check_slot_cap()?;
+        let slice = env.as_ref();
+        let arena = self.arena_mut();
+        let sl = alloc_slice_from(&mut arena.val_slab, slice)?;
+        Self::push_slot(arena, HeapSlot::Closure { slot_id, env: sl })
     }
 
     pub fn alloc_range(
@@ -743,21 +866,34 @@ impl ActorHeap {
         end: i64,
         exclusive: bool,
     ) -> Result<RedValue, HeapError> {
-        self.alloc_obj(HeapObject::Range {
-            start,
-            end,
-            exclusive,
-        })
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        let rid = u32::try_from(arena.ranges.len()).map_err(|_| HeapError::OutOfMemory)?;
+        arena.ranges.push((start, end, exclusive));
+        Self::push_slot(arena, HeapSlot::Range(rid))
     }
 
     pub fn alloc_regex(&mut self, pattern: String, flags: u8) -> Result<RedValue, HeapError> {
         crate::regex_engine::Regex::compile(&pattern, flags).map_err(|_| HeapError::TypeMismatch)?;
-        self.alloc_obj(HeapObject::Regex { pattern, flags })
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        let pat_sl = alloc_slice_from(&mut arena.str_slab, pattern.as_bytes())?;
+        Self::push_slot(
+            arena,
+            HeapSlot::Regex {
+                pattern: pat_sl,
+                flags,
+            },
+        )
     }
 
     pub fn regex_parts(&self, v: RedValue) -> Option<(&str, u8)> {
-        match self.get(v) {
-            Some(HeapObject::Regex { pattern, flags }) => Some((pattern.as_str(), *flags)),
+        let arena = self.arena.as_deref()?;
+        match arena.slot(v)? {
+            HeapSlot::Regex { pattern, flags } => {
+                let s = core::str::from_utf8(arena.str_slice(pattern)).ok()?;
+                Some((s, flags))
+            }
             _ => None,
         }
     }
@@ -770,7 +906,11 @@ impl ActorHeap {
         self.alloc_str(s)
     }
 
-    fn resolve_str_and_regex(&self, lhs: RedValue, rhs: RedValue) -> Result<(String, String, u8), HeapError> {
+    fn resolve_str_and_regex(
+        &self,
+        lhs: RedValue,
+        rhs: RedValue,
+    ) -> Result<(String, String, u8), HeapError> {
         if let Some((pat, flags)) = self.regex_parts(rhs) {
             let s = self.str_bytes(lhs)?.to_string();
             Ok((s, pat.to_string(), flags))
@@ -787,7 +927,8 @@ impl ActorHeap {
             return Ok(RedValue::nil());
         }
         let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
-        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let re =
+            crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
         match re.find(&s).map_err(|_| HeapError::TypeMismatch)? {
             Some(m) => {
                 let char_idx = s[..m.full.0].chars().count() as i64;
@@ -802,7 +943,8 @@ impl ActorHeap {
             return Ok(false);
         }
         let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
-        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let re =
+            crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
         Ok(re.find(&s).map_err(|_| HeapError::TypeMismatch)?.is_some())
     }
 
@@ -811,15 +953,16 @@ impl ActorHeap {
             return Ok(RedValue::nil());
         }
         let (s, pat, flags) = self.resolve_str_and_regex(lhs, rhs)?;
-        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let re =
+            crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
         let Some(m) = re.find(&s).map_err(|_| HeapError::TypeMismatch)? else {
             return Ok(RedValue::nil());
         };
         let mut items = Vec::with_capacity(1 + m.captures.len());
-        items.push(self.alloc_str(s[m.full.0..m.full.1].to_string())?);
+        items.push(self.alloc_str(&s[m.full.0..m.full.1])?);
         for cap in m.captures {
             match cap {
-                Some((a, b)) => items.push(self.alloc_str(s[a..b].to_string())?),
+                Some((a, b)) => items.push(self.alloc_str(&s[a..b])?),
                 None => items.push(RedValue::nil()),
             }
         }
@@ -833,7 +976,8 @@ impl ActorHeap {
         } else {
             return Err(HeapError::TypeMismatch);
         };
-        let re = crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
+        let re =
+            crate::regex_engine::Regex::compile(&pat, flags).map_err(|_| HeapError::TypeMismatch)?;
         let matches = re.scan(&s).map_err(|_| HeapError::TypeMismatch)?;
         let has_caps = re.num_captures() > 0;
         let mut out = Vec::with_capacity(matches.len());
@@ -842,13 +986,13 @@ impl ActorHeap {
                 let mut caps = Vec::with_capacity(m.captures.len());
                 for c in m.captures {
                     match c {
-                        Some((a, b)) => caps.push(self.alloc_str(s[a..b].to_string())?),
+                        Some((a, b)) => caps.push(self.alloc_str(&s[a..b])?),
                         None => caps.push(RedValue::nil()),
                     }
                 }
                 out.push(self.alloc_array(caps)?);
             } else {
-                out.push(self.alloc_str(s[m.full.0..m.full.1].to_string())?);
+                out.push(self.alloc_str(&s[m.full.0..m.full.1])?);
             }
         }
         self.alloc_array(out)
@@ -888,9 +1032,12 @@ impl ActorHeap {
     }
 
     pub fn map_merge_into(&mut self, dst: RedValue, src: RedValue) -> Result<RedValue, HeapError> {
-        let entries: Vec<(RedValue, RedValue)> = match self.get(src) {
-            Some(HeapObject::Map(m)) => m.entries.clone(),
-            _ => return Err(HeapError::TypeMismatch),
+        let entries: Vec<(RedValue, RedValue)> = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            match arena.slot(src) {
+                Some(HeapSlot::Map(mid)) => arena.map_entries(arena.maps[mid as usize]).to_vec(),
+                _ => return Err(HeapError::TypeMismatch),
+            }
         };
         for (k, v) in entries {
             self.map_set(dst, k, v)?;
@@ -899,23 +1046,21 @@ impl ActorHeap {
     }
 
     pub fn array_items_cloned(&self, v: RedValue) -> Result<Vec<RedValue>, HeapError> {
-        match self.get(v) {
-            Some(HeapObject::Array(items)) => Ok(items.clone()),
+        let arena = self.arena.as_deref().ok_or(HeapError::TypeMismatch)?;
+        match arena.slot(v) {
+            Some(HeapSlot::Array(sl)) => Ok(arena.val_slice(sl).to_vec()),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     pub fn range_len(&self, v: RedValue) -> Result<usize, HeapError> {
-        let Some(HeapObject::Range {
-            start,
-            end,
-            exclusive,
-        }) = self.get(v)
-        else {
+        let arena = self.arena.as_deref().ok_or(HeapError::TypeMismatch)?;
+        let Some(HeapSlot::Range(rid)) = arena.slot(v) else {
             return Err(HeapError::TypeMismatch);
         };
-        let span = (*end as i128) - (*start as i128);
-        let len = if *exclusive {
+        let (start, end, exclusive) = arena.ranges[rid as usize];
+        let span = (end as i128) - (start as i128);
+        let len = if exclusive {
             if span > 0 {
                 span
             } else {
@@ -930,19 +1075,33 @@ impl ActorHeap {
     }
 
     pub fn range_to_a(&mut self, v: RedValue) -> Result<RedValue, HeapError> {
-        match self.get(v).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(items) => {
-                let copy = items.clone();
-                self.alloc_array(copy)
+        let slot = self.slot(v).ok_or(HeapError::InvalidHandle)?;
+        match slot {
+            HeapSlot::Array(sl) => {
+                self.check_slot_cap()?;
+                let arena = self.arena_mut();
+                let new_sl = if sl.len == 0 {
+                    ArenaSlice::EMPTY
+                } else {
+                    let new_off = arena.val_slab.len();
+                    let new_off_u32 = u32::try_from(new_off).map_err(|_| HeapError::OutOfMemory)?;
+                    let new_total = new_off
+                        .checked_add(sl.len as usize)
+                        .ok_or(HeapError::OutOfMemory)?;
+                    arena.val_slab.resize(new_total, RedValue::nil());
+                    arena.val_slab.copy_within(sl.start()..sl.end(), new_off);
+                    ArenaSlice {
+                        offset: new_off_u32,
+                        len: sl.len,
+                        cap: sl.len,
+                    }
+                };
+                Self::push_slot(arena, HeapSlot::Array(new_sl))
             }
-            HeapObject::Range {
-                start,
-                end,
-                exclusive,
-            } => {
-                let s = *start as i128;
-                let e = *end as i128;
-                let excl = *exclusive;
+            HeapSlot::Range(rid) => {
+                let (start, end, excl) = self.arena.as_deref().unwrap().ranges[rid as usize];
+                let s = start as i128;
+                let e = end as i128;
                 let count = if excl {
                     (e - s).max(0)
                 } else {
@@ -951,70 +1110,68 @@ impl ActorHeap {
                 if count > self.max_objects as i128 {
                     return Err(HeapError::OutOfMemory);
                 }
+                self.check_slot_cap()?;
                 let n = count as usize;
-                let mut items = Vec::with_capacity(n);
-                for offset in 0..count {
-                    items.push(RedValue::from_int((s + offset) as i64));
+                let arena = self.arena_mut();
+                let mut sl = alloc_slice_reserved(&mut arena.val_slab, n, RedValue::nil())?;
+                let base = sl.start();
+                for offset in 0..n {
+                    arena.val_slab[base + offset] = RedValue::from_int((s + offset as i128) as i64);
                 }
-                self.alloc_array(items)
+                sl.len = sl.cap;
+                Self::push_slot(arena, HeapSlot::Array(sl))
             }
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     pub fn range_include(&self, range: RedValue, val: RedValue) -> Result<bool, HeapError> {
-        let Some(HeapObject::Range {
-            start,
-            end,
-            exclusive,
-        }) = self.get(range)
-        else {
+        let arena = self.arena.as_deref().ok_or(HeapError::TypeMismatch)?;
+        let Some(HeapSlot::Range(rid)) = arena.slot(range) else {
             return Err(HeapError::TypeMismatch);
         };
+        let (start, end, exclusive) = arena.ranges[rid as usize];
         if let Some(n) = val.as_int() {
-            return Ok(n >= *start && if *exclusive { n < *end } else { n <= *end });
+            return Ok(n >= start && if exclusive { n < end } else { n <= end });
         }
         if let Some(f) = self.float_value(val) {
-            let s = *start as f64;
-            let e = *end as f64;
-            return Ok(f >= s && if *exclusive { f < e } else { f <= e });
+            let s = start as f64;
+            let e = end as f64;
+            return Ok(f >= s && if exclusive { f < e } else { f <= e });
         }
         Ok(false)
     }
 
     pub fn range_bounds(&self, v: RedValue, kind: i64) -> Result<RedValue, HeapError> {
-        match self.get(v).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(items) => match kind {
-                0 => Ok(items.first().copied().unwrap_or_else(RedValue::nil)),
-                1 => Ok(items.last().copied().unwrap_or_else(RedValue::nil)),
-                _ => Err(HeapError::TypeMismatch),
-            },
-            HeapObject::Range {
-                start,
-                end,
-                exclusive,
-            } => {
-                let is_empty = if *exclusive {
-                    end <= start
-                } else {
-                    end < start
-                };
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(v).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(sl) => {
+                let items = arena.val_slice(sl);
                 match kind {
-                    0 => Ok(RedValue::from_int(*start)),
-                    1 => Ok(RedValue::from_int(*end)),
-                    2 => Ok(RedValue::from_bool(*exclusive)),
+                    0 => Ok(items.first().copied().unwrap_or_else(RedValue::nil)),
+                    1 => Ok(items.last().copied().unwrap_or_else(RedValue::nil)),
+                    _ => Err(HeapError::TypeMismatch),
+                }
+            }
+            HeapSlot::Range(rid) => {
+                let (start, end, exclusive) = arena.ranges[rid as usize];
+                let is_empty = if exclusive { end <= start } else { end < start };
+                match kind {
+                    0 => Ok(RedValue::from_int(start)),
+                    1 => Ok(RedValue::from_int(end)),
+                    2 => Ok(RedValue::from_bool(exclusive)),
                     3 => Ok(if is_empty {
                         RedValue::nil()
                     } else {
-                        RedValue::from_int(*start)
+                        RedValue::from_int(start)
                     }),
                     4 => Ok(if is_empty {
                         RedValue::nil()
                     } else {
-                        RedValue::from_int(if *exclusive {
+                        RedValue::from_int(if exclusive {
                             end.wrapping_sub(1)
                         } else {
-                            *end
+                            end
                         })
                     }),
                     _ => Err(HeapError::TypeMismatch),
@@ -1025,11 +1182,15 @@ impl ActorHeap {
     }
 
     pub fn val_include(&self, recv: RedValue, item: RedValue) -> Result<bool, HeapError> {
-        match self.get(recv).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Str(_) | HeapObject::FrozenBin(_) => self.str_contains(recv, item),
-            HeapObject::Array(items) => Ok(items.iter().any(|&elem| self.values_equal(elem, item))),
-            HeapObject::Map(_) => self.map_has_key(recv, item),
-            HeapObject::Range { .. } => self.range_include(recv, item),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(recv).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Str(_) | HeapSlot::FrozenBin(_) => self.str_contains(recv, item),
+            HeapSlot::Array(sl) => Ok(arena
+                .val_slice(sl)
+                .iter()
+                .any(|&elem| self.values_equal(elem, item))),
+            HeapSlot::Map(_) => self.map_has_key(recv, item),
+            HeapSlot::Range(_) => self.range_include(recv, item),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1056,15 +1217,15 @@ impl ActorHeap {
         if v.is_pid() {
             return intern_symbol("Actor");
         }
-        match self.get(v) {
-            Some(HeapObject::Float(_)) => intern_symbol("Float"),
-            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => intern_symbol("String"),
-            Some(HeapObject::Array(_)) => intern_symbol("Array"),
-            Some(HeapObject::Map(_)) => intern_symbol("Hash"),
-            Some(HeapObject::Range { .. }) => intern_symbol("Range"),
-            Some(HeapObject::Regex { .. }) => intern_symbol("Regexp"),
-            Some(HeapObject::Closure { .. }) => intern_symbol("Proc"),
-            Some(HeapObject::Object { class_id, .. }) => *class_id,
+        match self.slot(v) {
+            Some(HeapSlot::Float(_)) => intern_symbol("Float"),
+            Some(HeapSlot::Str(_)) | Some(HeapSlot::FrozenBin(_)) => intern_symbol("String"),
+            Some(HeapSlot::Array(_)) => intern_symbol("Array"),
+            Some(HeapSlot::Map(_)) => intern_symbol("Hash"),
+            Some(HeapSlot::Range(_)) => intern_symbol("Range"),
+            Some(HeapSlot::Regex { .. }) => intern_symbol("Regexp"),
+            Some(HeapSlot::Closure { .. }) => intern_symbol("Proc"),
+            Some(HeapSlot::Object { class_id, .. }) => class_id,
             None => intern_symbol("NilClass"),
         }
     }
@@ -1086,64 +1247,176 @@ impl ActorHeap {
     }
 
     pub fn closure_slot(&self, v: RedValue) -> Option<u32> {
-        match self.get(v) {
-            Some(HeapObject::Closure { slot_id, .. }) => Some(*slot_id),
+        match self.slot(v) {
+            Some(HeapSlot::Closure { slot_id, .. }) => Some(slot_id),
             _ => None,
         }
     }
 
     pub fn closure_env_get(&self, v: RedValue, idx: usize) -> Result<RedValue, HeapError> {
-        match self.get(v) {
-            Some(HeapObject::Closure { env, .. }) => {
-                Ok(env.get(idx).copied().unwrap_or(RedValue::nil()))
-            }
+        let arena = self.arena.as_deref().ok_or(HeapError::TypeMismatch)?;
+        match arena.slot(v) {
+            Some(HeapSlot::Closure { env, .. }) => Ok(arena
+                .val_slice(env)
+                .get(idx)
+                .copied()
+                .unwrap_or(RedValue::nil())),
             _ => Err(HeapError::TypeMismatch),
         }
-    }
-
-    pub fn get(&self, v: RedValue) -> Option<&HeapObject> {
-        let idx = v.as_heap_handle()?;
-        self.objects.get(idx)
-    }
-
-    pub fn get_mut(&mut self, v: RedValue) -> Option<&mut HeapObject> {
-        let idx = v.as_heap_handle()?;
-        self.objects.get_mut(idx)
     }
 
     pub fn str_bytes(&self, v: RedValue) -> Result<&str, HeapError> {
-        match self.get(v).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Str(s) => Ok(s.as_str()),
-            HeapObject::FrozenBin(b) => {
-                core::str::from_utf8(b).map_err(|_| HeapError::TypeMismatch)
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(v).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Str(sl) => {
+                core::str::from_utf8(arena.str_slice(sl)).map_err(|_| HeapError::TypeMismatch)
             }
+            HeapSlot::FrozenBin(bid) => core::str::from_utf8(&arena.frozen_bins[bid as usize])
+                .map_err(|_| HeapError::TypeMismatch),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
+    pub fn str_raw_bytes(&self, v: RedValue) -> Result<&[u8], HeapError> {
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(v).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Str(sl) => Ok(arena.str_slice(sl)),
+            HeapSlot::FrozenBin(bid) => Ok(arena.frozen_bins[bid as usize].as_ref()),
+            _ => Err(HeapError::TypeMismatch),
+        }
+    }
+
+    /// Concatenates two strings directly inside `str_slab` with zero temporary `String` allocations.
+    /// Safe under self-aliasing (`str_concat(s, s)`).
     pub fn str_concat(&mut self, a: RedValue, b: RedValue) -> Result<RedValue, HeapError> {
-        let sa = self.str_bytes(a)?.to_string();
-        let sb = self.str_bytes(b)?;
-        let mut combined = String::with_capacity(sa.len() + sb.len());
-        combined.push_str(&sa);
-        combined.push_str(sb);
-        self.alloc_str(combined)
+        let (a_slot, b_slot) = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            let sa = arena.slot(a).ok_or(HeapError::InvalidHandle)?;
+            let sb = arena.slot(b).ok_or(HeapError::InvalidHandle)?;
+            // Validate UTF-8 and types before mutating arena.
+            for slot in [sa, sb] {
+                match slot {
+                    HeapSlot::Str(sl) => {
+                        let _ = core::str::from_utf8(arena.str_slice(sl))
+                            .map_err(|_| HeapError::TypeMismatch)?;
+                    }
+                    HeapSlot::FrozenBin(bid) => {
+                        let _ = core::str::from_utf8(&arena.frozen_bins[bid as usize])
+                            .map_err(|_| HeapError::TypeMismatch)?;
+                    }
+                    _ => return Err(HeapError::TypeMismatch),
+                }
+            }
+            (sa, sb)
+        };
+        self.check_slot_cap()?;
+        let arena = self.arena_mut();
+        let a_len = match a_slot {
+            HeapSlot::Str(sl) => sl.len as usize,
+            HeapSlot::FrozenBin(bid) => arena.frozen_bins[bid as usize].len(),
+            _ => unreachable!(),
+        };
+        let b_len = match b_slot {
+            HeapSlot::Str(sl) => sl.len as usize,
+            HeapSlot::FrozenBin(bid) => arena.frozen_bins[bid as usize].len(),
+            _ => unreachable!(),
+        };
+        let total = a_len.checked_add(b_len).ok_or(HeapError::OutOfMemory)?;
+        if total == 0 {
+            return Self::push_slot(arena, HeapSlot::Str(ArenaSlice::EMPTY));
+        }
+        let dst_off = arena.str_slab.len();
+        let dst_off_u32 = u32::try_from(dst_off).map_err(|_| HeapError::OutOfMemory)?;
+        let total_u32 = u32::try_from(total).map_err(|_| HeapError::OutOfMemory)?;
+        let new_total = dst_off.checked_add(total).ok_or(HeapError::OutOfMemory)?;
+        arena.str_slab.resize(new_total, 0);
+        match a_slot {
+            HeapSlot::Str(sl) => {
+                arena.str_slab.copy_within(sl.start()..sl.end(), dst_off);
+            }
+            HeapSlot::FrozenBin(bid) => {
+                let src = &arena.frozen_bins[bid as usize];
+                arena.str_slab[dst_off..dst_off + a_len].copy_from_slice(src);
+            }
+            _ => unreachable!(),
+        }
+        let dst_b = dst_off + a_len;
+        match b_slot {
+            HeapSlot::Str(sl) => {
+                arena.str_slab.copy_within(sl.start()..sl.end(), dst_b);
+            }
+            HeapSlot::FrozenBin(bid) => {
+                let src = &arena.frozen_bins[bid as usize];
+                arena.str_slab[dst_b..dst_b + b_len].copy_from_slice(src);
+            }
+            _ => unreachable!(),
+        }
+        Self::push_slot(
+            arena,
+            HeapSlot::Str(ArenaSlice {
+                offset: dst_off_u32,
+                len: total_u32,
+                cap: total_u32,
+            }),
+        )
     }
 
+    /// Appends `suffix` to mutable `target` directly inside `str_slab` with zero temporary `String` allocations.
+    /// Safe under self-aliasing (`str_push(s, s)`).
     pub fn str_push(&mut self, target: RedValue, suffix: RedValue) -> Result<RedValue, HeapError> {
-        let idx = target.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
-        if idx >= self.objects.len() {
-            return Err(HeapError::InvalidHandle);
+        let tidx = target.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let (mut t_slice, suf_slot, suf_len) = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            let ts = arena.slot(target).ok_or(HeapError::InvalidHandle)?;
+            let t_slice = match ts {
+                HeapSlot::Str(sl) => sl,
+                HeapSlot::FrozenBin(_) => return Err(HeapError::ImmutableObject),
+                _ => return Err(HeapError::TypeMismatch),
+            };
+            let ss = arena.slot(suffix).ok_or(HeapError::InvalidHandle)?;
+            let suf_len = match ss {
+                HeapSlot::Str(sl) => {
+                    let _ = core::str::from_utf8(arena.str_slice(sl))
+                        .map_err(|_| HeapError::TypeMismatch)?;
+                    sl.len as usize
+                }
+                HeapSlot::FrozenBin(bid) => {
+                    let bytes = arena.frozen_bins[bid as usize].as_ref();
+                    let _ = core::str::from_utf8(bytes).map_err(|_| HeapError::TypeMismatch)?;
+                    bytes.len()
+                }
+                _ => return Err(HeapError::TypeMismatch),
+            };
+            (t_slice, ss, suf_len)
+        };
+        if suf_len == 0 {
+            return Ok(target);
         }
-        let add = self.str_bytes(suffix)?.to_string();
-        match &mut self.objects[idx] {
-            HeapObject::Str(s) => {
-                s.push_str(&add);
-                Ok(target)
+        let arena = self.arena_mut();
+        ensure_slice_cap(
+            &mut arena.str_slab,
+            &mut arena.dead_bytes,
+            &mut t_slice,
+            suf_len,
+            0,
+        )?;
+        let dst_off = t_slice.end();
+        match suf_slot {
+            HeapSlot::Str(sl) => {
+                // `sl.start()..sl.end()` remains intact even if `target == suffix`
+                // and `ensure_slice_cap` relocated `t_slice` (non-tail growth preserves old bytes).
+                arena.str_slab.copy_within(sl.start()..sl.end(), dst_off);
             }
-            HeapObject::FrozenBin(_) => Err(HeapError::ImmutableObject),
-            _ => Err(HeapError::TypeMismatch),
+            HeapSlot::FrozenBin(bid) => {
+                let src = &arena.frozen_bins[bid as usize];
+                arena.str_slab[dst_off..dst_off + suf_len].copy_from_slice(src);
+            }
+            _ => unreachable!(),
         }
+        t_slice.len = u32::try_from(t_slice.len as usize + suf_len)
+            .map_err(|_| HeapError::OutOfMemory)?;
+        arena.slots[tidx] = HeapSlot::Str(t_slice);
+        Ok(target)
     }
 
     pub fn str_len(&self, v: RedValue) -> Result<usize, HeapError> {
@@ -1152,12 +1425,17 @@ impl ActorHeap {
 
     pub fn str_freeze(&mut self, target: RedValue) -> Result<RedValue, HeapError> {
         let idx = target.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
-        let obj = self.objects.get_mut(idx).ok_or(HeapError::InvalidHandle)?;
-        match obj {
-            HeapObject::FrozenBin(_) => Ok(target),
-            HeapObject::Str(s) => {
-                let bytes: Arc<[u8]> = Arc::from(s.as_bytes());
-                *obj = HeapObject::FrozenBin(bytes);
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let slot = *arena.slots.get(idx).ok_or(HeapError::InvalidHandle)?;
+        match slot {
+            HeapSlot::FrozenBin(_) => Ok(target),
+            HeapSlot::Str(mut sl) => {
+                let bytes: Arc<[u8]> = Arc::from(arena.str_slice(sl));
+                let bid =
+                    u32::try_from(arena.frozen_bins.len()).map_err(|_| HeapError::OutOfMemory)?;
+                arena.frozen_bins.push(bytes);
+                abandon_slice(&mut arena.str_slab, &mut arena.dead_bytes, &mut sl);
+                arena.slots[idx] = HeapSlot::FrozenBin(bid);
                 Ok(target)
             }
             _ => Err(HeapError::TypeMismatch),
@@ -1165,20 +1443,33 @@ impl ActorHeap {
     }
 
     pub fn arr_push(&mut self, arr: RedValue, val: RedValue) -> Result<RedValue, HeapError> {
-        match self.get_mut(arr).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(items) => {
-                items.push(val);
-                Ok(arr)
-            }
-            _ => Err(HeapError::TypeMismatch),
-        }
+        let idx = arr.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let mut sl = match arena.slots.get(idx).copied().ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(sl) => sl,
+            _ => return Err(HeapError::TypeMismatch),
+        };
+        ensure_slice_cap(
+            &mut arena.val_slab,
+            &mut arena.dead_bytes,
+            &mut sl,
+            1,
+            RedValue::nil(),
+        )?;
+        let dst = sl.end();
+        arena.val_slab[dst] = val;
+        sl.len += 1;
+        arena.slots[idx] = HeapSlot::Array(sl);
+        Ok(arr)
     }
 
     pub fn arr_get(&self, arr: RedValue, index: i64) -> Result<RedValue, HeapError> {
-        let items = match self.get(arr).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(v) => v,
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        let sl = match arena.slot(arr).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(sl) => sl,
             _ => return Err(HeapError::TypeMismatch),
         };
+        let items = arena.val_slice(sl);
         let len = items.len() as i64;
         let resolved = if index < 0 { len + index } else { index };
         if resolved < 0 || resolved >= len {
@@ -1193,36 +1484,54 @@ impl ActorHeap {
         index: i64,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
+        let aidx = arr.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let mut sl = match arena
+            .slots
+            .get(aidx)
+            .copied()
+            .ok_or(HeapError::InvalidHandle)?
+        {
+            HeapSlot::Array(sl) => sl,
+            _ => return Err(HeapError::TypeMismatch),
+        };
         if index < 0 {
-            let items = match self.get_mut(arr).ok_or(HeapError::InvalidHandle)? {
-                HeapObject::Array(v) => v,
-                _ => return Err(HeapError::TypeMismatch),
-            };
-            let resolved = (items.len() as i64) + index;
+            let resolved = (sl.len as i64) + index;
             if resolved < 0 {
                 return Err(HeapError::IndexOutOfBounds);
             }
-            items[resolved as usize] = val;
+            arena.val_slab[sl.start() + resolved as usize] = val;
             return Ok(val);
         }
         let idx = index as usize;
         if idx >= self.max_objects {
             return Err(HeapError::OutOfMemory);
         }
-        let items = match self.get_mut(arr).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(v) => v,
-            _ => return Err(HeapError::TypeMismatch),
-        };
-        if idx >= items.len() {
-            items.resize(idx + 1, RedValue::nil());
+        let old_len = sl.len as usize;
+        if idx >= old_len {
+            let add = idx + 1 - old_len;
+            ensure_slice_cap(
+                &mut arena.val_slab,
+                &mut arena.dead_bytes,
+                &mut sl,
+                add,
+                RedValue::nil(),
+            )?;
+            let start = sl.start();
+            for p in start + old_len..start + idx + 1 {
+                arena.val_slab[p] = RedValue::nil();
+            }
+            sl.len = u32::try_from(idx + 1).map_err(|_| HeapError::OutOfMemory)?;
+            arena.slots[aidx] = HeapSlot::Array(sl);
         }
-        items[idx] = val;
+        arena.val_slab[sl.start() + idx] = val;
         Ok(val)
     }
 
     pub fn arr_len(&self, arr: RedValue) -> Result<usize, HeapError> {
-        match self.get(arr).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(v) => Ok(v.len()),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(arr).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(sl) => Ok(sl.len as usize),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1231,8 +1540,8 @@ impl ActorHeap {
     fn float_value(&self, v: RedValue) -> Option<f64> {
         if let Some(f) = v.as_flonum() {
             Some(f)
-        } else if let Some(HeapObject::Float(f)) = self.get(v) {
-            Some(*f)
+        } else if let Some(HeapSlot::Float(f)) = self.slot(v) {
+            Some(f)
         } else {
             None
         }
@@ -1275,53 +1584,69 @@ impl ActorHeap {
         if !v.is_heap_handle() {
             return Self::mix64((v.0 as u64) ^ 0x517C_C1B7_2722_0A95);
         }
-        match self.get(v) {
-            Some(HeapObject::Str(s)) => Self::hash_bytes(s.as_bytes()),
-            Some(HeapObject::FrozenBin(b)) => Self::hash_bytes(b.as_ref()),
-            Some(HeapObject::Array(a)) => Self::mix64((a.len() as u64) ^ 0xE703_7ED1_A0B4_28DB),
-            Some(HeapObject::Map(m)) => Self::mix64((m.len() as u64) ^ 0x8EBC_6AF0_9C88_C6E3),
-            Some(HeapObject::Closure { slot_id, env }) => {
-                Self::mix64(((*slot_id as u64) << 32) | (env.len() as u64))
+        let Some(arena) = self.arena.as_deref() else {
+            return Self::mix64((v.0 as u64) ^ 0x2D35_8DCC_AA6C_78A5);
+        };
+        match arena.slot(v) {
+            Some(HeapSlot::Str(sl)) => Self::hash_bytes(arena.str_slice(sl)),
+            Some(HeapSlot::FrozenBin(bid)) => {
+                Self::hash_bytes(arena.frozen_bins[bid as usize].as_ref())
             }
-            Some(HeapObject::Range {
-                start,
-                end,
-                exclusive,
-            }) => {
-                let h = (*start as u64)
-                    ^ ((*end as u64).rotate_left(21))
-                    ^ (u64::from(*exclusive) << 63)
+            Some(HeapSlot::Array(sl)) => {
+                Self::mix64((sl.len as u64) ^ 0xE703_7ED1_A0B4_28DB)
+            }
+            Some(HeapSlot::Map(mid)) => {
+                Self::mix64((arena.maps[mid as usize].entries.len as u64) ^ 0x8EBC_6AF0_9C88_C6E3)
+            }
+            Some(HeapSlot::Closure { slot_id, env }) => {
+                Self::mix64(((slot_id as u64) << 32) | (env.len as u64))
+            }
+            Some(HeapSlot::Range(rid)) => {
+                let (start, end, exclusive) = arena.ranges[rid as usize];
+                let h = (start as u64)
+                    ^ ((end as u64).rotate_left(21))
+                    ^ (u64::from(exclusive) << 63)
                     ^ 0x3C6E_F372_FE94_F82A;
                 Self::mix64(h)
             }
-            Some(HeapObject::Regex { pattern, flags }) => {
-                Self::mix64(Self::hash_bytes(pattern.as_bytes()) ^ ((*flags as u64) << 56) ^ 0xA5A5_5A5A_3333_CCCC)
-            }
-            Some(HeapObject::Object { .. }) | Some(HeapObject::Float(_)) | None => {
+            Some(HeapSlot::Regex { pattern, flags }) => Self::mix64(
+                Self::hash_bytes(arena.str_slice(pattern))
+                    ^ ((flags as u64) << 56)
+                    ^ 0xA5A5_5A5A_3333_CCCC,
+            ),
+            Some(HeapSlot::Object { .. }) | Some(HeapSlot::Float(_)) | None => {
                 Self::mix64((v.0 as u64) ^ 0x2D35_8DCC_AA6C_78A5)
             }
         }
     }
 
-    fn map_find_pos(&self, map: &RedMap, key: RedValue, key_hash: u64) -> Option<usize> {
-        if map.index.is_empty() {
-            for (pos, &(k, _)) in map.entries.iter().enumerate() {
+    fn map_find_pos(
+        &self,
+        arena: &HeapArena,
+        map: ArenaMap,
+        key: RedValue,
+        key_hash: u64,
+    ) -> Option<usize> {
+        let entries = arena.map_entries(map);
+        let index = arena.map_index(map);
+        if index.is_empty() {
+            for (pos, &(k, _)) in entries.iter().enumerate() {
                 if k.0 == key.0 || self.values_equal(k, key) {
                     return Some(pos);
                 }
             }
             return None;
         }
-        let mask = map.index.len() - 1;
+        let mask = index.len() - 1;
         let mut slot = (key_hash as usize) & mask;
         loop {
-            let entry = map.index[slot];
+            let entry = index[slot];
             if entry == 0 {
                 return None;
             }
             if entry != RED_MAP_TOMBSTONE {
                 let pos = (entry - 1) as usize;
-                let ek = map.entries[pos].0;
+                let ek = entries[pos].0;
                 if ek.0 == key.0 || self.values_equal(ek, key) {
                     return Some(pos);
                 }
@@ -1330,13 +1655,54 @@ impl ActorHeap {
         }
     }
 
+    fn map_rebuild_index_in_place(arena: &mut HeapArena, mid: usize, hashes: &[u64]) -> Result<(), HeapError> {
+        let mut old_index = arena.maps[mid].index;
+        abandon_slice(&mut arena.map_index_slab, &mut arena.dead_bytes, &mut old_index);
+        let cap = (hashes.len() * 2).max(16).next_power_of_two();
+        let mut new_index = alloc_slice_reserved(&mut arena.map_index_slab, cap, 0)?;
+        let base = new_index.start();
+        let mask = cap - 1;
+        for (pos, &h) in hashes.iter().enumerate() {
+            let mut probe = (h as usize) & mask;
+            while arena.map_index_slab[base + probe] != 0 {
+                probe = (probe + 1) & mask;
+            }
+            arena.map_index_slab[base + probe] = (pos as u32) + 1;
+        }
+        new_index.len = new_index.cap;
+        arena.maps[mid].index = new_index;
+        arena.maps[mid].tombstones = 0;
+        Ok(())
+    }
+
+    fn map_insert_into_index(arena: &mut HeapArena, mid: usize, pos: usize, hash: u64) {
+        let idx_sl = arena.maps[mid].index;
+        let base = idx_sl.start();
+        let len = idx_sl.len as usize;
+        let mask = len - 1;
+        let mut probe = (hash as usize) & mask;
+        loop {
+            let cur = arena.map_index_slab[base + probe];
+            if cur == 0 || cur == RED_MAP_TOMBSTONE {
+                if cur == RED_MAP_TOMBSTONE {
+                    arena.maps[mid].tombstones = arena.maps[mid].tombstones.saturating_sub(1);
+                }
+                arena.map_index_slab[base + probe] = (pos as u32) + 1;
+                return;
+            }
+            probe = (probe + 1) & mask;
+        }
+    }
+
     pub fn map_get(&self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
-        let m = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => m,
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        let mid = match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => mid as usize,
             _ => return Err(HeapError::TypeMismatch),
         };
-        if m.index.is_empty() {
-            for &(k, v) in &m.entries {
+        let m = arena.maps[mid];
+        if m.index.len == 0 {
+            for &(k, v) in arena.map_entries(m) {
                 if k.0 == key.0 || self.values_equal(k, key) {
                     return Ok(v);
                 }
@@ -1345,8 +1711,8 @@ impl ActorHeap {
         }
         let key_hash = self.hash_value(key);
         Ok(self
-            .map_find_pos(m, key, key_hash)
-            .map(|pos| m.entries[pos].1)
+            .map_find_pos(arena, m, key, key_hash)
+            .map(|pos| arena.map_entries_slab[m.entries.start() + pos].1)
             .unwrap_or(m.default_val))
     }
 
@@ -1356,79 +1722,89 @@ impl ActorHeap {
         key: RedValue,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        let idx = map.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
         let key_hash = self.hash_value(key);
-        let (found_pos, need_rebuild) = {
-            let m = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
-                HeapObject::Map(m) => m,
+        let (mid, found_pos, need_rebuild, hashes) = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            let mid = match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+                HeapSlot::Map(mid) => mid as usize,
                 _ => return Err(HeapError::TypeMismatch),
             };
-            let pos = self.map_find_pos(m, key, key_hash);
-            let next_len = m.entries.len() + usize::from(pos.is_none());
+            let m = arena.maps[mid];
+            let pos = self.map_find_pos(arena, m, key, key_hash);
+            let next_len = (m.entries.len as usize) + usize::from(pos.is_none());
             let rebuild = pos.is_none()
                 && next_len > RED_MAP_INDEX_THRESHOLD
-                && (m.index.is_empty() || (next_len + m.tombstones) * 10 >= m.index.len() * 7);
-            (pos, rebuild)
-        };
-
-        if let Some(pos) = found_pos {
-            if let HeapObject::Map(m) = &mut self.objects[idx] {
-                m.entries[pos].1 = val;
-            }
-            return Ok(val);
-        }
-
-        if need_rebuild {
-            let mut hashes = {
-                let m = match &self.objects[idx] {
-                    HeapObject::Map(m) => m,
-                    _ => unreachable!(),
-                };
-                let mut h = Vec::with_capacity(m.entries.len() + 1);
-                for &(k, _) in &m.entries {
+                && (m.index.len == 0
+                    || (next_len + m.tombstones as usize) * 10 >= (m.index.len as usize) * 7);
+            let hashes = if rebuild {
+                let entries = arena.map_entries(m);
+                let mut h = Vec::with_capacity(entries.len() + 1);
+                for &(k, _) in entries {
                     h.push(self.hash_value(k));
                 }
+                h.push(key_hash);
                 h
+            } else {
+                Vec::new()
             };
-            hashes.push(key_hash);
-            if let HeapObject::Map(m) = &mut self.objects[idx] {
-                m.entries.push((key, val));
-                m.rebuild_index_with_hashes(&hashes);
-            }
+            (mid, pos, rebuild, hashes)
+        };
+
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        if let Some(pos) = found_pos {
+            let base = arena.maps[mid].entries.start();
+            arena.map_entries_slab[base + pos].1 = val;
             return Ok(val);
         }
 
-        if let HeapObject::Map(m) = &mut self.objects[idx] {
-            let new_pos = m.entries.len();
-            m.entries.push((key, val));
-            if !m.index.is_empty() {
-                m.insert_into_index(new_pos, key_hash);
-            }
+        let mut entries_sl = arena.maps[mid].entries;
+        ensure_slice_cap(
+            &mut arena.map_entries_slab,
+            &mut arena.dead_bytes,
+            &mut entries_sl,
+            1,
+            (RedValue::nil(), RedValue::nil()),
+        )?;
+        let new_pos = entries_sl.len as usize;
+        let dst = entries_sl.end();
+        arena.map_entries_slab[dst] = (key, val);
+        entries_sl.len += 1;
+        arena.maps[mid].entries = entries_sl;
+
+        if need_rebuild {
+            Self::map_rebuild_index_in_place(arena, mid, &hashes)?;
+        } else if arena.maps[mid].index.len > 0 {
+            Self::map_insert_into_index(arena, mid, new_pos, key_hash);
         }
         Ok(val)
     }
 
     pub fn map_len(&self, map: RedValue) -> Result<usize, HeapError> {
-        match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => Ok(m.len()),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => Ok(arena.maps[mid as usize].entries.len as usize),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     pub fn map_clear(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
-        let m = match self.get_mut(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => m,
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let mid = match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => mid as usize,
             _ => return Err(HeapError::TypeMismatch),
         };
-        m.entries.clear();
-        m.index.clear();
-        m.tombstones = 0;
+        let mut old_index = arena.maps[mid].index;
+        abandon_slice(&mut arena.map_index_slab, &mut arena.dead_bytes, &mut old_index);
+        arena.maps[mid].entries.len = 0;
+        arena.maps[mid].index = ArenaSlice::EMPTY;
+        arena.maps[mid].tombstones = 0;
         Ok(map)
     }
 
     pub fn obj_get_slot(&self, obj: RedValue, slot_idx: usize) -> Result<RedValue, HeapError> {
-        let fields = match self.get(obj).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Object { fields, .. } => fields,
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        let fields = match arena.slot(obj).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Object { fields, .. } => arena.field_slice(fields),
             _ => return Err(HeapError::TypeMismatch),
         };
         Ok(fields
@@ -1443,12 +1819,19 @@ impl ActorHeap {
         slot_idx: usize,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        let (class_id, fields) = match self.get_mut(obj).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Object { class_id, fields } => (*class_id, fields),
+        let oidx = obj.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let (class_id, mut fields) = match arena
+            .slots
+            .get(oidx)
+            .copied()
+            .ok_or(HeapError::InvalidHandle)?
+        {
+            HeapSlot::Object { class_id, fields } => (class_id, fields),
             _ => return Err(HeapError::TypeMismatch),
         };
-        if let Some(slot) = fields.get_mut(slot_idx) {
-            slot.1 = val;
+        if slot_idx < fields.len as usize {
+            arena.field_slab[fields.start() + slot_idx].1 = val;
             return Ok(val);
         }
         // Live shape-evolution guard: allow growing an older live instance when
@@ -1460,17 +1843,29 @@ impl ActorHeap {
         if slot_idx >= field_syms.len() {
             return Err(HeapError::IndexOutOfBounds);
         }
-        while fields.len() <= slot_idx {
-            let sym = field_syms[fields.len()];
-            fields.push((sym, RedValue(RED_UNDEF)));
+        let old_len = fields.len as usize;
+        let add = slot_idx + 1 - old_len;
+        ensure_slice_cap(
+            &mut arena.field_slab,
+            &mut arena.dead_bytes,
+            &mut fields,
+            add,
+            (0, RedValue(RED_UNDEF)),
+        )?;
+        let base = fields.start();
+        for p in old_len..=slot_idx {
+            arena.field_slab[base + p] = (field_syms[p], RedValue(RED_UNDEF));
         }
-        fields[slot_idx].1 = val;
+        fields.len = u32::try_from(slot_idx + 1).map_err(|_| HeapError::OutOfMemory)?;
+        arena.field_slab[base + slot_idx].1 = val;
+        arena.slots[oidx] = HeapSlot::Object { class_id, fields };
         Ok(val)
     }
 
     pub fn obj_get_field(&self, obj: RedValue, field_id: u32) -> Result<RedValue, HeapError> {
-        let fields = match self.get(obj).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Object { fields, .. } => fields,
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        let fields = match arena.slot(obj).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Object { fields, .. } => arena.field_slice(fields),
             _ => return Err(HeapError::TypeMismatch),
         };
         for &(id, val) in fields {
@@ -1486,21 +1881,23 @@ impl ActorHeap {
     }
 
     pub fn obj_ivar_defined(&self, obj: RedValue, slot_or_field: RedValue) -> bool {
-        let Some(HeapObject::Object { fields, .. }) = self.get(obj) else {
+        let Some(arena) = self.arena.as_deref() else {
             return false;
         };
+        let Some(HeapSlot::Object { fields, .. }) = arena.slot(obj) else {
+            return false;
+        };
+        let fs = arena.field_slice(fields);
         if let Some(idx) = slot_or_field.as_int() {
             if idx < 0 {
                 return false;
             }
-            return fields
+            return fs
                 .get(idx as usize)
                 .is_some_and(|(_, v)| v.0 != RED_UNDEF);
         }
         if let Some(field_id) = slot_or_field.as_symbol() {
-            return fields
-                .iter()
-                .any(|&(id, v)| id == field_id && v.0 != RED_UNDEF);
+            return fs.iter().any(|&(id, v)| id == field_id && v.0 != RED_UNDEF);
         }
         false
     }
@@ -1511,17 +1908,36 @@ impl ActorHeap {
         field_id: u32,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        let fields = match self.get_mut(obj).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Object { fields, .. } => fields,
+        let oidx = obj.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let (class_id, mut fields) = match arena
+            .slots
+            .get(oidx)
+            .copied()
+            .ok_or(HeapError::InvalidHandle)?
+        {
+            HeapSlot::Object { class_id, fields } => (class_id, fields),
             _ => return Err(HeapError::TypeMismatch),
         };
-        for (id, slot) in fields.iter_mut() {
-            if *id == field_id {
-                *slot = val;
+        let base = fields.start();
+        let len = fields.len as usize;
+        for pos in base..base + len {
+            if arena.field_slab[pos].0 == field_id {
+                arena.field_slab[pos].1 = val;
                 return Ok(val);
             }
         }
-        fields.push((field_id, val));
+        ensure_slice_cap(
+            &mut arena.field_slab,
+            &mut arena.dead_bytes,
+            &mut fields,
+            1,
+            (0, RedValue(RED_UNDEF)),
+        )?;
+        let dst = fields.end();
+        arena.field_slab[dst] = (field_id, val);
+        fields.len += 1;
+        arena.slots[oidx] = HeapSlot::Object { class_id, fields };
         Ok(val)
     }
 
@@ -1531,7 +1947,7 @@ impl ActorHeap {
 
     fn values_equal_depth(&self, a: RedValue, b: RedValue, depth: usize) -> bool {
         if a.0 == b.0 {
-            if let Some(HeapObject::Float(f)) = self.get(a) {
+            if let Some(HeapSlot::Float(f)) = self.slot(a) {
                 return !f.is_nan();
             }
             return true;
@@ -1554,72 +1970,78 @@ impl ActorHeap {
             }
             return false;
         }
-        let (Some(oa), Some(ob)) = (self.get(a), self.get(b)) else {
+        let Some(arena) = self.arena.as_deref() else {
+            return false;
+        };
+        let (Some(oa), Some(ob)) = (arena.slot(a), arena.slot(b)) else {
             return false;
         };
         match (oa, ob) {
-            (HeapObject::Float(fa), HeapObject::Float(fb)) => fa == fb,
-            (HeapObject::Str(sa), HeapObject::Str(sb)) => sa == sb,
-            (HeapObject::FrozenBin(ba), HeapObject::FrozenBin(bb)) => {
-                Arc::ptr_eq(ba, bb) || ba.as_ref() == bb.as_ref()
+            (HeapSlot::Float(fa), HeapSlot::Float(fb)) => fa == fb,
+            (HeapSlot::Str(sa), HeapSlot::Str(sb)) => arena.str_slice(sa) == arena.str_slice(sb),
+            (HeapSlot::FrozenBin(ba), HeapSlot::FrozenBin(bb)) => {
+                let fa = &arena.frozen_bins[ba as usize];
+                let fb = &arena.frozen_bins[bb as usize];
+                Arc::ptr_eq(fa, fb) || fa.as_ref() == fb.as_ref()
             }
-            (HeapObject::Str(sa), HeapObject::FrozenBin(bb)) => sa.as_bytes() == bb.as_ref(),
-            (HeapObject::FrozenBin(ba), HeapObject::Str(sb)) => ba.as_ref() == sb.as_bytes(),
-            (HeapObject::Array(va), HeapObject::Array(vb)) => {
-                va.len() == vb.len()
-                    && va
+            (HeapSlot::Str(sa), HeapSlot::FrozenBin(bb)) => {
+                arena.str_slice(sa) == arena.frozen_bins[bb as usize].as_ref()
+            }
+            (HeapSlot::FrozenBin(ba), HeapSlot::Str(sb)) => {
+                arena.frozen_bins[ba as usize].as_ref() == arena.str_slice(sb)
+            }
+            (HeapSlot::Array(va), HeapSlot::Array(vb)) => {
+                let sa = arena.val_slice(va);
+                let sb = arena.val_slice(vb);
+                sa.len() == sb.len()
+                    && sa
                         .iter()
-                        .zip(vb.iter())
+                        .zip(sb.iter())
                         .all(|(&x, &y)| self.values_equal_depth(x, y, depth + 1))
             }
-            (HeapObject::Map(ma), HeapObject::Map(mb)) => {
-                ma.len() == mb.len()
-                    && ma.entries.iter().all(|&(ka, va)| {
-                        mb.entries.iter().any(|&(kb, vb)| {
+            (HeapSlot::Map(ma), HeapSlot::Map(mb)) => {
+                let ea = arena.map_entries(arena.maps[ma as usize]);
+                let eb = arena.map_entries(arena.maps[mb as usize]);
+                ea.len() == eb.len()
+                    && ea.iter().all(|&(ka, va)| {
+                        eb.iter().any(|&(kb, vb)| {
                             self.values_equal_depth(ka, kb, depth + 1)
                                 && self.values_equal_depth(va, vb, depth + 1)
                         })
                     })
             }
             (
-                HeapObject::Closure {
+                HeapSlot::Closure {
                     slot_id: sa,
                     env: ea,
                 },
-                HeapObject::Closure {
+                HeapSlot::Closure {
                     slot_id: sb,
                     env: eb,
                 },
             ) => {
+                let va = arena.val_slice(ea);
+                let vb = arena.val_slice(eb);
                 sa == sb
-                    && ea.len() == eb.len()
-                    && ea
+                    && va.len() == vb.len()
+                    && va
                         .iter()
-                        .zip(eb.iter())
+                        .zip(vb.iter())
                         .all(|(&x, &y)| self.values_equal_depth(x, y, depth + 1))
             }
+            (HeapSlot::Range(ra), HeapSlot::Range(rb)) => {
+                arena.ranges[ra as usize] == arena.ranges[rb as usize]
+            }
             (
-                HeapObject::Range {
-                    start: sa,
-                    end: ea,
-                    exclusive: xa,
-                },
-                HeapObject::Range {
-                    start: sb,
-                    end: eb,
-                    exclusive: xb,
-                },
-            ) => sa == sb && ea == eb && xa == xb,
-            (
-                HeapObject::Regex {
+                HeapSlot::Regex {
                     pattern: pa,
                     flags: fa,
                 },
-                HeapObject::Regex {
+                HeapSlot::Regex {
                     pattern: pb,
                     flags: fb,
                 },
-            ) => pa == pb && fa == fb,
+            ) => fa == fb && arena.str_slice(pa) == arena.str_slice(pb),
             _ => false,
         }
     }
@@ -1637,17 +2059,17 @@ impl ActorHeap {
             RED_TYPE_SYM
         } else if v.is_pid() {
             RED_TYPE_PID
-        } else if let Some(obj) = self.get(v) {
-            match obj {
-                HeapObject::Float(_) => RED_TYPE_FLOAT,
-                HeapObject::Str(_) => RED_TYPE_STR,
-                HeapObject::FrozenBin(_) => RED_TYPE_FROZEN_BIN,
-                HeapObject::Array(_) => RED_TYPE_ARRAY,
-                HeapObject::Map(_) => RED_TYPE_MAP,
-                HeapObject::Object { .. } => RED_TYPE_OBJECT,
-                HeapObject::Closure { .. } => RED_TYPE_CLOSURE,
-                HeapObject::Range { .. } => RED_TYPE_RANGE,
-                HeapObject::Regex { .. } => RED_TYPE_REGEX,
+        } else if let Some(slot) = self.slot(v) {
+            match slot {
+                HeapSlot::Float(_) => RED_TYPE_FLOAT,
+                HeapSlot::Str(_) => RED_TYPE_STR,
+                HeapSlot::FrozenBin(_) => RED_TYPE_FROZEN_BIN,
+                HeapSlot::Array(_) => RED_TYPE_ARRAY,
+                HeapSlot::Map(_) => RED_TYPE_MAP,
+                HeapSlot::Object { .. } => RED_TYPE_OBJECT,
+                HeapSlot::Closure { .. } => RED_TYPE_CLOSURE,
+                HeapSlot::Range(_) => RED_TYPE_RANGE,
+                HeapSlot::Regex { .. } => RED_TYPE_REGEX,
             }
         } else {
             RED_TYPE_NIL
@@ -1665,18 +2087,26 @@ impl ActorHeap {
         if let Some(f) = v.as_flonum() {
             return f != 0.0;
         }
-        if let Some(obj) = self.get(v) {
-            return match obj {
-                HeapObject::Float(f) => *f != 0.0,
-                HeapObject::Str(s) => !s.is_empty() && s != "0",
-                HeapObject::FrozenBin(b) => !b.is_empty() && b.as_ref() != b"0",
-                HeapObject::Array(a) => !a.is_empty(),
-                HeapObject::Map(m) => !m.is_empty(),
-                HeapObject::Object { .. } => true,
-                HeapObject::Closure { .. } => true,
-                HeapObject::Range { .. } => true,
-                HeapObject::Regex { .. } => true,
-            };
+        if let Some(arena) = self.arena.as_deref() {
+            if let Some(slot) = arena.slot(v) {
+                return match slot {
+                    HeapSlot::Float(f) => f != 0.0,
+                    HeapSlot::Str(sl) => {
+                        let b = arena.str_slice(sl);
+                        !b.is_empty() && b != b"0"
+                    }
+                    HeapSlot::FrozenBin(bid) => {
+                        let b = arena.frozen_bins[bid as usize].as_ref();
+                        !b.is_empty() && b != b"0"
+                    }
+                    HeapSlot::Array(sl) => sl.len > 0,
+                    HeapSlot::Map(mid) => arena.maps[mid as usize].entries.len > 0,
+                    HeapSlot::Object { .. }
+                    | HeapSlot::Closure { .. }
+                    | HeapSlot::Range(_)
+                    | HeapSlot::Regex { .. } => true,
+                };
+            }
         }
         true
     }
@@ -1712,8 +2142,8 @@ impl ActorHeap {
         if let Some(f) = v.as_flonum() {
             return Ok(f);
         }
-        match self.get(v) {
-            Some(HeapObject::Float(f)) => Ok(*f),
+        match self.slot(v) {
+            Some(HeapSlot::Float(f)) => Ok(f),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1722,10 +2152,7 @@ impl ActorHeap {
         if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
             return Ok(RedValue::from_int(a.wrapping_add(b)));
         }
-        if matches!(
-            self.get(lhs),
-            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_))
-        ) {
+        if self.is_str_or_bin(lhs) {
             return self.str_concat(lhs, rhs);
         }
         let fa = self.as_f64(lhs)?;
@@ -1775,14 +2202,6 @@ impl ActorHeap {
         Ok(fa < fb)
     }
 
-    pub fn str_raw_bytes(&self, v: RedValue) -> Result<&[u8], HeapError> {
-        match self.get(v).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Str(s) => Ok(s.as_bytes()),
-            HeapObject::FrozenBin(b) => Ok(b.as_ref()),
-            _ => Err(HeapError::TypeMismatch),
-        }
-    }
-
     pub fn str_contains(&self, haystack: RedValue, needle: RedValue) -> Result<bool, HeapError> {
         let h = self.str_raw_bytes(haystack)?;
         let n = self.str_raw_bytes(needle)?;
@@ -1793,32 +2212,33 @@ impl ActorHeap {
     }
 
     pub fn val_len(&self, v: RedValue) -> Result<usize, HeapError> {
-        match self.get(v).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Str(s) => Ok(s.len()),
-            HeapObject::FrozenBin(b) => Ok(b.len()),
-            HeapObject::Array(a) => Ok(a.len()),
-            HeapObject::Map(m) => Ok(m.len()),
-            HeapObject::Range { .. } => self.range_len(v),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(v).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Str(sl) => Ok(sl.len as usize),
+            HeapSlot::FrozenBin(bid) => Ok(arena.frozen_bins[bid as usize].len()),
+            HeapSlot::Array(sl) => Ok(sl.len as usize),
+            HeapSlot::Map(mid) => Ok(arena.maps[mid as usize].entries.len as usize),
+            HeapSlot::Range(_) => self.range_len(v),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     pub fn push_item(&mut self, target: RedValue, val: RedValue) -> Result<RedValue, HeapError> {
-        match self.get(target).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(_) => self.arr_push(target, val),
-            HeapObject::Str(_) => self.str_push(target, val),
-            HeapObject::FrozenBin(_) => Err(HeapError::ImmutableObject),
+        match self.slot(target).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(_) => self.arr_push(target, val),
+            HeapSlot::Str(_) => self.str_push(target, val),
+            HeapSlot::FrozenBin(_) => Err(HeapError::ImmutableObject),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     pub fn index_get(&self, target: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
-        match self.get(target).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(_) => {
+        match self.slot(target).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(_) => {
                 let idx = key.as_int().ok_or(HeapError::TypeMismatch)?;
                 self.arr_get(target, idx)
             }
-            HeapObject::Map(_) => self.map_get(target, key),
+            HeapSlot::Map(_) => self.map_get(target, key),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1829,12 +2249,12 @@ impl ActorHeap {
         key: RedValue,
         val: RedValue,
     ) -> Result<RedValue, HeapError> {
-        match self.get(target).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(_) => {
+        match self.slot(target).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Array(_) => {
                 let idx = key.as_int().ok_or(HeapError::TypeMismatch)?;
                 self.arr_set(target, idx, val)
             }
-            HeapObject::Map(_) => self.map_set(target, key, val),
+            HeapSlot::Map(_) => self.map_set(target, key, val),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -1868,23 +2288,29 @@ impl ActorHeap {
         if depth >= MAX_VALUE_DEPTH {
             return "...".to_string();
         }
-        let Some(obj) = self.get(v) else {
+        let Some(arena) = self.arena.as_deref() else {
             return format!("#<Raw:{}>", v.0);
         };
-        match obj {
-            HeapObject::Str(s) => s.clone(),
-            HeapObject::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
-            HeapObject::Float(f) => format_ruby_float(*f),
-            HeapObject::Array(items) => {
-                let parts: Vec<String> = items
+        let Some(slot) = arena.slot(v) else {
+            return format!("#<Raw:{}>", v.0);
+        };
+        match slot {
+            HeapSlot::Str(sl) => String::from_utf8_lossy(arena.str_slice(sl)).into_owned(),
+            HeapSlot::FrozenBin(bid) => {
+                String::from_utf8_lossy(&arena.frozen_bins[bid as usize]).into_owned()
+            }
+            HeapSlot::Float(f) => format_ruby_float(f),
+            HeapSlot::Array(sl) => {
+                let parts: Vec<String> = arena
+                    .val_slice(sl)
                     .iter()
                     .map(|&item| self.format_value_depth(item, depth + 1))
                     .collect();
                 format!("[{}]", parts.join(", "))
             }
-            HeapObject::Map(map) => {
-                let parts: Vec<String> = map
-                    .entries
+            HeapSlot::Map(mid) => {
+                let parts: Vec<String> = arena
+                    .map_entries(arena.maps[mid as usize])
                     .iter()
                     .map(|&(k, val)| {
                         format!(
@@ -1896,31 +2322,31 @@ impl ActorHeap {
                     .collect();
                 format!("{{{}}}", parts.join(", "))
             }
-            HeapObject::Object { class_id, .. } => {
-                let cname = symbol_name(*class_id).unwrap_or_else(|| format!("Class#{class_id}"));
+            HeapSlot::Object { class_id, .. } => {
+                let cname = symbol_name(class_id).unwrap_or_else(|| format!("Class#{class_id}"));
                 format!("#<{cname}>")
             }
-            HeapObject::Closure { slot_id, .. } => {
+            HeapSlot::Closure { slot_id, .. } => {
                 format!("#<Proc:slot#{slot_id}>")
             }
-            HeapObject::Range {
-                start,
-                end,
-                exclusive,
-            } => {
-                if *exclusive {
+            HeapSlot::Range(rid) => {
+                let (start, end, exclusive) = arena.ranges[rid as usize];
+                if exclusive {
                     format!("{start}...{end}")
                 } else {
                     format!("{start}..{end}")
                 }
             }
-            HeapObject::Regex { pattern, flags } => format_regex(pattern, *flags),
+            HeapSlot::Regex { pattern, flags } => {
+                let pat = String::from_utf8_lossy(arena.str_slice(pattern));
+                format_regex(&pat, flags)
+            }
         }
     }
 
     pub fn obj_class_id(&self, v: RedValue) -> Option<u32> {
-        match self.get(v) {
-            Some(HeapObject::Object { class_id, .. }) => Some(*class_id),
+        match self.slot(v) {
+            Some(HeapSlot::Object { class_id, .. }) => Some(class_id),
             _ => None,
         }
     }
@@ -1955,10 +2381,7 @@ impl ActorHeap {
         } else {
             self.str_bytes(sep)?.to_string()
         };
-        let items = match self.get(arr).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Array(v) => v.clone(),
-            _ => return Err(HeapError::TypeMismatch),
-        };
+        let items = self.array_items_cloned(arr)?;
         let mut out = String::new();
         for (i, item) in items.into_iter().enumerate() {
             if i > 0 {
@@ -2011,9 +2434,9 @@ impl ActorHeap {
         if let Some(f) = v.as_flonum() {
             return Ok(RedValue::from_int(f as i64));
         }
-        match self.get(v) {
-            Some(HeapObject::Float(f)) => Ok(RedValue::from_int(*f as i64)),
-            Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => {
+        match self.slot(v) {
+            Some(HeapSlot::Float(f)) => Ok(RedValue::from_int(f as i64)),
+            Some(HeapSlot::Str(_)) | Some(HeapSlot::FrozenBin(_)) => {
                 let s = self.str_bytes(v)?.trim_start();
                 let mut end = 0usize;
                 for (i, b) in s.bytes().enumerate() {
@@ -2046,9 +2469,9 @@ impl ActorHeap {
         } else if v.0 == RED_TRUE {
             1.0
         } else {
-            match self.get(v) {
-                Some(HeapObject::Float(val)) => *val,
-                Some(HeapObject::Str(_)) | Some(HeapObject::FrozenBin(_)) => {
+            match self.slot(v) {
+                Some(HeapSlot::Float(val)) => val,
+                Some(HeapSlot::Str(_)) | Some(HeapSlot::FrozenBin(_)) => {
                     self.str_bytes(v)?.trim().parse::<f64>().unwrap_or(0.0)
                 }
                 _ => return Err(HeapError::TypeMismatch),
@@ -2058,33 +2481,57 @@ impl ActorHeap {
     }
 
     pub fn map_keys(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
-        let keys: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => m.entries.iter().map(|&(k, _)| k).collect(),
-            _ => return Err(HeapError::TypeMismatch),
+        let keys: Vec<RedValue> = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+                HeapSlot::Map(mid) => arena
+                    .map_entries(arena.maps[mid as usize])
+                    .iter()
+                    .map(|&(k, _)| k)
+                    .collect(),
+                _ => return Err(HeapError::TypeMismatch),
+            }
         };
         self.alloc_array(keys)
     }
 
     pub fn map_values(&mut self, map: RedValue) -> Result<RedValue, HeapError> {
-        let vals: Vec<RedValue> = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => m.entries.iter().map(|&(_, v)| v).collect(),
-            _ => return Err(HeapError::TypeMismatch),
+        let vals: Vec<RedValue> = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+                HeapSlot::Map(mid) => arena
+                    .map_entries(arena.maps[mid as usize])
+                    .iter()
+                    .map(|&(_, v)| v)
+                    .collect(),
+                _ => return Err(HeapError::TypeMismatch),
+            }
         };
         self.alloc_array(vals)
     }
 
     #[inline]
     pub fn map_entry_key(&self, map: RedValue, idx: usize) -> Result<RedValue, HeapError> {
-        match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => Ok(m.entries.get(idx).map(|&(k, _)| k).unwrap_or(RedValue::nil())),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => Ok(arena
+                .map_entries(arena.maps[mid as usize])
+                .get(idx)
+                .map(|&(k, _)| k)
+                .unwrap_or(RedValue::nil())),
             _ => Err(HeapError::TypeMismatch),
         }
     }
 
     #[inline]
     pub fn map_entry_val(&self, map: RedValue, idx: usize) -> Result<RedValue, HeapError> {
-        match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => Ok(m.entries.get(idx).map(|&(_, v)| v).unwrap_or(RedValue::nil())),
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => Ok(arena
+                .map_entries(arena.maps[mid as usize])
+                .get(idx)
+                .map(|&(_, v)| v)
+                .unwrap_or(RedValue::nil())),
             _ => Err(HeapError::TypeMismatch),
         }
     }
@@ -2098,74 +2545,84 @@ impl ActorHeap {
             if let Ok(dv) = self.detach(v) {
                 return dv.display_string();
             }
-            if let Some(obj) = self.get(v) {
-                return match obj {
-                    HeapObject::Str(s) => s.clone(),
-                    HeapObject::FrozenBin(b) => String::from_utf8_lossy(b).into_owned(),
-                    HeapObject::Float(f) => DetachedValue::Float(*f).display_string(),
-                    other => format!("{other:?}"),
-                };
-            }
+            return self.format_value(v);
         }
         DetachedValue::Imm(v.0).display_string()
     }
 
     pub fn map_has_key(&self, map: RedValue, key: RedValue) -> Result<bool, HeapError> {
-        let m = match self.get(map).ok_or(HeapError::InvalidHandle)? {
-            HeapObject::Map(m) => m,
+        let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+        let m = match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+            HeapSlot::Map(mid) => arena.maps[mid as usize],
             _ => return Err(HeapError::TypeMismatch),
         };
-        let key_hash = if m.index.is_empty() {
+        let key_hash = if m.index.len == 0 {
             0
         } else {
             self.hash_value(key)
         };
-        Ok(self.map_find_pos(m, key, key_hash).is_some())
+        Ok(self.map_find_pos(arena, m, key, key_hash).is_some())
     }
 
     pub fn map_delete(&mut self, map: RedValue, key: RedValue) -> Result<RedValue, HeapError> {
-        let idx = map.as_heap_handle().ok_or(HeapError::InvalidHandle)?;
         let key_hash = self.hash_value(key);
-        let found_pos = {
-            let m = match self.objects.get(idx).ok_or(HeapError::InvalidHandle)? {
-                HeapObject::Map(m) => m,
+        let (mid, found_pos) = {
+            let arena = self.arena.as_deref().ok_or(HeapError::InvalidHandle)?;
+            let mid = match arena.slot(map).ok_or(HeapError::InvalidHandle)? {
+                HeapSlot::Map(mid) => mid as usize,
                 _ => return Err(HeapError::TypeMismatch),
             };
-            self.map_find_pos(m, key, key_hash)
+            let pos = self.map_find_pos(arena, arena.maps[mid], key, key_hash);
+            (mid, pos)
         };
-        if let Some(pos) = found_pos {
-            if let HeapObject::Map(m) = &mut self.objects[idx] {
-                let removed = m.entries.remove(pos).1;
-                if !m.index.is_empty() {
-                    if m.entries.len() <= RED_MAP_INDEX_THRESHOLD {
-                        m.index.clear();
-                        m.tombstones = 0;
-                    } else {
-                        let target = (pos as u32) + 1;
-                        let mut cleared = false;
-                        for slot in m.index.iter_mut() {
-                            let cur = *slot;
-                            if cur == 0 || cur == RED_MAP_TOMBSTONE {
-                                continue;
-                            }
-                            if cur == target {
-                                *slot = RED_MAP_TOMBSTONE;
-                                m.tombstones += 1;
-                                cleared = true;
-                            } else if cur > target {
-                                *slot = cur - 1;
-                            }
-                        }
-                        if !cleared || m.tombstones > m.entries.len() / 2 {
-                            m.index.clear();
-                            m.tombstones = 0;
-                        }
+        let Some(pos) = found_pos else {
+            return Ok(RedValue::nil());
+        };
+        let arena = self.arena.as_deref_mut().ok_or(HeapError::InvalidHandle)?;
+        let mut entries_sl = arena.maps[mid].entries;
+        let base = entries_sl.start();
+        let len = entries_sl.len as usize;
+        let removed = arena.map_entries_slab[base + pos].1;
+        if pos + 1 < len {
+            arena
+                .map_entries_slab
+                .copy_within(base + pos + 1..base + len, base + pos);
+        }
+        entries_sl.len -= 1;
+        arena.maps[mid].entries = entries_sl;
+
+        let mut idx_sl = arena.maps[mid].index;
+        if idx_sl.len > 0 {
+            if (entries_sl.len as usize) <= RED_MAP_INDEX_THRESHOLD {
+                abandon_slice(&mut arena.map_index_slab, &mut arena.dead_bytes, &mut idx_sl);
+                arena.maps[mid].index = ArenaSlice::EMPTY;
+                arena.maps[mid].tombstones = 0;
+            } else {
+                let target = (pos as u32) + 1;
+                let mut cleared = false;
+                let ibase = idx_sl.start();
+                let ilen = idx_sl.len as usize;
+                for slot in &mut arena.map_index_slab[ibase..ibase + ilen] {
+                    let cur = *slot;
+                    if cur == 0 || cur == RED_MAP_TOMBSTONE {
+                        continue;
+                    }
+                    if cur == target {
+                        *slot = RED_MAP_TOMBSTONE;
+                        arena.maps[mid].tombstones += 1;
+                        cleared = true;
+                    } else if cur > target {
+                        *slot = cur - 1;
                     }
                 }
-                return Ok(removed);
+                if !cleared || arena.maps[mid].tombstones > entries_sl.len / 2 {
+                    abandon_slice(&mut arena.map_index_slab, &mut arena.dead_bytes, &mut idx_sl);
+                    arena.maps[mid].index = ArenaSlice::EMPTY;
+                    arena.maps[mid].tombstones = 0;
+                }
             }
         }
-        Ok(RedValue::nil())
+        Ok(removed)
     }
 
     pub fn str_slice_by_key(
@@ -2174,13 +2631,8 @@ impl ActorHeap {
         key: RedValue,
     ) -> Result<RedValue, HeapError> {
         let s = self.str_bytes(target)?.to_string();
-        if let Some(HeapObject::Range {
-            start,
-            end,
-            exclusive,
-        }) = self.get(key)
-        {
-            let (start, end, exclusive) = (*start, *end, *exclusive);
+        if let Some(HeapSlot::Range(rid)) = self.slot(key) {
+            let (start, end, exclusive) = self.arena.as_deref().unwrap().ranges[rid as usize];
             let chars: Vec<char> = s.chars().collect();
             let len = chars.len() as i64;
             let s_idx = if start < 0 { len + start } else { start };
@@ -2190,7 +2642,7 @@ impl ActorHeap {
             let e_idx = if end < 0 { len + end } else { end };
             let end_excl = if exclusive { e_idx } else { e_idx + 1 };
             if end_excl <= s_idx {
-                return self.alloc_str(String::new());
+                return self.alloc_str("");
             }
             let end_clamped = end_excl.min(len);
             let out: String = chars[s_idx as usize..end_clamped as usize].iter().collect();
@@ -2281,72 +2733,85 @@ impl ActorHeap {
         if depth >= MAX_VALUE_DEPTH {
             return Err(HeapError::MaxDepthExceeded);
         }
-        let obj = match self.get(v) {
-            Some(o) => o,
-            None => return Ok(DetachedValue::Imm(v.0)),
+        let Some(arena) = self.arena.as_deref() else {
+            return Ok(DetachedValue::Imm(v.0));
         };
-        match obj {
-            HeapObject::Float(f) => Ok(DetachedValue::Float(*f)),
-            HeapObject::Str(s) => Ok(DetachedValue::Str(s.clone())),
-            HeapObject::FrozenBin(b) => Ok(DetachedValue::FrozenBin(Arc::clone(b))),
-            HeapObject::Array(items) => {
+        let Some(slot) = arena.slot(v) else {
+            return Ok(DetachedValue::Imm(v.0));
+        };
+        match slot {
+            HeapSlot::Float(f) => Ok(DetachedValue::Float(f)),
+            HeapSlot::Str(sl) => {
+                let s = core::str::from_utf8(arena.str_slice(sl))
+                    .map_err(|_| HeapError::TypeMismatch)?;
+                Ok(DetachedValue::Str(s.to_string()))
+            }
+            HeapSlot::FrozenBin(bid) => {
+                Ok(DetachedValue::FrozenBin(Arc::clone(&arena.frozen_bins[bid as usize])))
+            }
+            HeapSlot::Array(sl) => {
+                let items = arena.val_slice(sl);
                 let mut out = Vec::with_capacity(items.len());
                 for &item in items {
                     out.push(self.detach_depth(item, depth + 1)?);
                 }
                 Ok(DetachedValue::Array(out))
             }
-            HeapObject::Map(map) => {
-                let mut out = Vec::with_capacity(map.entries.len());
-                for &(k, val) in &map.entries {
+            HeapSlot::Map(mid) => {
+                let m = arena.maps[mid as usize];
+                let entries = arena.map_entries(m);
+                let mut out = Vec::with_capacity(entries.len());
+                for &(k, val) in entries {
                     out.push((
                         self.detach_depth(k, depth + 1)?,
                         self.detach_depth(val, depth + 1)?,
                     ));
                 }
-                if map.default_val.0 == RED_NIL {
+                if m.default_val.0 == RED_NIL {
                     Ok(DetachedValue::Map(out))
                 } else {
-                    let def = self.detach_depth(map.default_val, depth + 1)?;
+                    let def = self.detach_depth(m.default_val, depth + 1)?;
                     Ok(DetachedValue::MapWithDefault {
                         entries: out,
                         default_val: Box::new(def),
                     })
                 }
             }
-            HeapObject::Object { class_id, fields } => {
-                let mut out = Vec::with_capacity(fields.len());
-                for &(id, val) in fields {
+            HeapSlot::Object { class_id, fields } => {
+                let fs = arena.field_slice(fields);
+                let mut out = Vec::with_capacity(fs.len());
+                for &(id, val) in fs {
                     out.push((id, self.detach_depth(val, depth + 1)?));
                 }
                 Ok(DetachedValue::Object {
-                    class_id: *class_id,
+                    class_id,
                     fields: out,
                 })
             }
-            HeapObject::Closure { slot_id, env } => {
-                let mut out = Vec::with_capacity(env.len());
-                for &val in env {
+            HeapSlot::Closure { slot_id, env } => {
+                let ev = arena.val_slice(env);
+                let mut out = Vec::with_capacity(ev.len());
+                for &val in ev {
                     out.push(self.detach_depth(val, depth + 1)?);
                 }
-                Ok(DetachedValue::Closure {
-                    slot_id: *slot_id,
-                    env: out,
+                Ok(DetachedValue::Closure { slot_id, env: out })
+            }
+            HeapSlot::Range(rid) => {
+                let (start, end, exclusive) = arena.ranges[rid as usize];
+                Ok(DetachedValue::Range {
+                    start,
+                    end,
+                    exclusive,
                 })
             }
-            HeapObject::Range {
-                start,
-                end,
-                exclusive,
-            } => Ok(DetachedValue::Range {
-                start: *start,
-                end: *end,
-                exclusive: *exclusive,
-            }),
-            HeapObject::Regex { pattern, flags } => Ok(DetachedValue::Regex {
-                pattern: pattern.clone(),
-                flags: *flags,
-            }),
+            HeapSlot::Regex { pattern, flags } => {
+                let s = core::str::from_utf8(arena.str_slice(pattern))
+                    .map_err(|_| HeapError::TypeMismatch)?;
+                Ok(DetachedValue::Regex {
+                    pattern: s.to_string(),
+                    flags,
+                })
+            }
         }
     }
 
@@ -2386,10 +2851,16 @@ impl ActorHeap {
                 for (id, v) in fields {
                     out.push((id, self.attach(v)?));
                 }
-                self.alloc_obj(HeapObject::Object {
-                    class_id,
-                    fields: out,
-                })
+                self.check_slot_cap()?;
+                let arena = self.arena_mut();
+                let sl = alloc_slice_from(&mut arena.field_slab, &out)?;
+                Self::push_slot(
+                    arena,
+                    HeapSlot::Object {
+                        class_id,
+                        fields: sl,
+                    },
+                )
             }
             DetachedValue::Closure { slot_id, env } => {
                 let mut out = Vec::with_capacity(env.len());
@@ -2404,102 +2875,59 @@ impl ActorHeap {
                 exclusive,
             } => self.alloc_range(start, end, exclusive),
             DetachedValue::Regex { pattern, flags } => {
-                self.alloc_obj(HeapObject::Regex { pattern, flags })
+                self.check_slot_cap()?;
+                let arena = self.arena_mut();
+                let pat_sl = alloc_slice_from(&mut arena.str_slab, pattern.as_bytes())?;
+                Self::push_slot(
+                    arena,
+                    HeapSlot::Regex {
+                        pattern: pat_sl,
+                        flags,
+                    },
+                )
             }
         }
     }
 
-    /// Reclaims unreachable heap objects using fast $O(1)$ clear when all
+    /// Reclaims unreachable heap objects using fast $O(1)$ slab reset when all
     /// `roots` are immediates, or Cheney copying/compacting GC preserving cycles
-    /// when any root is a heap handle. Remaps every handle in `roots` in place
-    /// and returns `reclaimed_count`.
+    /// when any root is a heap handle. Remaps every handle in `roots` in place,
+    /// rebuilds `map_index_slab` for surviving maps with `> RED_MAP_INDEX_THRESHOLD`
+    /// entries, and returns `reclaimed_count`.
     pub fn collect_garbage_roots(&mut self, roots: &mut [RedValue]) -> usize {
-        let old_len = self.objects.len();
+        let Some(arena) = self.arena.as_deref_mut() else {
+            return 0;
+        };
+        let old_len = arena.slots.len();
         if old_len == 0 {
             return 0;
         }
         if !roots.iter().any(|r| r.is_heap_handle()) {
-            self.objects.clear();
-            if self.objects.capacity() > 1024 {
-                self.objects.shrink_to(256);
-            }
+            arena.reset_keeping_capacity();
             return old_len;
         }
 
-        fn copy_val(
-            v: RedValue,
-            old_objs: &mut [Option<HeapObject>],
-            fwd: &mut [u32],
-            new_objs: &mut Vec<HeapObject>,
-        ) -> RedValue {
-            let Some(idx) = v.as_heap_handle() else {
-                return v;
-            };
-            if idx >= old_objs.len() {
-                return v;
+        let old = *self.arena.take().unwrap();
+        let new_arena = cheney_compact_owned(old, roots);
+        let new_len = new_arena.slots.len();
+        let maps_len = new_arena.maps.len();
+        self.arena = Some(Box::new(new_arena));
+
+        // Rebuild hash indices for surviving large maps after all keys are remapped.
+        for mid in 0..maps_len {
+            let entries_sl = self.arena.as_deref().unwrap().maps[mid].entries;
+            if (entries_sl.len as usize) > RED_MAP_INDEX_THRESHOLD {
+                let hashes: Vec<u64> = {
+                    let arena = self.arena.as_deref().unwrap();
+                    let entries = &arena.map_entries_slab[entries_sl.start()..entries_sl.end()];
+                    entries.iter().map(|&(k, _)| self.hash_value(k)).collect()
+                };
+                let arena = self.arena.as_deref_mut().unwrap();
+                let _ = Self::map_rebuild_index_in_place(arena, mid, &hashes);
             }
-            if fwd[idx] != u32::MAX {
-                return RedValue::from_heap_handle(fwd[idx]);
-            }
-            let Some(obj) = old_objs[idx].take() else {
-                return v;
-            };
-            let new_idx = new_objs.len() as u32;
-            fwd[idx] = new_idx;
-            new_objs.push(obj);
-            RedValue::from_heap_handle(new_idx)
         }
 
-        let taken = std::mem::take(&mut self.objects);
-        let mut old_objs: Vec<Option<HeapObject>> = taken.into_iter().map(Some).collect();
-        let mut fwd = vec![u32::MAX; old_len];
-        let mut new_objs = Vec::with_capacity(old_len.min(256));
-
-        for root in roots.iter_mut() {
-            *root = copy_val(*root, &mut old_objs, &mut fwd, &mut new_objs);
-        }
-        let mut scan = 0usize;
-        while scan < new_objs.len() {
-            let mut obj = std::mem::replace(&mut new_objs[scan], HeapObject::Float(0.0));
-            match &mut obj {
-                HeapObject::Array(items) => {
-                    for item in items.iter_mut() {
-                        *item = copy_val(*item, &mut old_objs, &mut fwd, &mut new_objs);
-                    }
-                }
-                HeapObject::Map(map) => {
-                    for (k, v) in map.entries.iter_mut() {
-                        *k = copy_val(*k, &mut old_objs, &mut fwd, &mut new_objs);
-                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
-                    }
-                    map.default_val =
-                        copy_val(map.default_val, &mut old_objs, &mut fwd, &mut new_objs);
-                    map.index.clear();
-                    map.tombstones = 0;
-                }
-                HeapObject::Object { fields, .. } => {
-                    for (_, v) in fields.iter_mut() {
-                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
-                    }
-                }
-                HeapObject::Closure { env, .. } => {
-                    for v in env.iter_mut() {
-                        *v = copy_val(*v, &mut old_objs, &mut fwd, &mut new_objs);
-                    }
-                }
-                HeapObject::Str(_)
-                | HeapObject::FrozenBin(_)
-                | HeapObject::Float(_)
-                | HeapObject::Range { .. }
-                | HeapObject::Regex { .. } => {}
-            }
-            new_objs[scan] = obj;
-            scan += 1;
-        }
-
-        let reclaimed = old_len.saturating_sub(new_objs.len());
-        self.objects = new_objs;
-        reclaimed
+        old_len.saturating_sub(new_len)
     }
 
     /// Reclaims unreachable heap objects using fast $O(1)$ clear when `root` is
