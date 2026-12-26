@@ -3,7 +3,7 @@ name = "the-red-compiler"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Cross-language JIT/AOT hybrid raw machine-code slab cache and progressive convergence engine"
+description = "Zero-dependency Rust JIT/AOT compiler, persistent machine-code slab cache, and BEAM-style actor runtime with a standalone Ruby frontend"
 
 [lib]
 name = "red_compiler"
